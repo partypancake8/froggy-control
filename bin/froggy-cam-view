@@ -17,14 +17,21 @@ States (status.json "state"):
 
 How it works: the Pi's froggy-cam.service serves raw Annex B H.264 on TCP 8554 to any number of
 clients; with no camera it accepts connections and sends nothing. This Mac holds one connection,
-decodes the H.264 in this process with Homebrew ffmpeg's libavcodec (ctypes, low_delay, 1 thread),
-encodes each frame to JPEG with libavcodec's mjpeg encoder and serves it as multipart/x-mixed-replace,
-which Safari, Arc and Chrome all play in a plain <img> with no player buffer. Each browser client
-always gets the newest frame (stale frames are dropped). A frame is released as soon as the socket
-has been quiet for 10 ms after it, instead of waiting for the next frame's first bytes (status.json
-"cut_frames" counts the rare frames that gap split). Measured by --self-test: about 17 ms from the
-H.264 bytes arriving to the JPEG reaching a browser-side client. If the dylibs cannot be loaded it
-falls back to the ffmpeg CLI (--cli-decoder), which holds about two more frames (about 80 ms).
+splits the Annex B byte stream into access units by parsing NAL headers (a new unit starts at an
+AUD, SPS, PPS or SEI after a slice, or at a slice with first_mb_in_slice 0), so frame boundaries do
+not depend on how Wi-Fi chunks the bytes. Each unit is released the moment the next unit's first
+NAL arrives, decoded in this process with Homebrew ffmpeg's libavcodec (ctypes, low_delay, 1 thread),
+encoded to JPEG with libavcodec's mjpeg encoder and served as multipart/x-mixed-replace, which
+Safari, Arc and Chrome all play in a plain <img> with no player buffer. Each browser client always
+gets the newest frame (stale frames are dropped). Only if the stream goes quiet for 250 ms is a
+pending unit flushed without its successor (status.json "quiet_flushes"); "cut_frames" counts the
+real errors where such a flush turned out to split a NAL, "decode_errors" packets libavcodec
+rejected. If the dylibs cannot be loaded it falls back to the ffmpeg CLI (--cli-decoder), which
+holds about two more frames (about 65 ms).
+
+The Pi's relay (froggy-cam-relay.py, froggy-cam.service) sends rpicam-vid hardware H.264, baseline,
+--inline (SPS + PPS before every IDR), no AUD or SEI, one slice per frame, IDR every 15 frames,
+640x480 at 30 fps, 1.8 Mbit/s by default; status.json "expected_fps" is that 30.
 
 Pi load: no polling on the Pi. Reachability is ICMP ping from the Mac (TCP 22 connect only if ping
 is blocked). The held 8554 connection uses TCP keepalive. While the camera is missing, one light
@@ -59,7 +66,8 @@ STALL_S = 3.0        # was streaming, no frame this long: drop the connection an
 PING_EVERY_S = 3.0   # liveness ping while holding a silent connection
 PING_FAILS = 3       # consecutive ping failures that mean offline
 SSH_CHECK_EVERY_S = 60.0
-AUD_GAP_S = 0.010    # socket quiet this long after data: feed an access unit delimiter
+QUIET_FLUSH_S = 0.25  # socket quiet this long with a unit pending: flush it (fallback only)
+EXPECTED_FPS = 30    # the Pi relay's CAM_FPS default (froggy-cam.service)
 AUD = b"\x00\x00\x00\x01\x09\xf0"
 
 LABELS = {"offline": "Pi offline", "no_camera": "Pi online, camera not detected", "streaming": "Streaming"}
@@ -168,7 +176,8 @@ class LavcPipeline:
         self.pkt, self.epkt = self.avc.av_packet_alloc(), self.avc.av_packet_alloc()
         self.frame, self.out = self.avu.av_frame_alloc(), self.avu.av_frame_alloc()
         self.on_frame = on_frame
-        self.buf, self.scan, self.has_slice, self.cut, self.flushed = bytearray(), 0, False, 0, False
+        self.buf, self.scan, self.has_slice, self.flushed = bytearray(), 0, False, False
+        self.cut, self.quiet, self.errors = 0, 0, 0
         full = lambda v, lo, hi: max(0, min(255, round((v - lo) * 255 / (hi - lo))))
         self.lut_y = bytes(full(v, 16, 235) for v in range(256))
         self.lut_c = bytes(max(0, min(255, round((v - 128) * 255 / 224 + 128))) for v in range(256))
@@ -181,7 +190,7 @@ class LavcPipeline:
         if self.flushed:
             self.flushed = False
             if not (data.startswith(b"\x00\x00\x01") or data.startswith(b"\x00\x00\x00\x01")):
-                # the gap flush cut a frame: drop its tail up to the next start code
+                # the quiet flush cut a frame: drop its tail up to the next start code
                 self.cut += 1
                 k = data.find(b"\x00\x00\x01")
                 if k < 0:
@@ -208,6 +217,7 @@ class LavcPipeline:
         if self.has_slice and self.buf:
             self.decode(bytes(self.buf))
             self.buf.clear(); self.scan, self.has_slice, self.flushed = 0, False, True
+            self.quiet += 1
 
     # ---- decode + encode
     def decode(self, au):
@@ -217,6 +227,7 @@ class LavcPipeline:
         rc = self.avc.avcodec_send_packet(self.dec, self.pkt)
         self.avc.av_packet_unref(self.pkt)
         if rc < 0:
+            self.errors += 1
             return
         while self.avc.avcodec_receive_frame(self.dec, self.frame) == 0:
             try:
@@ -304,7 +315,7 @@ class CliPipeline:
              "-an", "-fps_mode", "passthrough", "-c:v", "mjpeg", "-q:v", "4", "-pix_fmt", "yuvj420p",
              "-flush_packets", "1", "-f", "image2pipe", "pipe:1"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errlog, bufsize=0)
-        self.cut = 0
+        self.cut, self.quiet, self.errors = 0, 0, 0
         self.on_frame = on_frame
         self.rt = threading.Thread(target=self.reader, daemon=True); self.rt.start()
 
@@ -326,6 +337,7 @@ class CliPipeline:
 
     def gap(self):
         self.ff.stdin.write(AUD)
+        self.quiet += 1
 
     def alive(self):
         return self.ff.poll() is None
@@ -370,7 +382,7 @@ class Viewer:
         self.camera_check_t = None
         self.size = None
         self.pipeline = None
-        self.cut_frames = 0
+        self.cut_frames = self.quiet_flushes = self.decode_errors = 0
         self.running = True
 
     # ---- state
@@ -396,6 +408,8 @@ class Viewer:
                 "camera_check": self.camera_check, "frames_total": self.seq,
                 "stream_gen": self.stream_gen, "size": self.size, "tried": self.tried,
                 "pipeline": self.pipeline, "cut_frames": self.cut_frames,
+                "quiet_flushes": self.quiet_flushes, "decode_errors": self.decode_errors,
+                "expected_fps": EXPECTED_FPS,
                 "now": datetime.datetime.fromtimestamp(now).isoformat(timespec="seconds"),
             }
 
@@ -577,7 +591,7 @@ class Viewer:
         reason = ""
         try:
             while self.running:
-                r, _, _ = select.select([sock], [], [], AUD_GAP_S if pending else 0.25)
+                r, _, _ = select.select([sock], [], [], QUIET_FLUSH_S if pending else 0.25)
                 now = time.time()
                 if r:
                     try:
@@ -591,12 +605,15 @@ class Viewer:
                     bytes_total += len(data)
                     pipe.write(data)
                     pending = not self.args.no_aud
+                    with self.lock:
+                        self.cut_frames, self.quiet_flushes = pipe.cut, pipe.quiet
+                        self.decode_errors = getattr(pipe, "errors", 0)
                     continue
                 if pending:
-                    pipe.gap()   # socket quiet after data: the frame is complete, release it now
+                    pipe.gap()   # fallback: stream went quiet, release the pending unit
                     pending = False
                     with self.lock:
-                        self.cut_frames = pipe.cut
+                        self.cut_frames, self.quiet_flushes = pipe.cut, pipe.quiet
                 if not pipe.alive():
                     reason = "the decoder stopped"; break
                 if frames_here[0]:
@@ -628,7 +645,7 @@ class Viewer:
             reason = reason or f"decoder pipe: {e}"
         finally:
             log(f"session with {host} ended after {time.time() - t0:.1f} s: {reason or 'stopping'}"
-                f" ({bytes_total} bytes, {frames_here[0]} frames, {pipe.cut} cut frames, {pipe.name})")
+                f" ({bytes_total} bytes, {frames_here[0]} frames, {pipe.cut} cut, {pipe.quiet} quiet flushes, {pipe.name})")
             try: sock.close()
             except OSError: pass
             pipe.close()
@@ -960,10 +977,17 @@ def split_access_units(data):
 
 
 class FakeStream:
-    """Serves a pre-encoded 640x480 30 fps ffmpeg test pattern as raw H.264, one access unit per
-    write at 30 fps, every client from its first keyframe. Records when each unit was sent."""
-    def __init__(self, port, aus):
-        self.aus = aus; self.sent = []
+    """Serves raw H.264 access units at 30 fps to every client from its first keyframe and records
+    when each unit's last byte was written.
+      mode "whole":  one write per unit, 33 ms apart.
+      mode "jitter": like a bad Wi-Fi link. Units are produced at 30 fps into a byte queue; a sender
+                     writes random-sized pieces (200 to 12000 bytes) with random 0 to 40 ms gaps, so
+                     frames are split across many writes and several frames often share one write.
+                     Counts fragmented units and writes that carry two or more unit starts."""
+    def __init__(self, port, aus, mode="jitter", seed=None):
+        self.aus, self.mode, self.sent = aus, mode, []
+        self.rng = __import__("random").Random(seed)
+        self.writes = self.fragmented = self.multi = 0
         self.srv = socket.socket(); self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind(("127.0.0.1", port)); self.srv.listen(8); self.conns = []; self.on = True
         threading.Thread(target=self.loop, daemon=True).start()
@@ -980,16 +1004,53 @@ class FakeStream:
 
     def client(self, c):
         times = []; self.sent = times
-        t0, k = time.time(), 0
-        try:
-            while self.on:
+        if self.mode == "whole":
+            t0, k = time.time(), 0
+            try:
+                while self.on:
+                    dt = t0 + k / 30.0 - time.time()
+                    if dt > 0:
+                        time.sleep(dt)
+                    c.sendall(self.aus[k % len(self.aus)])
+                    times.append(time.time()); k += 1
+            except OSError:
+                pass
+            return
+        q, ends, lock, alive = bytearray(), [], threading.Lock(), [True]  # ends: queue offsets where units end
+
+        def produce():
+            t0, k = time.time(), 0
+            while self.on and alive[0]:
                 dt = t0 + k / 30.0 - time.time()
                 if dt > 0:
                     time.sleep(dt)
-                c.sendall(self.aus[k % len(self.aus)])
-                times.append(time.time()); k += 1
+                with lock:
+                    q.extend(self.aus[k % len(self.aus)]); ends.append(len(q))
+                k += 1
+        threading.Thread(target=produce, daemon=True).start()
+        rng = self.rng
+        try:
+            while self.on:
+                time.sleep(rng.uniform(0.0, 0.040))
+                with lock:
+                    n = min(len(q), rng.randint(200, 12000))
+                    if n == 0:
+                        continue
+                    piece = bytes(q[:n]); del q[:n]
+                    done = 0
+                    while done < len(ends) and ends[done] <= n:
+                        done += 1
+                    mid_unit = not (done and ends[done - 1] == n)   # this write ends inside a unit
+                    finished, ends[:] = done, [e - n for e in ends[done:]]
+                c.sendall(piece)
+                now = time.time(); self.writes += 1
+                times.extend([now] * finished)
+                self.multi += finished >= 2
+                self.fragmented += mid_unit
         except OSError:
             pass
+        finally:
+            alive[0] = False
 
     def close(self):
         self.on = False
@@ -1081,9 +1142,22 @@ def self_test(args):
         t = time.time(); st = wait_state("streaming", 15)
         check("streaming: test pattern", st and st["state"] == "streaming",
               st and f"{st['label']} after {time.time() - t:.1f} s")
-        time.sleep(3.0)
+        time.sleep(2.5)
+        readings = []
+        for _ in range(8):
+            time.sleep(0.5); readings.append(get_status(vport)["fps"])
         st = get_status(vport)
-        check("streaming fps", 25 <= st["fps"] <= 35, f"{st['fps']} fps")
+        med_fps = sorted(readings)[len(readings) // 2]
+        check("streaming fps within 10 % of the 30 fps source over a jittery link", 27.0 <= med_fps <= 33.0,
+              f"median {med_fps} fps of readings {readings}")
+        check("fake link really fragmented frames and merged frames",
+              fs.fragmented >= 30 and fs.multi >= 5,
+              f"{fs.writes} writes, {fs.fragmented} ended inside a frame, {fs.multi} carried 2+ frame ends")
+        check("frame boundaries: no cut frames, quiet flushes or decode errors",
+              st["cut_frames"] == 0 and st["quiet_flushes"] == 0 and st["decode_errors"] == 0
+              and abs(st["frames_total"] - len(fs.sent)) <= 5,
+              f"cut_frames={st['cut_frames']} quiet_flushes={st['quiet_flushes']} decode_errors={st['decode_errors']}"
+              f" frames_total={st['frames_total']} units_fully_sent={len(fs.sent)}")
         check("streaming last_frame_age_s", st["last_frame_age_s"] is not None and st["last_frame_age_s"] < 0.5,
               f"{st['last_frame_age_s']} s")
         check("status.json fields", all(k in st for k in ("state", "host", "fps", "last_frame_age_s", "since")),
@@ -1106,7 +1180,7 @@ def self_test(args):
         if len(d) >= 30:
             med, p95 = d[len(d) // 2], d[int(len(d) * 0.95)]
             print(f"INFO added delay, raw H.264 unit written -> its JPEG at the browser-side client: median {med:.1f} ms,"
-                  f" p95 {p95:.1f} ms, max {d[-1]:.1f} ms ({len(d)} frames; {st.get('pipeline')}, gap flush {'off' if args.no_aud else 'on'})")
+                  f" p95 {p95:.1f} ms, max {d[-1]:.1f} ms ({len(d)} frames; {st.get('pipeline')}; jittery link, from each frame's last byte)")
         else:
             print(f"INFO added delay not measured ({len(sent)} units sent, {len(ftimes)} frames received)")
         # 4 recovery to offline when the camera end disappears, then back to streaming with no restart
@@ -1114,14 +1188,38 @@ def self_test(args):
         t = time.time(); st = wait_state("offline", 15)
         check("recovers to offline when the source vanishes", st and st["state"] == "offline",
               st and f"after {time.time() - t:.1f} s")
-        fs2 = FakeStream(cport, aus); fakes.append(fs2)
+        mark = len(ftimes)
+        fs2 = FakeStream(cport, aus, mode="whole"); fakes.append(fs2)
         t = time.time(); st = wait_state("streaming", 15)
         check("recovers to streaming with no restart", st and st["state"] == "streaming",
               st and f"after {time.time() - t:.1f} s, stream_gen {st['stream_gen']}")
+        time.sleep(3.0)
+        sent2 = list(fs2.sent)
+        d = sorted((t2 - sent2[i]) * 1000 for t2, i in ftimes[mark + 10:] if i < len(sent2))
+        if len(d) >= 30:
+            print(f"INFO added delay, whole units 33 ms apart (worst case: each waits for the next unit's start):"
+                  f" median {d[len(d) // 2]:.1f} ms, p95 {d[int(len(d) * 0.95)]:.1f} ms ({len(d)} frames)")
         try:
             hc.close()
         except OSError:
             pass
+        if args.replay:
+            raus = split_access_units(open(args.replay, "rb").read())
+            fs2.close(); wait_state("offline", 15)
+            before = get_status(vport)
+            fs3 = FakeStream(cport, raus, mode="jitter"); fakes.append(fs3)
+            st = wait_state("streaming", 15)
+            time.sleep(2.5)
+            readings = []
+            for _ in range(8):
+                time.sleep(0.5); readings.append(get_status(vport)["fps"])
+            st = get_status(vport)
+            med_fps = sorted(readings)[len(readings) // 2]
+            check(f"replay of {os.path.basename(args.replay)} ({len(raus)} real Pi frames) over the jittery link",
+                  st["state"] == "streaming" and st["cut_frames"] == 0 and st["decode_errors"] == 0
+                  and 27.0 <= med_fps <= 33.0 and st["size"] == [640, 480],
+                  f"median {med_fps} fps, cut_frames={st['cut_frames']}, decode_errors={st['decode_errors']},"
+                  f" size={st['size']}, {fs3.writes} writes, {fs3.fragmented} ended inside a frame, {fs3.multi} carried 2+")
         page = urllib.request.urlopen(f"http://127.0.0.1:{vport}/", timeout=3).read().decode()
         check("page served", "Froggy camera" in page and "/status.json" in page and "/stream.mjpg" in page)
         check("page has no em dash or dialogs", "—" not in page and "alert(" not in page and "confirm(" not in page)
@@ -1134,7 +1232,7 @@ def self_test(args):
         except subprocess.TimeoutExpired:
             viewer.kill()
         vlog.close()
-    ok = all(results) and len(results) >= 10
+    ok = all(results) and len(results) >= 14
     print(f"self-test {'PASSED' if ok else 'FAILED'}: {sum(results)}/{len(results)} checks (viewer log {vlog.name})")
     return 0 if ok else 1
 
@@ -1154,6 +1252,7 @@ def main():
     ap.add_argument("--no-pidfile", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--no-cache", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--no-aud", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--replay", help="with --self-test: also stream this raw H.264 capture over the jittery fake link")
     ap.add_argument("--cli-decoder", action="store_true", help="decode with the ffmpeg CLI instead of libavcodec in-process")
     args = ap.parse_args()
     if args.host and not re.fullmatch(r"[A-Za-z0-9.:_-]+", args.host):
