@@ -21,6 +21,7 @@ The motor runs closed loop on the CL57T-V41 with a 17HS19-2004D-E1K motor on a 2
 | `bin/froggy-pi-net` | Campus network profile, phone-home discovery and Tailscale setup |
 | `bin/froggy-cam-live` | Pi camera H.264 live stream to Mac over UDP or TCP |
 | `bin/froggy-cam-latency` | QR-clock camera latency tool and synthetic self-test |
+| `bin/froggy-cam-view` | Local page (127.0.0.1:7885) for the Pi Zero camera: shows Pi offline, Pi online with no camera, or the live stream (H.264 decoded in-process, served as MJPEG), with `/status.json` and a headless `--self-test` |
 | `bin/froggy-motor-song` | Unloaded motor tone experiment using generic scales |
 | `docs/STATUS.md` | What worked, what remains, and team assignments |
 | `docs/import-manifest.json` | Sanitized source labels and historical import hashes |

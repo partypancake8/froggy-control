@@ -1,0 +1,1172 @@
+#!/usr/bin/env python3
+"""froggy-cam-view: local page that always shows whether the Froggy camera Pi Zero is connected,
+and shows its live video whenever there is any.
+
+  froggy-cam-view [--no-open] [--port 7885] [--host H]   start in the background, open the page (open -g)
+  froggy-cam-view --stop [--port 7885]                    stop the instance started here (pid file)
+  froggy-cam-view --self-test                             headless check against local fakes, no Pi
+  froggy-cam-view --foreground ...                        run the server in this terminal (debugging)
+
+Page: http://127.0.0.1:7885/   Status: /status.json   Video: /stream.mjpg
+
+States (status.json "state"):
+  offline    "Pi offline"                      the Pi answers neither ping nor TCP 22 / 8554
+  no_camera  "Pi online, camera not detected"  the Pi answers, but port 8554 sends no video
+                                               (or refuses: the camera service is not running)
+  streaming  "Streaming"                       H.264 bytes arrive on 8554 and decode into frames
+
+How it works: the Pi's froggy-cam.service serves raw Annex B H.264 on TCP 8554 to any number of
+clients; with no camera it accepts connections and sends nothing. This Mac holds one connection,
+decodes the H.264 in this process with Homebrew ffmpeg's libavcodec (ctypes, low_delay, 1 thread),
+encodes each frame to JPEG with libavcodec's mjpeg encoder and serves it as multipart/x-mixed-replace,
+which Safari, Arc and Chrome all play in a plain <img> with no player buffer. Each browser client
+always gets the newest frame (stale frames are dropped). A frame is released as soon as the socket
+has been quiet for 10 ms after it, instead of waiting for the next frame's first bytes (status.json
+"cut_frames" counts the rare frames that gap split). Measured by --self-test: about 17 ms from the
+H.264 bytes arriving to the JPEG reaching a browser-side client. If the dylibs cannot be loaded it
+falls back to the ffmpeg CLI (--cli-decoder), which holds about two more frames (about 80 ms).
+
+Pi load: no polling on the Pi. Reachability is ICMP ping from the Mac (TCP 22 connect only if ping
+is blocked). The held 8554 connection uses TCP keepalive. While the camera is missing, one light
+read-only SSH command (cat /sys/class/video4linux/*/name, looks for the unicam capture node) runs
+on entering that state and then at most once a minute, to tell "camera not detected" from
+"camera detected but no video yet".
+
+Host order: --host (only that host), else first that answers of $FROGGY_ZERO,
+~/.config/froggy/zero-host, Tailscale peer froggy-zero (its direct LAN address when Tailscale
+reports one, then the MagicDNS name), then the last address that worked (~/.cache/froggy/zero-host-last).
+SSH user: $FROGGY_ZERO_USER (default swyr). Logs and pid file: ~/.cache/froggy/.
+"""
+import argparse, collections, ctypes, ctypes.util, datetime, json, os, re, select, shutil, signal, socket, subprocess
+import sys, threading, time, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+DEFAULT_PORT = 7885
+CAM_PORT, SSH_PORT = 8554, 22
+ZERO_NAME = "froggy-zero"
+ZERO_USER = os.environ.get("FROGGY_ZERO_USER", "swyr")
+if not re.fullmatch(r"[a-z_][a-z0-9_-]*", ZERO_USER):
+    raise SystemExit("Invalid FROGGY_ZERO_USER")
+CACHE = os.path.expanduser(os.environ.get("FROGGY_RUN_DIR", "~/.cache/froggy"))
+CONFIG_HOST = os.path.expanduser("~/.config/froggy/zero-host")
+LAST_HOST = os.path.join(CACHE, "zero-host-last")
+FFMPEG = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+FFPROBE = shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe"
+TAILSCALE = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+
+NODATA_S = 4.0       # connected but no bytes this long: the camera is not sending
+STALL_S = 3.0        # was streaming, no frame this long: drop the connection and reconnect
+PING_EVERY_S = 3.0   # liveness ping while holding a silent connection
+PING_FAILS = 3       # consecutive ping failures that mean offline
+SSH_CHECK_EVERY_S = 60.0
+AUD_GAP_S = 0.010    # socket quiet this long after data: feed an access unit delimiter
+AUD = b"\x00\x00\x00\x01\x09\xf0"
+
+LABELS = {"offline": "Pi offline", "no_camera": "Pi online, camera not detected", "streaming": "Streaming"}
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def pidfile(port):
+    return os.path.join(CACHE, f"cam-view-{port}.pid")
+
+
+# ------------------------------------------------------------------ JPEG splitting
+def split_jpegs(buf):
+    """Return (frames, rest): complete JPEGs (SOI..EOI) found in buf, walking marker segments so
+    bytes inside headers are never taken for an EOI; entropy data is byte-stuffed."""
+    frames, pos, n = [], 0, len(buf)
+    while True:
+        s = buf.find(b"\xff\xd8", pos)
+        if s < 0:
+            return frames, b""
+        i, end = s + 2, -1
+        while i + 4 <= n:
+            if buf[i] != 0xFF:
+                i += 1; continue
+            m = buf[i + 1]
+            if m == 0xFF:
+                i += 1; continue
+            if m == 0xD9:
+                end = i + 2; break
+            if 0xD0 <= m <= 0xD7 or m == 0x01:
+                i += 2; continue
+            seglen = (buf[i + 2] << 8) | buf[i + 3]
+            if m == 0xDA:  # start of scan: header, then entropy data up to the next real marker
+                j = i + 2 + seglen
+                while True:
+                    k = buf.find(b"\xff", j)
+                    if k < 0 or k + 1 >= n:
+                        j = -1; break
+                    nm = buf[k + 1]
+                    if nm == 0x00 or 0xD0 <= nm <= 0xD7:
+                        j = k + 2; continue
+                    break
+                if j < 0:
+                    break
+                i = k; continue
+            i += 2 + seglen
+        if end < 0:
+            return frames, buf[s:]
+        frames.append(bytes(buf[s:end]))
+        pos = end
+
+
+# ------------------------------------------------------------------ H.264 -> JPEG pipelines
+def nal_starts(buf, start):
+    """Yield (start_code_offset, header_offset) for each Annex B start code at or after start."""
+    i = buf.find(b"\x00\x00\x01", start)
+    while i >= 0:
+        s = i - 1 if i > 0 and buf[i - 1] == 0 else i
+        yield s, i + 3
+        i = buf.find(b"\x00\x00\x01", i + 3)
+
+
+class LavcPipeline:
+    """In-process libavcodec (Homebrew ffmpeg's dylibs via ctypes): h264 decode (low_delay, 1 thread)
+    -> limited-to-full range LUT -> mjpeg encode. Access units are cut at the next unit's first NAL,
+    or when the socket goes quiet (gap) after slice data, so a frame never waits for the next one.
+    Measured: no added frame of delay (the ffmpeg CLI holds about two frames, 65 ms at 30 fps).
+    Struct offsets used: AVPacket data +24 size +32; AVFrame data[] +0, linesize[] +64,
+    width +104, height +108, format +116 (stable since FFmpeg 4)."""
+    name = "libavcodec in-process"
+
+    def __init__(self, on_frame, quality=4):
+        def load(n):
+            for path in (f"/opt/homebrew/lib/lib{n}.dylib", f"/usr/local/lib/lib{n}.dylib", ctypes.util.find_library(n)):
+                if path and os.path.exists(path):
+                    return ctypes.CDLL(path)
+            raise OSError(f"lib{n} not found")
+        self.avc, self.avu = load("avcodec"), load("avutil")
+        V, I, C = ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p
+        for lib, sigs in ((self.avc, [("avcodec_find_decoder_by_name", V, [C]), ("avcodec_find_encoder_by_name", V, [C]),
+                                      ("avcodec_alloc_context3", V, [V]), ("avcodec_open2", I, [V, V, V]),
+                                      ("avcodec_free_context", None, [V]),
+                                      ("av_packet_alloc", V, []), ("av_new_packet", I, [V, I]),
+                                      ("av_packet_free", None, [V]),
+                                      ("avcodec_send_packet", I, [V, V]), ("avcodec_receive_frame", I, [V, V]),
+                                      ("avcodec_send_frame", I, [V, V]), ("avcodec_receive_packet", I, [V, V]),
+                                      ("av_packet_unref", None, [V])]),
+                          (self.avu, [("av_frame_alloc", V, []), ("av_frame_unref", None, [V]),
+                                      ("av_frame_free", None, [V]),
+                                      ("av_frame_get_buffer", I, [V, I]),
+                                      ("av_opt_set", I, [V, C, C, I]), ("av_opt_set_int", I, [V, C, ctypes.c_int64, I]),
+                                      ("av_opt_get_int", I, [V, C, I, ctypes.POINTER(ctypes.c_int64)]),
+                                      ("av_log_set_level", None, [I])])):
+            for n, res, argt in sigs:
+                f = getattr(lib, n); f.restype = res; f.argtypes = argt
+        self.avu.av_log_set_level(8)  # fatal only: frames before the first keyframe are expected errors
+        codec = self.avc.avcodec_find_decoder_by_name(b"h264")
+        self.dec = self.avc.avcodec_alloc_context3(codec)
+        self.avu.av_opt_set(self.dec, b"flags", b"+low_delay", 0)
+        self.avu.av_opt_set_int(self.dec, b"threads", 1, 0)
+        if self.avc.avcodec_open2(self.dec, codec, None) < 0:
+            raise OSError("h264 decoder did not open")
+        self.enc, self.enc_size, self.quality = None, None, quality
+        self.pkt, self.epkt = self.avc.av_packet_alloc(), self.avc.av_packet_alloc()
+        self.frame, self.out = self.avu.av_frame_alloc(), self.avu.av_frame_alloc()
+        self.on_frame = on_frame
+        self.buf, self.scan, self.has_slice, self.cut, self.flushed = bytearray(), 0, False, 0, False
+        full = lambda v, lo, hi: max(0, min(255, round((v - lo) * 255 / (hi - lo))))
+        self.lut_y = bytes(full(v, 16, 235) for v in range(256))
+        self.lut_c = bytes(max(0, min(255, round((v - 128) * 255 / 224 + 128))) for v in range(256))
+
+    def alive(self):
+        return True
+
+    # ---- access unit framing
+    def write(self, data):
+        if self.flushed:
+            self.flushed = False
+            if not (data.startswith(b"\x00\x00\x01") or data.startswith(b"\x00\x00\x00\x01")):
+                # the gap flush cut a frame: drop its tail up to the next start code
+                self.cut += 1
+                k = data.find(b"\x00\x00\x01")
+                if k < 0:
+                    self.flushed = True
+                    return
+                data = data[k - 1 if k > 0 and data[k - 1] == 0 else k:]
+        self.buf += data
+        cut_at = 0
+        for s, h in nal_starts(self.buf, self.scan):
+            if h + 1 >= len(self.buf):
+                break  # need the header and one more byte; rescan from here later
+            t = self.buf[h] & 0x1F
+            first_slice = t in (1, 5) and (self.buf[h + 1] & 0x80)
+            if self.has_slice and (t in (6, 7, 8, 9) or first_slice):
+                self.decode(bytes(self.buf[cut_at:s])); cut_at, self.has_slice = s, False
+            if t in (1, 5):
+                self.has_slice = True
+            self.scan = h
+        if cut_at:
+            del self.buf[:cut_at]; self.scan -= cut_at
+        self.scan = max(self.scan, 0)
+
+    def gap(self):
+        if self.has_slice and self.buf:
+            self.decode(bytes(self.buf))
+            self.buf.clear(); self.scan, self.has_slice, self.flushed = 0, False, True
+
+    # ---- decode + encode
+    def decode(self, au):
+        if self.avc.av_new_packet(self.pkt, len(au)) < 0:
+            return
+        ctypes.memmove(ctypes.c_void_p.from_address(self.pkt + 24).value, au, len(au))
+        rc = self.avc.avcodec_send_packet(self.dec, self.pkt)
+        self.avc.av_packet_unref(self.pkt)
+        if rc < 0:
+            return
+        while self.avc.avcodec_receive_frame(self.dec, self.frame) == 0:
+            try:
+                jpg = self.encode(self.frame)
+            finally:
+                self.avu.av_frame_unref(self.frame)
+            if jpg:
+                self.on_frame(jpg)
+
+    def encode(self, f):
+        w, h, fmt = (ctypes.c_int.from_address(f + o).value for o in (104, 108, 116))
+        if fmt not in (0, 12) or w <= 0 or h <= 0:   # yuv420p / yuvj420p only
+            return None
+        if self.enc_size != (w, h):
+            if self.enc:
+                self.avc.avcodec_free_context(ctypes.byref(ctypes.c_void_p(self.enc)))
+            codec = self.avc.avcodec_find_encoder_by_name(b"mjpeg")
+            e = self.avc.avcodec_alloc_context3(codec)
+            for k, v in ((b"video_size", f"{w}x{h}".encode()), (b"pixel_format", b"yuvj420p"),
+                         (b"time_base", b"1/30"), (b"color_range", b"pc"), (b"flags", b"+qscale"),
+                         (b"threads", b"1")):
+                self.avu.av_opt_set(e, k, v, 0)
+            self.avu.av_opt_set_int(e, b"global_quality", self.quality * 118, 0)   # FF_QP2LAMBDA = 118
+            if self.avc.avcodec_open2(e, codec, None) < 0:
+                raise OSError("mjpeg encoder did not open")
+            self.enc, self.enc_size = e, (w, h)
+        rng = ctypes.c_int64(0)
+        self.avu.av_opt_get_int(self.dec, b"color_range", 0, ctypes.byref(rng))
+        limited = fmt == 0 and rng.value != 2       # AVCOL_RANGE_JPEG = 2
+        o = self.out
+        for off, val in ((104, w), (108, h), (116, 12)):
+            ctypes.c_int.from_address(o + off).value = val
+        if self.avu.av_frame_get_buffer(o, 0) < 0:
+            return None
+        try:
+            for pl, (pw, ph) in enumerate(((w, h), ((w + 1) // 2, (h + 1) // 2), ((w + 1) // 2, (h + 1) // 2))):
+                src = ctypes.c_void_p.from_address(f + 8 * pl).value
+                dst = ctypes.c_void_p.from_address(o + 8 * pl).value
+                sl = ctypes.c_int.from_address(f + 64 + 4 * pl).value
+                dl = ctypes.c_int.from_address(o + 64 + 4 * pl).value
+                lut = self.lut_y if pl == 0 else self.lut_c
+                if sl == dl:
+                    blk = ctypes.string_at(src, sl * (ph - 1) + pw)
+                    ctypes.memmove(dst, blk.translate(lut) if limited else blk, len(blk))
+                else:
+                    for r in range(ph):
+                        row = ctypes.string_at(src + r * sl, pw)
+                        ctypes.memmove(dst + r * dl, row.translate(lut) if limited else row, pw)
+            # quality per frame: AVFrame.quality is not at a stable offset, the encoder falls back
+            # to global_quality with +qscale
+            if self.avc.avcodec_send_frame(self.enc, o) < 0:
+                return None
+        finally:
+            self.avu.av_frame_unref(o)
+        jpg = None
+        while self.avc.avcodec_receive_packet(self.enc, self.epkt) == 0:
+            d = ctypes.c_void_p.from_address(self.epkt + 24).value
+            n = ctypes.c_int.from_address(self.epkt + 32).value
+            jpg = ctypes.string_at(d, n)
+            self.avc.av_packet_unref(self.epkt)
+        return jpg
+
+    def close(self):
+        for fr in (self.frame, self.out):
+            self.avu.av_frame_free(ctypes.byref(ctypes.c_void_p(fr)))
+        for pk in (self.pkt, self.epkt):
+            self.avc.av_packet_free(ctypes.byref(ctypes.c_void_p(pk)))
+        for c in (self.dec, self.enc):
+            if c:
+                self.avc.avcodec_free_context(ctypes.byref(ctypes.c_void_p(c)))
+        self.dec = self.enc = None
+
+
+class CliPipeline:
+    """Fallback when the libavcodec dylibs cannot be loaded: the ffmpeg CLI (holds about two frames).
+    An access unit delimiter is written on each gap so its parser releases the finished frame."""
+    name = "ffmpeg CLI"
+
+    def __init__(self, on_frame, port):
+        os.makedirs(CACHE, exist_ok=True)
+        self.errlog = open(os.path.join(CACHE, f"cam-view-ffmpeg-{port}.log"), "ab")
+        self.ff = subprocess.Popen(
+            [FFMPEG, "-hide_banner", "-loglevel", "error", "-threads", "1", "-flags", "low_delay",
+             "-probesize", "32", "-analyzeduration", "0", "-f", "h264", "-i", "pipe:0",
+             "-an", "-fps_mode", "passthrough", "-c:v", "mjpeg", "-q:v", "4", "-pix_fmt", "yuvj420p",
+             "-flush_packets", "1", "-f", "image2pipe", "pipe:1"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errlog, bufsize=0)
+        self.cut = 0
+        self.on_frame = on_frame
+        self.rt = threading.Thread(target=self.reader, daemon=True); self.rt.start()
+
+    def reader(self):
+        buf, fd = b"", self.ff.stdout.fileno()
+        while True:
+            try:
+                chunk = os.read(fd, 262144)
+            except OSError:
+                break
+            if not chunk:
+                break
+            frames, buf = split_jpegs(buf + chunk)
+            for jpg in frames:
+                self.on_frame(jpg)
+
+    def write(self, data):
+        self.ff.stdin.write(data)
+
+    def gap(self):
+        self.ff.stdin.write(AUD)
+
+    def alive(self):
+        return self.ff.poll() is None
+
+    def close(self):
+        try: self.ff.stdin.close()
+        except OSError: pass
+        try:
+            self.ff.terminate(); self.ff.wait(timeout=3)
+        except Exception:
+            self.ff.kill()
+        self.rt.join(timeout=2)
+        self.errlog.close()
+
+
+def make_pipeline(on_frame, args):
+    if not args.cli_decoder:
+        try:
+            return LavcPipeline(on_frame)
+        except Exception as e:
+            log("libavcodec in-process unavailable, using the ffmpeg CLI:", e)
+    return CliPipeline(on_frame, args.port)
+
+
+# ------------------------------------------------------------------ viewer core
+class Viewer:
+    def __init__(self, args):
+        self.args = args
+        self.cam_port = args.cam_port
+        self.ssh_port = args.ssh_port
+        self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self.state, self.detail = "offline", "Looking for the Pi."
+        self.since = time.time()
+        self.host, self.host_source = None, None
+        self.tried = []
+        self.frame, self.seq, self.frame_idx = None, 0, 0
+        self.frame_times = collections.deque(maxlen=120)
+        self.last_frame_t = None
+        self.stream_gen = 0
+        self.camera_check = None   # None unknown, True unicam present, False absent
+        self.camera_check_t = None
+        self.size = None
+        self.pipeline = None
+        self.cut_frames = 0
+        self.running = True
+
+    # ---- state
+    def set_state(self, state, detail):
+        with self.lock:
+            if state != self.state:
+                self.since = time.time()
+                log(f"state {self.state} -> {state}: {detail}")
+            self.state, self.detail = state, detail
+
+    def status(self):
+        with self.lock:
+            now = time.time()
+            ft = [t for t in self.frame_times if now - t <= 2.0]
+            fps = round((len(ft) - 1) / (ft[-1] - ft[0]), 1) if len(ft) >= 3 and ft[-1] > ft[0] else 0.0
+            age = round(now - self.last_frame_t, 2) if self.last_frame_t else None
+            return {
+                "state": self.state, "label": LABELS[self.state], "detail": self.detail,
+                "host": self.host, "host_source": self.host_source, "cam_port": self.cam_port,
+                "fps": fps if self.state == "streaming" else 0.0, "last_frame_age_s": age,
+                "since": datetime.datetime.fromtimestamp(self.since).isoformat(timespec="seconds"),
+                "since_epoch": round(self.since, 3), "since_age_s": round(now - self.since, 1),
+                "camera_check": self.camera_check, "frames_total": self.seq,
+                "stream_gen": self.stream_gen, "size": self.size, "tried": self.tried,
+                "pipeline": self.pipeline, "cut_frames": self.cut_frames,
+                "now": datetime.datetime.fromtimestamp(now).isoformat(timespec="seconds"),
+            }
+
+    def publish(self, jpg, idx):
+        with self.cond:
+            self.frame, self.frame_idx = jpg, idx
+            self.seq += 1
+            t = time.time()
+            self.frame_times.append(t)
+            self.last_frame_t = t
+            self.cond.notify_all()
+
+    # ---- host resolution
+    def candidates(self):
+        if self.args.host:
+            return [(self.args.host, "--host")]
+        out = []
+        env = os.environ.get("FROGGY_ZERO", "").strip()
+        if env:
+            out.append((env, "$FROGGY_ZERO"))
+        try:
+            with open(CONFIG_HOST) as f:
+                h = f.readline().strip()
+            if h:
+                out.append((h, "~/.config/froggy/zero-host"))
+        except OSError:
+            pass
+        direct = self.tailscale_direct()
+        if direct:
+            out.append((direct, "Tailscale froggy-zero, direct address"))
+        out.append((ZERO_NAME, "Tailscale name"))
+        try:
+            with open(LAST_HOST) as f:
+                h = f.readline().strip()
+            if h:
+                out.append((h, "last address that worked"))
+        except OSError:
+            pass
+        seen, uniq = set(), []
+        for h, s in out:
+            if h not in seen and re.fullmatch(r"[A-Za-z0-9.:_-]+", h):
+                seen.add(h); uniq.append((h, s))
+        return uniq
+
+    def tailscale_direct(self):
+        if not os.path.exists(TAILSCALE):
+            return None
+        try:
+            r = subprocess.run([TAILSCALE, "status", "--json"], capture_output=True, text=True, timeout=4)
+            d = json.loads(r.stdout)
+            for p in (d.get("Peer") or {}).values():
+                if p.get("HostName") == ZERO_NAME and p.get("Online") and p.get("CurAddr"):
+                    return p["CurAddr"].rsplit(":", 1)[0].strip("[]")
+        except Exception:
+            pass
+        return None
+
+    def ping(self, host):
+        if self.args.no_ping:
+            return False
+        try:
+            return subprocess.run(["/sbin/ping", "-c", "1", "-W", "1000", "-q", host],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3).returncode == 0
+        except Exception:
+            return False
+
+    @staticmethod
+    def tcp_open(host, port, timeout=1.5):
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
+    def resolve(self):
+        """First candidate that answers. Ping first (costs the Pi nothing); TCP only if no ping answers.
+        In self-test mode (--no-ping) the probe is TCP to the fake ssh and camera ports."""
+        cands = self.candidates()
+        with self.lock:
+            self.tried = [h for h, _ in cands]
+        for h, s in cands:
+            if self.ping(h):
+                return h, s
+        ports = [self.ssh_port, self.cam_port] if self.args.no_ping else [self.ssh_port]
+        for h, s in cands:
+            for p in ports:
+                if self.tcp_open(h, p):
+                    return h, s
+        return None, None
+
+    def remember(self, host):
+        if self.args.host or self.args.no_cache:
+            return
+        try:
+            os.makedirs(CACHE, exist_ok=True)
+            with open(LAST_HOST, "w") as f:
+                f.write(host + "\n")
+        except OSError:
+            pass
+
+    # ---- camera check (one light read-only SSH command)
+    def ssh_camera_check(self, host):
+        if self.args.no_ssh_check:
+            return
+        try:
+            r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
+                                "-o", "StrictHostKeyChecking=accept-new", f"{ZERO_USER}@{host}",
+                                "cat /sys/class/video4linux/*/name 2>/dev/null"],
+                               capture_output=True, text=True, timeout=15)
+            res = ("unicam" in r.stdout) if r.returncode == 0 else None
+        except Exception:
+            res = None
+        with self.lock:
+            self.camera_check, self.camera_check_t = res, time.time()
+
+    def no_camera_detail(self):
+        if self.camera_check is True:
+            return "The Pi reports a camera, but no video is arriving yet. Wait 10 seconds; if it stays like this, reboot the Pi."
+        if self.camera_check is False:
+            return "The Pi is up and says no camera is connected."
+        return "The Pi is up, but no video is arriving from the camera."
+
+    # ---- main loop
+    def run(self):
+        while self.running:
+            host, src = self.resolve()
+            if not host:
+                self.set_state("offline", "No answer from " + ", ".join(self.tried) + ". Retrying every few seconds.")
+                with self.lock:
+                    self.host, self.host_source = (self.tried[0] if self.tried else None), None
+                self._sleep(2.0)
+                continue
+            with self.lock:
+                self.host, self.host_source = host, src
+            self.remember(host)
+            try:
+                sock = socket.create_connection((host, self.cam_port), timeout=3)
+            except OSError as e:
+                self.set_state("no_camera", f"The Pi answers, but its camera service is not accepting connections on port {self.cam_port} ({e.strerror or e}). It may still be starting up.")
+                self._sleep(3.0)
+                continue
+            try:
+                self.session(host, sock)
+            except Exception as e:
+                log("session error:", repr(e))
+            self._sleep(1.0)
+
+    def _sleep(self, s):
+        end = time.time() + s
+        while self.running and time.time() < end:
+            time.sleep(0.1)
+
+    def session(self, host, sock):
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for opt, val in (("TCP_KEEPALIVE", 5), ("TCP_KEEPIDLE", 5), ("TCP_KEEPINTVL", 2), ("TCP_KEEPCNT", 3)):
+            if hasattr(socket, opt):
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), val)
+                except OSError:
+                    pass
+        sock.setblocking(False)
+        frames_here = [0]
+        t0 = time.time()
+
+        def on_frame(jpg):
+            if frames_here[0] == 0:
+                with self.lock:
+                    self.stream_gen += 1
+                    self.size = jpeg_size(jpg)
+            self.publish(jpg, frames_here[0])
+            frames_here[0] += 1
+            self.set_state("streaming", f"Video from {host}:{self.cam_port}.")
+        pipe = make_pipeline(on_frame, self.args)
+        with self.lock:
+            self.pipeline = pipe.name
+        bytes_total, pending = 0, False
+        last_ping, ping_fails, ping_proc = 0.0, 0, None
+        reason = ""
+        try:
+            while self.running:
+                r, _, _ = select.select([sock], [], [], AUD_GAP_S if pending else 0.25)
+                now = time.time()
+                if r:
+                    try:
+                        data = sock.recv(262144)
+                    except (BlockingIOError, InterruptedError):
+                        continue
+                    except OSError as e:
+                        reason = f"connection error: {e}"; break
+                    if not data:
+                        reason = "the Pi closed the connection"; break
+                    bytes_total += len(data)
+                    pipe.write(data)
+                    pending = not self.args.no_aud
+                    continue
+                if pending:
+                    pipe.gap()   # socket quiet after data: the frame is complete, release it now
+                    pending = False
+                    with self.lock:
+                        self.cut_frames = pipe.cut
+                if not pipe.alive():
+                    reason = "the decoder stopped"; break
+                if frames_here[0]:
+                    if self.last_frame_t and now - self.last_frame_t > STALL_S:
+                        reason = "video stopped"; break
+                    continue
+                if bytes_total and now - t0 > 8.0:
+                    reason = "bytes arrive but nothing decodes"; break
+                if not bytes_total and now - t0 > NODATA_S:
+                    if self.state != "no_camera":
+                        threading.Thread(target=self.ssh_camera_check, args=(host,), daemon=True).start()
+                    elif self.camera_check_t is None or now - self.camera_check_t > SSH_CHECK_EVERY_S:
+                        with self.lock:
+                            self.camera_check_t = now  # throttle before the check thread finishes
+                        threading.Thread(target=self.ssh_camera_check, args=(host,), daemon=True).start()
+                    self.set_state("no_camera", self.no_camera_detail())
+                    # liveness of a silent connection: ping, cheap for the Pi
+                    if not self.args.no_ping:
+                        if ping_proc is not None and ping_proc.poll() is not None:
+                            ping_fails = 0 if ping_proc.returncode == 0 else ping_fails + 1
+                            ping_proc = None
+                            if ping_fails >= PING_FAILS:
+                                reason = "the Pi stopped answering ping"; break
+                        if ping_proc is None and now - last_ping > PING_EVERY_S:
+                            last_ping = now
+                            ping_proc = subprocess.Popen(["/sbin/ping", "-c", "1", "-W", "1000", "-q", host],
+                                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (BrokenPipeError, OSError) as e:
+            reason = reason or f"decoder pipe: {e}"
+        finally:
+            log(f"session with {host} ended after {time.time() - t0:.1f} s: {reason or 'stopping'}"
+                f" ({bytes_total} bytes, {frames_here[0]} frames, {pipe.cut} cut frames, {pipe.name})")
+            try: sock.close()
+            except OSError: pass
+            pipe.close()
+            if ping_proc is not None:
+                try: ping_proc.wait(timeout=3)
+                except Exception: pass
+        if self.running and reason:
+            # Not a final state: the next loop decides offline / no_camera / streaming.
+            with self.lock:
+                if self.state == "streaming":
+                    self.detail = f"Reconnecting: {reason}."
+
+
+def jpeg_size(jpg):
+    i = 2
+    while i + 9 < len(jpg):
+        if jpg[i] != 0xFF:
+            i += 1; continue
+        m = jpg[i + 1]
+        if m in (0xC0, 0xC1, 0xC2):
+            return [(jpg[i + 7] << 8) | jpg[i + 8], (jpg[i + 5] << 8) | jpg[i + 6]]
+        i += 2 + ((jpg[i + 2] << 8) | jpg[i + 3])
+    return None
+
+
+# ------------------------------------------------------------------ web page
+PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Froggy camera</title>
+<style>
+  :root { --ink:#111; --bg:#fff; --red:#c62828; --amber:#f2a900; --green:#1b8a3a; --line:#d9d9d9; }
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--ink);
+    font:20px/1.35 -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; }
+  body { display:flex; flex-direction:column; }
+  #bar { display:flex; align-items:center; gap:24px; padding:14px 22px; color:#fff; background:var(--red); }
+  #bar.no_camera { background:var(--amber); color:#111; }
+  #bar.streaming { background:var(--green); }
+  #bar.lost { background:#111; }
+  #label { font-size:40px; font-weight:800; letter-spacing:.2px; flex:1 1 auto; }
+  #nums { font-size:24px; font-weight:700; text-align:right; white-space:nowrap; }
+  #meta { display:flex; flex-wrap:wrap; gap:6px 28px; padding:10px 22px; border-bottom:1px solid var(--line); font-size:19px; }
+  #meta b { font-weight:700; }
+  #main { flex:1 1 auto; min-height:0; display:flex; }
+  #video { flex:1 1 auto; min-height:0; display:none; background:#000; align-items:center; justify-content:center; }
+  #video img { width:100%; height:100%; object-fit:contain; display:block; }
+  #help { flex:1 1 auto; padding:28px 34px; font-size:28px; max-width:1100px; }
+  #help h2 { font-size:34px; margin:0 0 14px; }
+  #help ol { margin:10px 0 0; padding-left:1.3em; }
+  #help li { margin:10px 0; }
+  #help p { margin:12px 0; }
+  #detail { margin-top:22px; font-size:22px; }
+  body.streaming #video { display:flex; }
+  body.streaming #help { display:none; }
+</style></head>
+<body class="offline">
+<div id="bar" class="offline"><div id="label">Pi offline</div><div id="nums"></div></div>
+<div id="meta">
+  <span>Host: <b id="host">none yet</b></span>
+  <span>State since: <b id="since">now</b></span>
+  <span>Last frame: <b id="age">none</b></span>
+  <span>Updated: <b id="upd">now</b></span>
+</div>
+<div id="main">
+  <div id="video"><img id="img" alt="Froggy camera video"></div>
+  <div id="help"></div>
+</div>
+<script>
+const HELP = {
+  offline: `<h2>The camera Pi is not answering.</h2>
+    <ol><li>Check the Pi Zero has power: its green light should be on or flickering.</li>
+    <li>After power on it needs about a minute to join campus Wi-Fi and Tailscale.</li>
+    <li>This page keeps trying on its own. Nothing to click.</li></ol>`,
+  no_camera: `<h2>The Pi is on, but the camera is not detected.</h2>
+    <ol><li>Unplug the Pi Zero.</li>
+    <li>Reseat the camera ribbon cable at both ends, contacts facing the right way, and hold the connector clip shut (its clip is broken).</li>
+    <li>Plug the Pi back in. The camera is only detected when the Pi starts, so it must reboot.</li>
+    <li>This page switches to the video on its own about a minute later.</li></ol>`,
+  lost: `<h2>The viewer program is not running.</h2>
+    <p>Start it again with <b>froggy-cam-view</b> in Terminal. This page reconnects on its own.</p>`
+};
+const LABEL_LOST = "Viewer stopped";
+const $ = id => document.getElementById(id);
+let shown = null, gen = -1, imgOn = false;
+function ago(s) {
+  if (s == null) return "none";
+  if (s < 1) return Math.round(s * 1000) + " ms ago";
+  if (s < 90) return s.toFixed(1) + " s ago";
+  if (s < 5400) return Math.round(s / 60) + " min ago";
+  return (s / 3600).toFixed(1) + " h ago";
+}
+function startImg() { $("img").src = "/stream.mjpg?t=" + Date.now(); imgOn = true; }
+function stopImg() { if (imgOn) { $("img").removeAttribute("src"); imgOn = false; } }
+$("img").addEventListener("error", () => { imgOn = false; setTimeout(() => { if (shown === "streaming") startImg(); }, 1000); });
+function render(st) {
+  const s = st ? st.state : "lost";
+  if (s !== shown) {
+    document.body.className = s; $("bar").className = s;
+    $("help").innerHTML = (HELP[s] || "") + '<div id="detail"></div>';
+    shown = s;
+  }
+  $("label").textContent = st ? st.label : LABEL_LOST;
+  if (!st) { $("nums").textContent = ""; stopImg(); return; }
+  $("nums").textContent = s === "streaming" ? `${st.fps.toFixed(1)} fps · last frame ${ago(st.last_frame_age_s)}` : "";
+  $("host").textContent = st.host ? (st.host + (st.host_source ? " (" + st.host_source + ")" : "")) : "none yet";
+  $("since").textContent = st.since.replace("T", " ") + " (" + ago(st.since_age_s) + ")";
+  $("age").textContent = ago(st.last_frame_age_s);
+  $("upd").textContent = st.now.replace("T", " ");
+  const d = $("detail"); if (d) d.textContent = st.detail || "";
+  if (s === "streaming") { if (!imgOn || st.stream_gen !== gen) { gen = st.stream_gen; startImg(); } }
+  else stopImg();
+}
+let wasLost = false;
+async function poll() {
+  try {
+    const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 2000);
+    const r = await fetch("/status.json", { cache: "no-store", signal: ctl.signal });
+    clearTimeout(t);
+    const st = await r.json();
+    if (wasLost) { imgOn = false; wasLost = false; }
+    render(st);
+  } catch (e) { wasLost = true; render(null); }
+  setTimeout(poll, 500);
+}
+poll();
+</script>
+</body></html>
+"""
+
+
+def make_handler(viewer):
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, ctype, body):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0]
+            if path in ("/", "/index.html"):
+                return self._send(200, "text/html; charset=utf-8", PAGE.encode())
+            if path == "/status.json":
+                return self._send(200, "application/json", json.dumps(viewer.status()).encode())
+            if path == "/stream.mjpg":
+                return self.mjpeg()
+            if path == "/frame.jpg":
+                with viewer.lock:
+                    f = viewer.frame
+                return self._send(200, "image/jpeg", f) if f else self._send(404, "text/plain", b"no frame yet\n")
+            self._send(404, "text/plain", b"not found\n")
+
+        def mjpeg(self):
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Pragma", "no-cache")
+            self.end_headers()
+            try:
+                self.wfile.write(b"--frame\r\n")
+                with viewer.lock:
+                    fresh = viewer.last_frame_t and time.time() - viewer.last_frame_t < 1.0
+                    last = viewer.seq - 1 if fresh else viewer.seq
+                while viewer.running:
+                    with viewer.cond:
+                        if viewer.seq == last:
+                            viewer.cond.wait(timeout=1.0)
+                        if viewer.seq == last:
+                            continue
+                        last, jpg, idx = viewer.seq, viewer.frame, viewer.frame_idx  # newest only
+                    # ending each part with the next boundary makes browsers paint it at once;
+                    # X-Frame is the frame's index within the current Pi connection
+                    self.wfile.write(b"Content-Type: image/jpeg\r\nContent-Length: %d\r\nX-Frame: %d\r\n\r\n"
+                                     % (len(jpg), idx) + jpg + b"\r\n--frame\r\n")
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+    return H
+
+
+def serve(args):
+    os.makedirs(CACHE, exist_ok=True)
+    viewer = Viewer(args)
+    httpd = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(viewer))
+    httpd.daemon_threads = True
+    pf = pidfile(args.port)
+    if not args.no_pidfile:
+        with open(pf, "w") as f:
+            f.write(f"{os.getpid()}\n")
+
+    def stop(*_):
+        viewer.running = False
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    threading.Thread(target=viewer.run, daemon=True).start()
+    log(f"froggy-cam-view serving http://127.0.0.1:{args.port}/ (pid {os.getpid()})")
+    try:
+        httpd.serve_forever(poll_interval=0.25)
+    finally:
+        viewer.running = False
+        time.sleep(0.5)
+        if not args.no_pidfile:
+            try:
+                with open(pf) as f:
+                    if f.read().strip() == str(os.getpid()):
+                        os.remove(pf)
+            except OSError:
+                pass
+        log("stopped")
+
+
+# ------------------------------------------------------------------ start / stop
+def get_status(port, timeout=1.5):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/status.json", timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def our_pid(port):
+    """PID from the pid file, only if that process is still this tool."""
+    try:
+        with open(pidfile(port)) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    try:
+        cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout
+    except OSError:
+        return None
+    return pid if "froggy-cam-view" in cmd else None
+
+
+def start(args):
+    url = f"http://127.0.0.1:{args.port}/"
+    pid = our_pid(args.port)
+    if pid:
+        print(f"already running (pid {pid}): {url}")
+    else:
+        os.makedirs(CACHE, exist_ok=True)
+        cmd = [sys.executable, os.path.abspath(__file__), "--foreground", "--no-open", "--port", str(args.port)]
+        if args.host:
+            cmd += ["--host", args.host]
+        logf = open(os.path.join(CACHE, f"cam-view-{args.port}.log"), "ab")
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+        for _ in range(50):
+            time.sleep(0.1)
+            if p.poll() is not None:
+                print(f"froggy-cam-view failed to start; see {logf.name}", file=sys.stderr)
+                return 1
+            try:
+                get_status(args.port, 0.5); break
+            except Exception:
+                pass
+        print(f"froggy-cam-view running (pid {p.pid}): {url}")
+        print(f"stop with: froggy-cam-view --stop{'' if args.port == DEFAULT_PORT else f' --port {args.port}'}")
+    if not args.no_open:
+        subprocess.run(["open", "-g", url])
+    return 0
+
+
+def stop_cmd(args):
+    pid = our_pid(args.port)
+    if not pid:
+        print(f"froggy-cam-view is not running on port {args.port}")
+        return 0
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(50):
+        time.sleep(0.1)
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            print(f"stopped (pid {pid})")
+            return 0
+    print(f"pid {pid} did not stop within 5 s", file=sys.stderr)
+    return 1
+
+
+# ------------------------------------------------------------------ self-test
+class FakeSilent:
+    """Accepts connections and sends nothing, like the Pi relay with no camera."""
+    def __init__(self, port):
+        self.srv = socket.socket(); self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", port)); self.srv.listen(8); self.conns = []; self.on = True
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def loop(self):
+        while self.on:
+            try:
+                c, _ = self.srv.accept(); self.conns.append(c)
+            except OSError:
+                break
+
+    def close(self):
+        self.on = False
+        for c in self.conns + [self.srv]:
+            try: c.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+            try: c.close()
+            except OSError: pass
+
+
+def split_access_units(data):
+    """Split raw Annex B H.264 into access units (SPS/PPS/SEI go with the following slice)."""
+    starts = []
+    i = data.find(b"\x00\x00\x01")
+    while i >= 0:
+        s = i - 1 if i > 0 and data[i - 1] == 0 else i
+        starts.append((s, i + 3))
+        i = data.find(b"\x00\x00\x01", i + 3)
+    aus, cur_start, has_slice = [], 0, False
+    for s, h in starts:
+        t = data[h] & 0x1F
+        new_au = (t in (7, 9) and has_slice) or (t in (1, 5) and has_slice and data[h + 1] & 0x80)
+        if new_au:
+            aus.append(data[cur_start:s]); cur_start, has_slice = s, False
+        if t in (1, 5):
+            has_slice = True
+    aus.append(data[cur_start:])
+    return [a for a in aus if a]
+
+
+class FakeStream:
+    """Serves a pre-encoded 640x480 30 fps ffmpeg test pattern as raw H.264, one access unit per
+    write at 30 fps, every client from its first keyframe. Records when each unit was sent."""
+    def __init__(self, port, aus):
+        self.aus = aus; self.sent = []
+        self.srv = socket.socket(); self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", port)); self.srv.listen(8); self.conns = []; self.on = True
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def loop(self):
+        while self.on:
+            try:
+                c, _ = self.srv.accept()
+            except OSError:
+                break
+            c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.conns.append(c)
+            threading.Thread(target=self.client, args=(c,), daemon=True).start()
+
+    def client(self, c):
+        times = []; self.sent = times
+        t0, k = time.time(), 0
+        try:
+            while self.on:
+                dt = t0 + k / 30.0 - time.time()
+                if dt > 0:
+                    time.sleep(dt)
+                c.sendall(self.aus[k % len(self.aus)])
+                times.append(time.time()); k += 1
+        except OSError:
+            pass
+
+    def close(self):
+        self.on = False
+        for c in self.conns + [self.srv]:
+            try: c.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+            try: c.close()
+            except OSError: pass
+
+
+def free_port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+
+
+def self_test(args):
+    work = os.path.join(CACHE, "cam-view-selftest")
+    os.makedirs(work, exist_ok=True)
+    clip = os.path.join(work, "pattern.h264")
+    r = subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                        "testsrc2=size=640x480:rate=30", "-t", "10", "-c:v", "libx264", "-profile:v", "baseline",
+                        "-tune", "zerolatency", "-threads", "1", "-g", "15", "-bf", "0", "-b:v", "1800k",
+                        "-pix_fmt", "yuv420p", "-x264-params", "repeat-headers=1:aud=0", "-f", "h264", clip],
+                       capture_output=True, text=True)
+    if r.returncode:
+        print("FAIL could not encode the test pattern:", r.stderr.strip()); return 1
+    aus = split_access_units(open(clip, "rb").read())
+    vport, cport, sport = free_port(), free_port(), free_port()
+    cmd = [sys.executable, os.path.abspath(__file__), "--foreground", "--no-open", "--no-pidfile", "--no-cache",
+           "--port", str(vport), "--host", "127.0.0.1", "--cam-port", str(cport), "--ssh-port", str(sport),
+           "--no-ping", "--no-ssh-check"] + (["--no-aud"] if args.no_aud else []) + (["--cli-decoder"] if args.cli_decoder else [])
+    vlog = open(os.path.join(work, "viewer.log"), "w")
+    viewer = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=vlog, stderr=subprocess.STDOUT)
+    results, fakes = [], []
+
+    def check(name, ok, info=""):
+        results.append(ok)
+        print(f"{'PASS' if ok else 'FAIL'} {name}{': ' + info if info else ''}", flush=True)
+
+    def wait_state(want, timeout):
+        end, st = time.time() + timeout, None
+        while time.time() < end:
+            try:
+                st = get_status(vport, 1.0)
+                if st["state"] == want:
+                    return st
+            except Exception:
+                pass
+            time.sleep(0.2)
+        return st
+
+    try:
+        print(f"self-test: viewer on :{vport}, fake camera port :{cport}, fake ssh port :{sport} (nothing opened on screen)")
+        # 1 offline: nothing listening on either port
+        st = wait_state("offline", 10)
+        check("offline: nothing listening", st and st["state"] == "offline", st and st["label"])
+        # 2 no camera: a listener that accepts and sends nothing
+        fakes.append(FakeSilent(cport))
+        t = time.time(); st = wait_state("no_camera", 15)
+        check("no_camera: silent listener", st and st["state"] == "no_camera",
+              st and f"{st['label']} after {time.time() - t:.1f} s")
+        # client watching the browser stream before video exists (like an open page)
+        frames, ftimes = [], []
+        hc = socket.create_connection(("127.0.0.1", vport), timeout=10)
+        hc.sendall(b"GET /stream.mjpg HTTP/1.0\r\nHost: x\r\n\r\n")
+        hc_buf = [b""]
+
+        def http_reader():
+            buf = b""
+            while True:
+                try:
+                    d = hc.recv(262144)
+                except OSError:
+                    break
+                if not d:
+                    break
+                now = time.time(); buf += d
+                while True:
+                    m = re.search(rb"Content-Length: (\d+)\r\nX-Frame: (\d+)\r\n\r\n", buf)
+                    if not m or len(buf) < m.end() + int(m.group(1)):
+                        break
+                    e = m.end() + int(m.group(1))
+                    frames.append(buf[m.end():e]); ftimes.append((now, int(m.group(2))))
+                    buf = buf[e:]
+            hc_buf[0] = buf
+        threading.Thread(target=http_reader, daemon=True).start()
+        # 3 streaming: switch to the test pattern served as raw H.264
+        fakes[-1].close(); time.sleep(0.3)
+        fs = FakeStream(cport, aus); fakes.append(fs)
+        t = time.time(); st = wait_state("streaming", 15)
+        check("streaming: test pattern", st and st["state"] == "streaming",
+              st and f"{st['label']} after {time.time() - t:.1f} s")
+        time.sleep(3.0)
+        st = get_status(vport)
+        check("streaming fps", 25 <= st["fps"] <= 35, f"{st['fps']} fps")
+        check("streaming last_frame_age_s", st["last_frame_age_s"] is not None and st["last_frame_age_s"] < 0.5,
+              f"{st['last_frame_age_s']} s")
+        check("status.json fields", all(k in st for k in ("state", "host", "fps", "last_frame_age_s", "since")),
+              ", ".join(f"{k}={st[k]}" for k in ("state", "host", "fps", "last_frame_age_s", "since")))
+        n = len(frames)
+        ok = n >= 30
+        info = f"{n} JPEG frames on /stream.mjpg"
+        if frames:
+            pth = os.path.join(work, "frame.jpg")
+            with open(pth, "wb") as f:
+                f.write(frames[-1])
+            pr = subprocess.run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                 "stream=codec_name,width,height", "-of", "csv=p=0", pth], capture_output=True, text=True)
+            ok = ok and pr.returncode == 0 and pr.stdout.strip() == "mjpeg,640,480"
+            info += f", last one decodes as {pr.stdout.strip() or pr.stderr.strip()} ({len(frames[-1])} bytes, {pth})"
+        check("stream endpoint returns real image frames", ok, info)
+        # added delay: unit k written by the fake -> JPEG k received by the browser-side client
+        sent = list(fs.sent)
+        d = sorted((t - sent[i]) * 1000 for t, i in ftimes[10:] if i < len(sent))
+        if len(d) >= 30:
+            med, p95 = d[len(d) // 2], d[int(len(d) * 0.95)]
+            print(f"INFO added delay, raw H.264 unit written -> its JPEG at the browser-side client: median {med:.1f} ms,"
+                  f" p95 {p95:.1f} ms, max {d[-1]:.1f} ms ({len(d)} frames; {st.get('pipeline')}, gap flush {'off' if args.no_aud else 'on'})")
+        else:
+            print(f"INFO added delay not measured ({len(sent)} units sent, {len(ftimes)} frames received)")
+        # 4 recovery to offline when the camera end disappears, then back to streaming with no restart
+        fs.close()
+        t = time.time(); st = wait_state("offline", 15)
+        check("recovers to offline when the source vanishes", st and st["state"] == "offline",
+              st and f"after {time.time() - t:.1f} s")
+        fs2 = FakeStream(cport, aus); fakes.append(fs2)
+        t = time.time(); st = wait_state("streaming", 15)
+        check("recovers to streaming with no restart", st and st["state"] == "streaming",
+              st and f"after {time.time() - t:.1f} s, stream_gen {st['stream_gen']}")
+        try:
+            hc.close()
+        except OSError:
+            pass
+        page = urllib.request.urlopen(f"http://127.0.0.1:{vport}/", timeout=3).read().decode()
+        check("page served", "Froggy camera" in page and "/status.json" in page and "/stream.mjpg" in page)
+        check("page has no em dash or dialogs", "—" not in page and "alert(" not in page and "confirm(" not in page)
+    finally:
+        for f in fakes:
+            f.close()
+        viewer.terminate()
+        try:
+            viewer.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            viewer.kill()
+        vlog.close()
+    ok = all(results) and len(results) >= 10
+    print(f"self-test {'PASSED' if ok else 'FAILED'}: {sum(results)}/{len(results)} checks (viewer log {vlog.name})")
+    return 0 if ok else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Froggy Pi Zero camera status and live view page.")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--host", help="Pi address or name (only this one is tried)")
+    ap.add_argument("--no-open", action="store_true", help="do not open the page in the browser")
+    ap.add_argument("--stop", action="store_true", help="stop the instance started here")
+    ap.add_argument("--self-test", action="store_true", help="headless check against local fakes")
+    ap.add_argument("--foreground", action="store_true", help="run the server in this terminal")
+    ap.add_argument("--cam-port", type=int, default=CAM_PORT, help=argparse.SUPPRESS)
+    ap.add_argument("--ssh-port", type=int, default=SSH_PORT, help=argparse.SUPPRESS)
+    ap.add_argument("--no-ping", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--no-ssh-check", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--no-pidfile", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--no-cache", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--no-aud", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--cli-decoder", action="store_true", help="decode with the ffmpeg CLI instead of libavcodec in-process")
+    args = ap.parse_args()
+    if args.host and not re.fullmatch(r"[A-Za-z0-9.:_-]+", args.host):
+        ap.error("bad --host")
+    if args.self_test:
+        return self_test(args)
+    if args.stop:
+        return stop_cmd(args)
+    if args.foreground:
+        serve(args)
+        return 0
+    return start(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
