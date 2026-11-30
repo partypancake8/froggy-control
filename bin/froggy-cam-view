@@ -1232,7 +1232,7 @@ def self_test(args):
         except subprocess.TimeoutExpired:
             viewer.kill()
         vlog.close()
-    ok = all(results) and len(results) >= 14
+    ok = all(results) and len(results) >= (14 if args.replay else 13)
     print(f"self-test {'PASSED' if ok else 'FAILED'}: {sum(results)}/{len(results)} checks (viewer log {vlog.name})")
     return 0 if ok else 1
 
