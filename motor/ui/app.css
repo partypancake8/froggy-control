@@ -23,6 +23,9 @@
 
   --sans:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Tahoma,Arial,sans-serif;
   --fs:clamp(14px,calc(0.45vw + 7.5px),16px);
+  /* floating windows (Setup and help, Diagnostics): distance from the right and bottom window edges. The desktop
+     grid moves them left of the E-STOP column, the stacked layout lifts them above the docked E-STOP bar. */
+  --winr:16px;--winb:16px;
 }
 :root[data-theme="dark"]{
   color-scheme:dark;
@@ -96,7 +99,8 @@ h1{margin:0;font:700 var(--fs)/1.25 var(--sans);color:var(--titlefg);min-width:0
 .flbl{font-weight:600}
 .radios{display:flex;flex-direction:column;gap:4px;min-width:0}
 .radios.two{flex-direction:row}
-.radios.two button{flex:1}
+/* two side by side (CW and CCW): tighter insets so both fit the 1280 px Lab view Trial column */
+.radios.two button{flex:1;gap:5px;padding:4px 6px}
 .radios button{display:flex;align-items:center;gap:8px;text-align:left;padding:4px 10px 4px 8px;min-height:30px}
 .radios button::before{content:"";flex:none;box-sizing:border-box;width:14px;height:14px;border-radius:50%;background:var(--field);border:1px solid var(--btnline)}
 .radios button[aria-checked="true"]{background:var(--sel);color:var(--selfg);font-weight:700}
@@ -169,7 +173,9 @@ h1{margin:0;font:700 var(--fs)/1.25 var(--sans);color:var(--titlefg);min-width:0
 .ttbl td.name,.ttbl td.notes{white-space:normal}
 .ttbl td.notes{min-width:6em;overflow-wrap:anywhere}
 
-/* emergency stop: red round button on a plain yellow ring, 160 px across, always visible */
+/* emergency stop: red round button on a plain yellow ring, 160 px across. Never under anything and never scrolled
+   away: on the desktop grid it heads the right column in both views and the floating windows open left of that
+   column; in the stacked layout it is a full-width bar docked at the bottom of the window. */
 .estopwrap{flex:none;display:flex;justify-content:center;align-items:center;padding:14px 10px 8px}
 .estopring{--es:160px;flex:none;width:var(--es);height:var(--es);border-radius:50%;background:var(--collar);border:1px solid #000;padding:16px}
 #estop{position:relative;z-index:60;display:flex;flex-direction:column;align-items:center;justify-content:center;width:100%;height:100%;border-radius:50%;
@@ -247,7 +253,7 @@ h1{margin:0;font:700 var(--fs)/1.25 var(--sans);color:var(--titlefg);min-width:0
 .trials{flex:1 1 auto;display:flex;flex-direction:column;gap:6px;min-height:150px}
 .lastrun{display:flex;flex-direction:column;gap:6px}
 .lastrun .lbox{align-items:start;flex:none}
-.lastrun .verdict{flex:0 1 auto;min-height:2.8em;overflow:auto}
+.lastrun .verdict{flex:0 1 auto;min-height:2.2em;overflow:auto}
 .verdict{display:flex;align-items:flex-start;gap:6px;margin:0;padding:4px 8px;overflow-wrap:anywhere;background:var(--dro);color:var(--drofg);border:1px solid var(--fieldline);font:700 13px/1.35 var(--sans)}
 .verdict.pass{color:var(--ok)}.verdict.fail{color:var(--bad)}
 .verdict .ic{margin-top:1px}.verdict:not(.pass):not(.fail) .ic{display:none}
@@ -288,8 +294,9 @@ body[data-link="down"] .lamp,body[data-link="down"] .rtband{opacity:.45}
 #confirmtxt{margin:0;font-weight:600;line-height:1.4}
 .dlgbtns{display:flex;justify-content:flex-end;gap:8px;padding:6px 14px 12px;flex-wrap:wrap}
 .dlgbtns .pb{min-width:7em}
-.win.diag{position:fixed;z-index:40;right:16px;top:44px;width:min(600px,calc(100vw - 32px));max-height:calc(100vh - 120px);display:flex;flex-direction:column}
-.win.setup{position:fixed;z-index:41;right:16px;top:44px;width:min(640px,calc(100vw - 32px));max-height:calc(100vh - 60px);display:flex;flex-direction:column}
+.win.diag,.win.setup{position:fixed;right:var(--winr);top:44px;max-height:calc(100vh - 44px - var(--winb));display:flex;flex-direction:column}
+.win.diag{z-index:40;width:min(600px,calc(100vw - var(--winr) - 16px))}
+.win.setup{z-index:41;width:min(640px,calc(100vw - var(--winr) - 16px))}
 /* setup and health: one row per thing a person can check, LED + name + state, and what to do when it is not OK */
 .hrows{display:flex;flex-direction:column;gap:6px;margin-bottom:10px}
 .hrow{display:grid;grid-template-columns:20px 9.5em minmax(0,1fr);align-items:start;gap:4px 8px}
@@ -325,27 +332,32 @@ body[data-link="down"] .lamp,body[data-link="down"] .rtband{opacity:.45}
 .diagline a{color:var(--fg)}
 #rawjson,#logtail{margin:8px 0 0;padding:8px;background:var(--field);color:var(--fieldfg);font:12px/1.35 var(--sans);white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow:auto}
 
-/* ---------- desktop: fixed grid filling the window ---------- */
-@media (min-width:1100px) and (min-height:680px){
+/* ---------- desktop: fixed grid filling the window ----------
+   Below 840 px of height the three columns cannot hold the Command, Last run and I/O groups, so the page stacks
+   and scrolls instead (next block). --side is the width of the right column, the same in both views. */
+@media (min-width:1100px) and (min-height:840px){
+  :root{--side:max(300px,calc((100vw - 48px) * .23));--winr:calc(var(--side) + 24px)}
   body{height:100vh;overflow:hidden}
-  .panel{display:grid;grid-template-columns:minmax(330px,24fr) minmax(0,53fr) minmax(300px,23fr);
-    grid-template-rows:minmax(0,1fr) minmax(0,2fr);grid-template-areas:"cmd rt side" "cmd cam side"}
+  .panel{display:grid;grid-template-columns:minmax(330px,24fr) minmax(0,53fr) var(--side);
+    grid-template-rows:minmax(0,1fr) minmax(0,2fr) minmax(200px,1fr);grid-template-areas:"cmd rt side" "cmd cam side" "cmd trend side"}
   .colcmd{grid-area:cmd}.rt{grid-area:rt}.trend{grid-area:trend}.colside{grid-area:side}
-  /* Motor view: the drum camera takes the big middle group under Data, as large as fits at 4:3; the Trend strip
-     moves to the side column above Trials */
+  /* Motor view: Data, the drum camera (as large as fits at 4:3) and the Trend strip down the middle; Command,
+     Last run and I/O on the left; E-STOP, Parameters and Trials on the right */
   .panel>.camgrp{grid-area:cam;container-type:size}
   .panel>.camgrp .cam{width:min(100cqw,100cqh * 4 / 3);max-width:none}
-  .colside .trend{flex:1 1 0;min-height:240px}
   .colside .trials{flex:1 1 0}
   .control{flex:none}
-  .lastrun{flex:1 1 0;min-height:0}
-  .colside .params,.colside .io{flex:none}
+  /* Last run takes what the left column has left: a long verdict scrolls in its box, and the stop reason and run
+     summary keep to one line each (the full text is in their tooltip and in Diagnostics) */
+  .lastrun{flex:1 1 0}
+  .lastrun .lbox .pv{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .params,.io{flex:none}
   /* Lab view: the drum camera is the main group, bottom right, as large as the height allows at 4:3. The Trend
      strip and the trial log share the bottom left. Four columns so the log can be wider than the form column while
-     the Trial and Live groups (and START/STOP) keep their widths: 24.25 + 52.5 + 23.25 as before, the middle
-     split 18 + 34.5 (the log needs about 560 px for its nine columns). */
-  .labpanel{grid-template-columns:minmax(330px,24.25fr) minmax(0,18fr) minmax(0,34.5fr) minmax(300px,23.25fr);
-    grid-template-rows:auto minmax(0,1fr) auto;
+     the Trial and Live groups (and START/STOP) keep their widths; the middle split 18 + 34.5 (the log needs about
+     560 px for its nine columns). */
+  .labpanel{grid-template-columns:minmax(330px,24.25fr) minmax(0,18fr) minmax(0,34.5fr) var(--side);
+    grid-template-rows:auto minmax(200px,1.2fr) minmax(150px,1fr);
     grid-template-areas:"cmd top top side" "trend trend cam cam" "log log cam cam"}
   .labpanel .camgrp{grid-area:cam;container-type:size}
   .labpanel .cam{width:min(100cqw,100cqh * 4 / 3);max-width:none}
@@ -354,34 +366,36 @@ body[data-link="down"] .lamp,body[data-link="down"] .rtband{opacity:.45}
   .colcmd .labform,.colside .labout{flex:none}
 }
 
-/* 2026-12-02: the Trials group gained a second button row (Video, All trials CSV); on 900 px tall screens the Trend
-   strip gives up those 36 px so nothing in the side column runs under the status bar */
-@media (min-width:1100px) and (min-height:680px) and (max-height:960px){
-  .colside .trend{min-height:200px}
+/* Lab view under 970 px of height: the Trend strip (200 px, the chart's smallest size) cannot sit above the trial
+   log, so the bottom row holds the log, the Trend strip and the drum camera side by side */
+@media (min-width:1100px) and (min-height:840px) and (max-height:969px){
+  .labpanel{grid-template-rows:auto minmax(0,1fr);grid-template-areas:"cmd top top side" "log log trend cam"}
 }
 
 /* ---------- narrower: stacked, page scrolls ---------- */
-@media not all and (min-width:1100px) and (min-height:680px){
+@media not all and (min-width:1100px) and (min-height:840px){
+  :root{--winb:96px}
+  body{padding-bottom:84px}
   .cam{max-width:none}
   .chartbox{height:260px;flex:none}
   .rtband{flex:none;grid-template-rows:repeat(2,112px)}
   .tblwrap{max-height:16em}
   .lablog .tblwrap{min-height:8em}
   .labtop .rtband{grid-template-rows:repeat(3,96px)}
+  /* E-STOP: a full-width bar docked at the bottom of the window, above everything, whatever is scrolled into view */
+  .estopwrap{position:fixed;left:0;right:0;bottom:0;z-index:60;padding:8px 16px;background:var(--collar);border:0;border-top:1px solid #000}
+  .estopwrap .cap{display:none}
+  .estopring{--es:62px;width:100%;height:auto;border-radius:0;padding:0;background:none;border:0}
+  #estop{flex-direction:row;gap:.4em;height:62px;border-radius:2px;font-size:18px}
 }
 @media (max-width:900px){.labtop{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:700px){
   .panel{padding:14px 8px 10px}
-  body{padding-bottom:84px}
   h1{font-size:15px}
   .frow{grid-template-columns:6em minmax(0,1fr)}
   .trackbar{margin-left:0}
   .radios button,.spin input,.numf input,.pb{min-height:56px}
   .spinbtns{width:44px}
-  .estopwrap{position:fixed;left:0;right:0;bottom:0;z-index:60;padding:8px 16px;background:var(--collar);border:0;border-top:1px solid #000}
-  .estopwrap .cap{display:none}
-  .estopring{--es:62px;width:100%;height:auto;border-radius:0;padding:0;background:none;border:0}
-  #estop{flex-direction:row;gap:.4em;height:62px;border-radius:2px;font-size:18px}
   .statusbar{padding-bottom:6px}
   .sbp.grow{display:none}
   .lbox,.params .lbox,.lastrun .lbox{grid-template-columns:7em minmax(0,1fr)}

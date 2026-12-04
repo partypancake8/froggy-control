@@ -414,8 +414,8 @@
       el.verdict.hidden = false; el.verdictTxt.textContent = 'Closed-loop test running...'; el.verdict.className = 'verdict';
     } else { el.verdict.hidden = true; }
     el.clIdle.hidden = !el.verdict.hidden;
-    el.cStop.textContent = s.last_stop_reason || 'none';
-    el.cSum.textContent = s.summary ? String(s.summary).replace(/^summary:\s*/, '').replace(/,?\s*log \S+$/, '') : 'none yet';
+    el.cStop.textContent = el.cStop.title = s.last_stop_reason || 'none';
+    el.cSum.textContent = el.cSum.title = s.summary ? String(s.summary).replace(/^summary:\s*/, '').replace(/,?\s*log \S+$/, '') : 'none yet';
     trialsOnStatus(s);
     renderDetector(s);
     labRender(s);

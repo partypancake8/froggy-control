@@ -96,10 +96,14 @@
     <div class="lbox"><span class="flbl">Last run</span><span class="pv" id="c_sum">none yet</span></div>
   </section>
 
-  <div class="grp estopwrap">
-    <h2 class="cap">Emergency stop</h2>
-    <div class="estopring"><button type="button" id="estop"><span>EMERGENCY</span><span>STOP</span></button></div>
-  </div>
+  <section class="grp io" aria-label="Inputs and outputs">
+    <h2 class="cap">I/O</h2>
+    <div class="lamp"><span class="led" id="l_drv"></span><span class="ll">Driver enabled</span><span class="ls" id="r_drv">disabled</span></div>
+    <div class="lamp"><span class="led" id="l_estop"></span><span class="ll">E-stop input</span><span class="ls" id="r_estop">--</span></div>
+    <div class="lamp"><span class="led" id="l_alarm"></span><span class="ll">Alarm</span><span class="ls" id="r_alarm">--</span></div>
+    <div class="lamp"><span class="led" id="l_pulses"></span><span class="ll">Encoder pulses</span><span class="ls" id="r_pulses">--</span></div>
+    <div class="lamp"><span class="led" id="l_run"></span><span class="ll">Run active</span><span class="ls" id="r_run">no</span></div>
+  </section>
   </div>
 
   <section class="grp rt" aria-label="Real time data">
@@ -123,15 +127,22 @@
     </div>
   </section>
 
+  <section class="grp trend" aria-label="Speed trend">
+    <h2 class="cap">Trend</h2>
+    <div class="trendhead">
+      <span id="trendttl">Speed, last 60 s</span>
+      <button type="button" class="pb" id="t_live" hidden><svg class="ic s14" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-player-skip-forward"></use></svg>Live</button>
+      <span class="legend"><i class="sw cmd"></i>Commanded <i class="sw enc"></i>Encoder</span>
+    </div>
+    <div class="chartbox"><div id="chart"></div>
+      <span class="tag cmd" id="tagcmd" hidden></span><span class="tag enc" id="tagenc" hidden></span></div>
+  </section>
+
   <div class="colside">
-    <section class="grp io" aria-label="Inputs and outputs">
-      <h2 class="cap">I/O</h2>
-      <div class="lamp"><span class="led" id="l_drv"></span><span class="ll">Driver enabled</span><span class="ls" id="r_drv">disabled</span></div>
-      <div class="lamp"><span class="led" id="l_estop"></span><span class="ll">E-stop input</span><span class="ls" id="r_estop">--</span></div>
-      <div class="lamp"><span class="led" id="l_alarm"></span><span class="ll">Alarm</span><span class="ls" id="r_alarm">--</span></div>
-      <div class="lamp"><span class="led" id="l_pulses"></span><span class="ll">Encoder pulses</span><span class="ls" id="r_pulses">--</span></div>
-      <div class="lamp"><span class="led" id="l_run"></span><span class="ll">Run active</span><span class="ls" id="r_run">no</span></div>
-    </section>
+    <div class="grp estopwrap">
+      <h2 class="cap">Emergency stop</h2>
+      <div class="estopring"><button type="button" id="estop"><span>EMERGENCY</span><span>STOP</span></button></div>
+    </div>
 
     <section class="grp params" aria-label="Parameters">
       <h2 class="cap">Parameters</h2>
@@ -142,17 +153,6 @@
       <div class="lbox"><span class="flbl">Max accel</span><span class="pv" id="p_acc">--</span></div>
       <div class="lbox"><span class="flbl">Encoder PPR</span><span class="pv" id="p_enc">--</span></div>
       <div class="lbox"><span class="flbl">Pin map</span><span class="pv" id="p_pins">--</span></div>
-    </section>
-
-    <section class="grp trend" aria-label="Speed trend">
-      <h2 class="cap">Trend</h2>
-      <div class="trendhead">
-        <span id="trendttl">Speed, last 60 s</span>
-        <button type="button" class="pb" id="t_live" hidden><svg class="ic s14" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-player-skip-forward"></use></svg>Live</button>
-        <span class="legend"><i class="sw cmd"></i>Commanded <i class="sw enc"></i>Encoder</span>
-      </div>
-      <div class="chartbox"><div id="chart"></div>
-        <span class="tag cmd" id="tagcmd" hidden></span><span class="tag enc" id="tagenc" hidden></span></div>
     </section>
 
     <section class="grp trials" id="trials" aria-label="Trials">

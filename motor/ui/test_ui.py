@@ -763,7 +763,7 @@ def test_view_switch_and_lab_groups(browser, site, api):
     assert page.locator("main.panel:not(.labpanel) #estop").count() == 1      # E-STOP back home
     page.click("#viewseg button[data-view=lab]")
     page.click("#viewseg button[data-view=motor]")
-    assert page.locator(".colcmd #estop").count() == 1 and page.locator("#control").is_visible()
+    assert page.locator(".colside #estop").count() == 1 and page.locator("#control").is_visible()  # right column, both views
     assert [x for x, _ in p.posts] == []
     p.close()
 
@@ -1005,6 +1005,99 @@ def test_lab_view_1440_screenshot(browser, site, api):
     _outcome_buttons_ok(page)
     page.screenshot(path=os.path.join(SHOTS, "lab2-empty-1440.png"))
     p.close()
+
+
+# 2026-12-04: the E-STOP must never sit on top of the Setup and help or Diagnostics window (or anything else), and the
+# Trend strip must never run into the trial log. Measured from bounding boxes in both views at three window sizes.
+BOX_JS = """sel => [...document.querySelectorAll(sel)].filter(e => e.getClientRects().length).map(e => {
+    const r = e.getBoundingClientRect();
+    return {n: e.id || e.className, l: r.left, t: r.top, r: r.right, b: r.bottom}; })"""
+
+
+def _boxes(page, sel):
+    return page.evaluate(BOX_JS, sel)
+
+
+def _box(page, sel):
+    b = _boxes(page, sel)
+    assert len(b) == 1, (sel, b)
+    return b[0]
+
+
+def _overlap(a, b):
+    return a["l"] < b["r"] - 0.5 and b["l"] < a["r"] - 0.5 and a["t"] < b["b"] - 0.5 and b["t"] < a["b"] - 0.5
+
+
+def _estop_on_top(page):
+    """The E-STOP itself answers a click at its centre and near its four edges (nothing is drawn over it)."""
+    return page.evaluate("""() => { const e = document.getElementById('estop'), r = e.getBoundingClientRect();
+        const pts = [[.5, .5], [.5, .12], [.5, .88], [.12, .5], [.88, .5]];
+        return pts.every(([x, y]) => e.contains(document.elementFromPoint(r.left + x * r.width, r.top + y * r.height))); }""")
+
+
+@pytest.mark.parametrize("w,h", [(1280, 860), (1440, 960), (1024, 768), (390, 844), (1440, 1080)])
+def test_estop_and_trend_clear_of_other_groups(browser, site, api, w, h):
+    grid = w >= 1100 and h >= 840                         # the fixed desktop grid; otherwise stacked with a docked E-STOP bar
+    for view in ("motor", "lab"):
+        p = _fresh(browser, site, w, h, "dark", "/index.html?view=" + view)
+        page = p.page
+        page.wait_for_timeout(300)                           # chart sized to its box
+        es = _box(page, ".estopwrap")
+        btn = _box(page, "#estop")
+        assert btn["l"] >= 0 and btn["t"] >= 0 and btn["r"] <= w and btn["b"] <= h, (view, w, h, btn)
+        assert btn["b"] - btn["t"] >= 60 and btn["r"] - btn["l"] >= 120, (view, w, h, btn)     # still the big button
+        assert _estop_on_top(page), (view, w, h)
+        panel = "#labpanel" if view == "lab" else "main.panel:not(.labpanel)"
+        log = _box(page, "#lablog" if view == "lab" else "#trials")
+        trend = _box(page, "section.trend")
+        assert not _overlap(trend, log), (view, w, h, trend, log)
+        # the chart and the table stay inside their own group boxes
+        for inner, outer in (("section.trend .chartbox", trend), ("section.trend canvas", trend),
+                             ("section.trend .trendhead", trend), (".tblwrap", log)):
+            for b in _boxes(page, "%s %s" % (panel, inner) if inner == ".tblwrap" else inner):
+                if inner == ".tblwrap" and not (b["t"] >= log["t"] - 0.5 and b["l"] >= log["l"] - 0.5):
+                    continue                                 # another group's table
+                assert b["b"] <= outer["b"] + 0.5 and b["r"] <= outer["r"] + 0.5 and b["t"] >= outer["t"] - 0.5, \
+                    (view, w, h, inner, b, outer)
+        grps = [g for g in _boxes(page, panel + " .grp") if "estopwrap" not in g["n"] or grid]
+        if grid:
+            # every group box inside the window, no two overlapping, nothing spilling out of a group
+            for g in grps:
+                assert g["l"] >= 0 and g["t"] >= 0 and g["r"] <= w + 0.5 and g["b"] <= h + 0.5, (view, w, h, g)
+            for i, a in enumerate(grps):
+                for c in grps[i + 1:]:
+                    assert not _overlap(a, c), (view, w, h, a, c)
+            spill = page.evaluate("""p => [...document.querySelectorAll(p + ' .grp')].flatMap(g => {
+                const R = g.getBoundingClientRect();
+                return [...g.querySelectorAll('button,input,select,p,.pv,.rv,.lbox,.lamp,.tblwrap,.chartbox,canvas')]
+                    .filter(e => { const r = e.getBoundingClientRect();
+                        return r.width && (r.bottom > R.bottom + 0.5 || r.right > R.right + 0.5); })
+                    .map(e => (g.id || g.className) + ' > ' + (e.id || e.className || e.outerHTML.slice(0, 80))); })""", panel)
+            assert spill == [], (view, w, h, spill)
+        else:
+            # docked bar: every group can scroll fully clear of it
+            page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
+            page.wait_for_timeout(100)
+            es = _box(page, ".estopwrap")
+            last = _box(page, ".statusbar")
+            assert last["b"] <= es["t"] + 0.5, (view, w, h, last, es)
+            assert _estop_on_top(page), (view, w, h)
+        # Setup and help, then Diagnostics: the window opens clear of the E-STOP, which stays fully clickable
+        for btn_id, win_id, close_id in (("#setupbtn", "#setupbody", "#setupclose"), ("#diagbtn", "#diagbody", "#diagclose")):
+            page.evaluate("window.scrollTo(0, 0)")
+            page.click(btn_id)
+            page.wait_for_selector(win_id, state="visible")
+            win = _box(page, win_id)
+            es = _box(page, ".estopwrap")
+            assert not _overlap(win, es), (view, w, h, win_id, win, es)
+            assert win["l"] >= 0 and win["r"] <= w and win["b"] <= h, (view, w, h, win_id, win)
+            assert _estop_on_top(page), (view, w, h, win_id)
+            if (view, w, h) == ("lab", 1280, 860) and win_id == "#setupbody":
+                page.screenshot(path=os.path.join(SHOTS, "layout-lab-1280x860-setup.png"))
+            page.click(close_id)
+            page.wait_for_selector(win_id, state="hidden")
+        page.screenshot(path=os.path.join(SHOTS, "layout-%s-%dx%d.png" % (view, w, h)))
+        p.close()
 
 
 # ---------------------------------------------------------------------------
