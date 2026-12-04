@@ -1,0 +1,96 @@
+# Froggy Detector (the laptop slip-detector app) release build.
+# A version tag such as v1.0.0 builds the Windows .exe and the macOS program, runs each one's --self-test (the job
+# fails on a non-zero exit), and attaches both to that tag's GitHub release with fixed names, so
+# https://github.com/partypancake8/froggy-control/releases/latest always offers:
+#   FroggyDetector-windows.exe   (double-click; Windows SmartScreen: More info, Run anyway)
+#   FroggyDetector-macos.zip     (Apple silicon; unzip, then double-click FroggyDetector)
+# Manual dispatch (Actions tab, Run workflow) builds and self-tests both and keeps them as run artifacts only.
+name: build-app
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  MOTOR_DIR: motor          # folder that holds froggy_slip.py, ui/ and app/
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            exe: FroggyDetector.exe
+            asset: FroggyDetector-windows.exe
+          - os: macos-14            # Apple silicon
+            exe: FroggyDetector
+            asset: FroggyDetector-macos.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r "$MOTOR_DIR/app/requirements.txt" "pyinstaller>=6.10"
+
+      - name: Build
+        shell: bash
+        run: python "$MOTOR_DIR/app/build_app.py"
+
+      - name: Self-test (headless, no browser)
+        shell: bash
+        run: |
+          set -o pipefail
+          "$MOTOR_DIR/app/dist/${{ matrix.exe }}" --self-test | tee "selftest-${{ runner.os }}.txt"
+
+      - name: Package (windows, the .exe itself)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cp "$MOTOR_DIR/app/dist/${{ matrix.exe }}" "${{ matrix.asset }}"
+
+      - name: Package (macos, zip keeps the run permission)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: ditto -c -k --keepParent "$MOTOR_DIR/app/dist/${{ matrix.exe }}" "${{ matrix.asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: froggy-detector-${{ runner.os }}
+          path: |
+            ${{ matrix.asset }}
+            selftest-${{ runner.os }}.txt
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -lR out
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --latest --title "Froggy Detector $TAG" \
+              --notes "Slip detector laptop app. Windows: download FroggyDetector-windows.exe and double-click it (SmartScreen: More info, then Run anyway). macOS (Apple silicon): download FroggyDetector-macos.zip, unzip it, double-click FroggyDetector (first time: System Settings, Privacy and Security, Open Anyway)."
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            out/froggy-detector-Windows/FroggyDetector-windows.exe \
+            out/froggy-detector-macOS/FroggyDetector-macos.zip \
+            out/froggy-detector-Windows/selftest-Windows.txt \
+            out/froggy-detector-macOS/selftest-macOS.txt

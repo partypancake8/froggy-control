@@ -1,0 +1,889 @@
+#!/usr/bin/env python3
+"""Froggy Detector: the laptop program that watches the drum camera, finds the frog and detects the slip.
+
+Double-click it. It finds the Froggy machine on the network (http://10.42.0.1 on the machine's own "froggy" Wi-Fi,
+then http://froggy.local, then the last address that worked, or one you type), reads the camera picture from the
+machine's camera hub (/stream.h264 on port 7885: the camera's own H.264, forwarded untouched), and opens a page
+in your browser at http://127.0.0.1:7896/ with the live picture, the frog box, the mode and the slip meter.
+
+Modes: off (nothing analysed), shadow (default: detects and records the slip, never touches the motor), active
+(detects the slip and asks the machine for its normal STOP deceleration). MARK SLIP on the machine's page works
+in every mode. If this program or the Wi-Fi stops during a trial the motor simply keeps its programmed run.
+
+    FroggyDetector                       normal start (opens the browser)
+    FroggyDetector --self-test           headless check on a bundled clip and a fake machine; exit 0 = pass
+    FroggyDetector --address 10.42.0.1   start with this machine address
+    FroggyDetector --no-browser          do not open the browser (the page is still served)
+"""
+from __future__ import annotations
+
+import argparse
+import fractions
+import http.client
+import json
+import os
+import socket
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BUNDLE = getattr(sys, "_MEIPASS", HERE)
+sys.path.insert(0, os.path.dirname(HERE))          # froggy_slip.py next to the motor code (source checkout)
+import froggy_slip as fs  # noqa: E402
+
+APP = "froggy-detector %s" % fs.VERSION
+DEFAULT_PORT = 7896
+CANDIDATES = ["http://10.42.0.1", "http://froggy.local", "http://10.42.0.1:7895", "http://froggy.local:7895"]
+MODES = ("off", "shadow", "active")
+_no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # a laptop proxy must not eat local traffic
+
+
+def web_dir():
+    for d in (os.path.join(BUNDLE, "web"), os.path.join(HERE, "web")):
+        if os.path.isdir(d):
+            return d
+    return os.path.join(HERE, "web")
+
+
+def sprite_path():
+    for p in (os.path.join(web_dir(), "vendor", "sprite.svg"),
+              os.path.join(os.path.dirname(HERE), "ui", "vendor", "tabler-icons", "sprite.svg")):
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def settings_path():
+    if sys.platform.startswith("win"):
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    elif sys.platform == "darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "FroggyDetector", "settings.json")
+
+
+class Settings:
+    """Remembered between runs: the last machine address that worked, the mode, the operator's frog box and any
+    detector setting overrides ("detector": {"disp_frac": 0.1, ...}, see froggy_slip.DEFAULTS)."""
+
+    def __init__(self, path=None):
+        self.path = path
+        self.d = {"address": None, "mode": "shadow", "box": None, "detector": {}}
+        if path:
+            try:
+                with open(path) as f:
+                    j = json.load(f)
+                if isinstance(j, dict):
+                    self.d.update({k: j[k] for k in self.d if k in j})
+            except (OSError, ValueError):
+                pass
+        if self.d.get("mode") not in MODES:
+            self.d["mode"] = "shadow"
+        if self.d.get("box") is not None and not fs.valid_box(self.d["box"]):
+            self.d["box"] = None
+        try:
+            fs.merge_params(self.d.get("detector") or {})
+        except (KeyError, ValueError, TypeError):
+            self.d["detector"] = {}
+
+    def save(self):
+        if not self.path:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.d, f, indent=1)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# The machine (motor Pi): JSON over HTTP
+# ------------------------------------------------------------------------------------------------------------------
+def normalise_address(a):
+    a = (a or "").strip().rstrip("/")
+    if not a:
+        return None
+    if "://" not in a:
+        a = "http://" + a
+    u = urllib.parse.urlparse(a)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return None
+    return "%s://%s%s" % (u.scheme, u.hostname, (":%d" % u.port) if u.port else "")
+
+
+def http_json(url, body=None, timeout=2.0):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, method="GET" if body is None else "POST",
+                                 headers={"Content-Type": "application/json", "User-Agent": APP})
+    try:
+        with _no_proxy.open(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except ValueError:
+            return e.code, {}
+
+
+class Core:
+    """Everything the app does, without the browser page: find the machine, follow its status, read and decode
+    the camera, run the detector during trials, report slips, heartbeats and traces."""
+
+    def __init__(self, settings, log=print):
+        self.s = settings
+        self.log = log
+        self.lock = threading.RLock()
+        self.stop_ev = threading.Event()
+        self.mode = settings.d["mode"]
+        self.box = settings.d["box"]
+        self.params = fs.merge_params(settings.d.get("detector") or {})
+        self.typed = None
+        self.machine = None                # base URL of the motor program once found
+        self.machine_state = "searching"
+        self.tried = []
+        self.status = None
+        self.status_fail = 0
+        self.video = {"state": "none", "url": None, "fps": None, "dropped": 0, "error": ""}
+        self.frame_times = []
+        self.last_frame_mono = None
+        self.preview = None                # latest decoded PyAV frame (for the page picture)
+        self.preview_seq = 0
+        self.pcond = threading.Condition()
+        self.trial_id = None
+        self.trial_start = None
+        self.trial_name = None
+        self.trial_modes = []
+        self.det = None
+        self.hist = []                     # (t, disp px, thr px) for the meter, last 12 s
+        self.slip = None                   # the last auto slip this app reported
+        self.uploads = []
+        self.heartbeats_ok = 0
+        self.decoder_dropped = 0
+
+    # ----- lifecycle -----
+    def start(self):
+        for fn in (self._find_and_follow, self._video_loop, self._heartbeat_loop):
+            threading.Thread(target=fn, daemon=True).start()
+
+    def stop(self):
+        self.stop_ev.set()
+        with self.pcond:
+            self.pcond.notify_all()
+
+    # ----- settings from the page -----
+    def set_mode(self, mode):
+        if mode not in MODES:
+            raise ValueError("mode must be off, shadow or active")
+        with self.lock:
+            self.mode = mode
+            if self.trial_id:
+                self.trial_modes.append([round(time.time(), 3), mode])
+                if mode != "off" and self.det is None:
+                    self.det = fs.SlipDetector(self.params, self.box)
+        self.s.d["mode"] = mode
+        self.s.save()
+
+    def set_box(self, box):
+        if box is not None and not fs.valid_box(box):
+            raise ValueError("box must be [x, y, w, h] inside 0..1")
+        with self.lock:
+            if self.trial_id:
+                raise RuntimeError("the frog box is locked while a trial runs")
+            self.box = [round(float(v), 4) for v in box] if box else None
+        self.s.d["box"] = self.box
+        self.s.save()
+
+    def set_address(self, addr):
+        a = normalise_address(addr)
+        if not a:
+            raise ValueError("type an address like 10.42.0.1 or froggy.local")
+        with self.lock:
+            self.typed = a
+            self.machine = None
+            self.machine_state = "searching"
+
+    # ----- machine: find, then follow its status 5 times a second -----
+    def _candidates(self):
+        c = []
+        for a in [self.typed, self.s.d.get("address")] + CANDIDATES:
+            if a and a not in c:
+                c.append(a)
+        return c
+
+    def _probe(self, base, found):
+        try:
+            code, j = http_json(base + "/api/status", timeout=1.5)
+            if code == 200 and "phase" in j and "rpm_cmd" in j and not found:
+                found.append((base, j))
+        except Exception:
+            pass
+
+    def _find_and_follow(self):
+        while not self.stop_ev.is_set():
+            if self.machine is None:
+                cands = self._candidates()
+                self.tried = cands
+                found = []
+                ths = [threading.Thread(target=self._probe, args=(b, found), daemon=True) for b in cands]
+                for t in ths:
+                    t.start()
+                for t in ths:
+                    t.join(2.5)
+                if found:
+                    base, st = found[0]
+                    with self.lock:
+                        self.machine, self.machine_state, self.status_fail = base, "found", 0
+                    self.s.d["address"] = base
+                    self.s.save()
+                    self.log("machine found at %s" % base)
+                    self._on_status(st)
+                else:
+                    self.machine_state = "not found"
+                    self.stop_ev.wait(2.0)
+                continue
+            try:
+                code, st = http_json(self.machine + "/api/status", timeout=1.5)
+                if code != 200:
+                    raise OSError("status %d" % code)
+                self.status_fail = 0
+                if self.machine_state != "found":
+                    self.machine_state = "found"
+                self._on_status(st)
+            except Exception:
+                self.status_fail += 1
+                if self.status_fail >= 10:          # 2 s without the machine: look again (the trial is not touched)
+                    self.log("machine lost at %s" % self.machine)
+                    with self.lock:
+                        self.machine, self.machine_state = None, "lost"
+                    continue
+            self.stop_ev.wait(0.2)
+
+    def _on_status(self, st):
+        self.status = st
+        tid = st.get("trial_id")
+        if tid != self.trial_id:
+            if self.trial_id:
+                self._end_trial()
+            if tid:
+                self._start_trial(tid)
+
+    def _start_trial(self, tid):
+        with self.lock:
+            self.trial_id, self.trial_start, self.trial_name = tid, None, None
+            self.trial_modes = [[round(time.time(), 3), self.mode]]
+            self.det = fs.SlipDetector(self.params, self.box) if self.mode != "off" else None
+            self.slip = None
+            self.hist = []
+        self.log("trial %s started (mode %s)" % (tid, self.mode))
+
+        def meta():
+            try:
+                code, cur = http_json(self.machine + "/api/trials/current", timeout=2.0)
+                m = (cur or {}).get("meta") or {}
+                if m.get("id") == tid:
+                    self.trial_start = m.get("start_epoch")
+                    self.trial_name = ((m.get("lab") or {}).get("name")) or tid
+            except Exception:
+                pass
+        threading.Thread(target=meta, daemon=True).start()
+
+    def _end_trial(self):
+        with self.lock:
+            tid, det, start, modes, slip = self.trial_id, self.det, self.trial_start, self.trial_modes, self.slip
+            self.trial_id, self.det = None, None
+        self.log("trial %s ended" % tid)
+        if det is None:
+            summ = {"version": fs.VERSION, "fired": None, "note": "detector off for this trial"}
+        else:
+            summ = det.summary(t_offset=start or 0.0)
+        summ.update(app=APP, trial_id=tid, mode_changes=[[round(t - (start or 0.0), 3), m] for t, m in modes],
+                    reported_slip=slip, time_base="t_s = camera hub clock minus the trial start (same Pi clock)"
+                    if start else "t_s = camera hub clock (trial start unknown)")
+        threading.Thread(target=self._upload, args=(tid, summ), daemon=True).start()
+
+    def _upload(self, tid, summ):
+        rec = {"trial_id": tid, "ok": False, "tries": 0, "error": ""}
+        self.uploads.append(rec)
+        base = self.machine
+        for _ in range(30):
+            if self.stop_ev.is_set() or not base:
+                break
+            rec["tries"] += 1
+            try:
+                code, j = http_json(base + "/api/detector/trace", {"trial_id": tid, "detector": summ}, timeout=5.0)
+                if code == 200 and j.get("ok"):
+                    rec["ok"] = True
+                    self.log("detector trace stored with trial %s" % tid)
+                    return
+                rec["error"] = j.get("error") or "status %d" % code
+            except Exception as e:
+                rec["error"] = str(e)
+            self.stop_ev.wait(1.0)
+            base = self.machine or base
+
+    # ----- camera: framed H.264 from the hub, decoded here -----
+    def _video_url(self):
+        st, base = self.status, self.machine
+        if not st or not base or not st.get("cam_port"):
+            return None
+        return "http://%s:%d/stream.h264" % (urllib.parse.urlparse(base).hostname, int(st["cam_port"]))
+
+    def _video_loop(self):
+        while not self.stop_ev.is_set():
+            url = self._video_url()
+            if not url:
+                self.video.update(state="none", url=None,
+                                  error="" if self.machine is None else "the machine reports no camera hub")
+                self.stop_ev.wait(1.0)
+                continue
+            self.video.update(state="connecting", url=url)
+            try:
+                self._read_video(url)
+                self.video["error"] = "camera stream ended"
+            except Exception as e:
+                self.video["error"] = str(e) or e.__class__.__name__
+            self.video["state"] = "lost"
+            self.stop_ev.wait(1.0)
+
+    def _read_video(self, url):
+        u = urllib.parse.urlparse(url)
+        conn = http.client.HTTPConnection(u.hostname, u.port, timeout=5.0)
+        conn.request("GET", u.path, headers={"User-Agent": APP})
+        r = conn.getresponse()
+        if r.status != 200:
+            raise OSError("camera hub answered %d (old software on the machine?)" % r.status)
+        try:
+            r.fp.raw._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+        self.consume(fs.frg_read(r))
+        conn.close()
+
+    def consume(self, packets):
+        """Decode and analyse framed pictures (live stream, or the self-test). Returns when the stream ends."""
+        dec = fs.H264Decoder(self.params["gap_s"])
+        for payload, epoch, seq, flags in packets:
+            if self.stop_ev.is_set():
+                return
+            if flags & fs.FRG_KEEPALIVE:
+                if self.last_frame_mono and time.monotonic() - self.last_frame_mono > 1.0:
+                    self.video["state"] = "lost"
+                continue
+            for grey, t, s in dec.decode(payload, epoch, seq, bool(flags & fs.FRG_KEY)):
+                self._on_frame(grey, t, s, dec)
+            self.decoder_dropped = dec.dropped
+
+    def _on_frame(self, grey, t, seq, dec):
+        now = time.monotonic()
+        self.last_frame_mono = now
+        self.frame_times.append(now)
+        while self.frame_times and now - self.frame_times[0] > 2.0:
+            self.frame_times.pop(0)
+        self.video.update(state="live", fps=round(len(self.frame_times) / 2.0, 1), error="")
+        with self.lock:
+            det, mode, tid = self.det, self.mode, self.trial_id
+        if det is not None and mode != "off" and tid:
+            r = det.process(fs.prepare(grey, self.params["scale"], self.params["rotate"]), t, seq)
+            if not r.get("skipped"):
+                with self.lock:
+                    if r.get("disp") is not None:
+                        k = det.k()
+                        self.hist.append((round(t, 3), round(r["disp"] / k, 2), round(r["thr"] / k, 2)))
+                        while self.hist and t - self.hist[0][0] > 12.0:
+                            self.hist.pop(0)
+            if r.get("fire"):
+                self._report_slip(tid, det, mode)
+        with self.pcond:
+            self.preview = (grey, seq)
+            self.preview_seq += 1
+            self.pcond.notify_all()
+
+    def _report_slip(self, tid, det, mode):
+        f = det.fired
+        k = det.k()
+        body = {"source": "auto", "mode": mode, "trial_id": tid, "onset_epoch": f["onset_t"], "fire_epoch": f["fire_t"],
+                "onset_frame": f["onset_seq"], "fire_frame": f["fire_seq"], "disp_px": f["disp_px"],
+                "thr_px": f["thr_px"], "score": f["score"], "reason": f["reason"]}
+        rec = {"mode": mode, "reason": f["reason"], "fire_frame": f["fire_seq"], "sent": False, "reply": None,
+               "error": "", "t_detect_mono": time.monotonic(), "round_trip_ms": None, "k": k}
+        with self.lock:
+            self.slip = rec
+        self.log("SLIP DETECTED (%s): frog %s, frame %s" % (mode, f["reason"], f["fire_seq"]))
+
+        def send():
+            base = self.machine
+            for attempt in range(3):
+                if not base:
+                    break
+                t0 = time.monotonic()
+                try:
+                    code, j = http_json(base + "/api/lab/slip", body, timeout=2.0)
+                    rec["round_trip_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+                    rec["sent"] = True
+                    rec["reply"] = j.get("auto_slip") or {"error": j.get("error")}
+                    if code != 200:
+                        rec["error"] = j.get("error") or "status %d" % code
+                    return
+                except Exception as e:
+                    rec["error"] = str(e)
+                    base = self.machine or base
+        threading.Thread(target=send, daemon=True).start()
+
+    # ----- heartbeat once a second -----
+    def _heartbeat_loop(self):
+        while not self.stop_ev.wait(1.0):
+            base = self.machine
+            if not base:
+                continue
+            h = self.health()
+            body = {"mode": self.mode, "app": APP, "state": h["state"], "note": h["note"][:160],
+                    "video": self.video["state"] == "live", "fps": self.video.get("fps"),
+                    "proc_ms": h.get("proc_ms_mean"), "box_source": h.get("box_source"), "trial_id": self.trial_id}
+            last = self.hist[-1] if self.hist else None
+            if last:
+                body.update(disp_px=last[1], thr_px=last[2])
+            try:
+                code, _ = http_json(base + "/api/detector/heartbeat", body, timeout=1.5)
+                if code == 200:
+                    self.heartbeats_ok += 1
+            except Exception:
+                pass
+
+    # ----- what the page shows -----
+    def health(self):
+        with self.lock:
+            det, mode, tid = self.det, self.mode, self.trial_id
+        lost = self.last_frame_mono is None or time.monotonic() - self.last_frame_mono > 0.5
+        if mode == "off":
+            return {"state": "off", "note": "detection is off", "box": self.box,
+                    "box_source": "operator" if self.box else None}
+        if self.machine is None:
+            return {"state": "no machine", "note": "looking for the machine", "box": self.box,
+                    "box_source": "operator" if self.box else None}
+        if lost:
+            return {"state": "lost video", "note": "detector lost video: " + (self.video.get("error") or "no camera picture"),
+                    "box": self.box, "box_source": "operator" if self.box else None}
+        if not tid or det is None:
+            return {"state": "ready", "note": "ready: starts with the next trial", "box": self.box,
+                    "box_source": "operator" if self.box else None}
+        h = det.health()
+        return h
+
+    def state(self):
+        st = self.status or {}
+        h = self.health()
+        with self.lock:
+            hist = list(self.hist)
+            slip = None if self.slip is None else {k: v for k, v in self.slip.items() if k not in ("k",)}
+            det = self.det
+        tl = st.get("trial_lab") or {}
+        return {"app": APP, "mode": self.mode, "op_box": self.box,
+                "machine": {"state": self.machine_state, "url": self.machine, "tried": self.tried,
+                            "typed": self.typed},
+                "status": {"trial_id": st.get("trial_id"), "phase": st.get("phase"), "rpm_cmd": st.get("rpm_cmd"),
+                           "rpm_encoder": st.get("rpm_encoder"), "dry_run": st.get("dry_run"),
+                           "trial_name": self.trial_name or tl.get("name"), "host": st.get("host"),
+                           "detector_seen_by_machine": (st.get("detector") or {}).get("connected")},
+                "video": dict(self.video, decoder_dropped=self.decoder_dropped,
+                              age_s=None if self.last_frame_mono is None else round(time.monotonic() - self.last_frame_mono, 2)),
+                "detector": h, "fired": None if det is None or det.fired is None else dict(det.fired),
+                "score": None if det is None or det.last.get("score") is None else round(det.last["score"], 3),
+                "hist": hist, "slip": slip, "uploads": self.uploads[-3:], "heartbeats_ok": self.heartbeats_ok}
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# The local page (127.0.0.1 only)
+# ------------------------------------------------------------------------------------------------------------------
+TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+         ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
+
+
+class JpegMaker:
+    """Upright colour-free JPEG of the newest picture (the luma plane: the detector's own view)."""
+
+    def __init__(self, rotate=180):
+        import av
+        import numpy as np
+        self.av, self.np, self.rotate, self.enc = av, np, rotate, None
+        self.n = 0
+
+    def make(self, grey):
+        np = self.np
+        g = grey[::-1, ::-1] if self.rotate == 180 else grey
+        h, w = g.shape
+        if self.enc is None or (self.enc.width, self.enc.height) != (w, h):
+            self.enc = self.av.CodecContext.create("mjpeg", "w")
+            self.enc.width, self.enc.height, self.enc.pix_fmt = w, h, "yuvj420p"
+            self.enc.time_base = fractions.Fraction(1, 30)
+            self.enc.bit_rate = 4_000_000
+            self.enc.options = {"qmin": "3", "qmax": "9"}
+        f = self.av.VideoFrame.from_ndarray(np.ascontiguousarray(g), format="gray").reformat(format="yuvj420p")
+        f.pts = self.n
+        self.n += 1
+        pk = self.enc.encode(f)
+        return bytes(pk[0]) if pk else None
+
+
+def make_page_server(core, port, host="127.0.0.1"):
+    wd = web_dir()
+    sprite = sprite_path()
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *a):
+            pass
+
+        def _ok_host(self):
+            h = (self.headers.get("Host") or "").split(":")[0]
+            return h in ("127.0.0.1", "localhost")
+
+        def _send(self, code, ctype, b):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def _json(self, obj, code=200):
+            self._send(code, "application/json", json.dumps(obj).encode())
+
+        def do_GET(self):
+            if not self._ok_host():
+                return self._json({"error": "use http://127.0.0.1"}, 403)
+            path = self.path.split("?")[0]
+            if path == "/api/state":
+                return self._json(core.state())
+            if path == "/api/ping":
+                return self._json({"app": APP, "ok": True})
+            if path == "/live.mjpg":
+                return self._mjpeg()
+            if path == "/vendor/sprite.svg" and sprite:
+                with open(sprite, "rb") as f:
+                    return self._send(200, TYPES[".svg"], f.read())
+            rel = "index.html" if path == "/" else path.lstrip("/")
+            full = os.path.realpath(os.path.join(wd, rel))
+            ctype = TYPES.get(os.path.splitext(full)[1])
+            if ctype and full.startswith(os.path.realpath(wd) + os.sep) and os.path.isfile(full):
+                with open(full, "rb") as f:
+                    return self._send(200, ctype, f.read())
+            self._json({"error": "not found"}, 404)
+
+        def _mjpeg(self):
+            jm = JpegMaker(core.params["rotate"])
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            last, t_last = -1, 0.0
+            try:
+                while not core.stop_ev.is_set():
+                    with core.pcond:
+                        core.pcond.wait_for(lambda: core.preview_seq != last or core.stop_ev.is_set(), timeout=5.0)
+                        pv, seq = core.preview, core.preview_seq
+                    if pv is None or seq == last:
+                        continue
+                    last = seq
+                    if time.monotonic() - t_last < 1 / 15.0:      # 15 pictures a second is plenty to aim the box
+                        continue
+                    t_last = time.monotonic()
+                    jpg = jm.make(pv[0])
+                    if jpg:
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg))
+                        self.wfile.write(jpg + b"\r\n")
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
+        def do_POST(self):
+            if not self._ok_host():
+                return self._json({"ok": False, "error": "use http://127.0.0.1"}, 403)
+            origin = self.headers.get("Origin")
+            if origin and urllib.parse.urlparse(origin).hostname not in ("127.0.0.1", "localhost"):
+                return self._json({"ok": False, "error": "cross-origin request"}, 403)
+            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                if not isinstance(body, dict):
+                    raise ValueError
+            except ValueError:
+                return self._json({"ok": False, "error": "bad json"}, 400)
+            path = self.path.split("?")[0]
+            try:
+                if path == "/api/mode":
+                    core.set_mode(body.get("mode"))
+                elif path == "/api/box":
+                    core.set_box(body.get("box"))
+                elif path == "/api/address":
+                    core.set_address(body.get("address"))
+                elif path == "/api/retry":
+                    core.set_address(core.typed or core.s.d.get("address") or CANDIDATES[0])
+                elif path == "/api/quit":
+                    self._json({"ok": True})
+                    threading.Timer(0.3, core.stop).start()
+                    return
+                else:
+                    return self._json({"ok": False, "error": "not found"}, 404)
+            except (ValueError, RuntimeError) as e:
+                return self._json({"ok": False, "error": str(e)}, 409)
+            self._json({"ok": True, "state": core.state()})
+
+    srv = ThreadingHTTPServer((host, port), H)
+    srv.daemon_threads = True
+    return srv
+
+
+def already_running(port):
+    try:
+        code, j = http_json("http://127.0.0.1:%d/api/ping" % port, timeout=1.0)
+        return code == 200 and str(j.get("app", "")).startswith("froggy-detector")
+    except Exception:
+        return False
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# Self-test: the bundled clip through a fake machine, headless
+# ------------------------------------------------------------------------------------------------------------------
+class FakeMachine:
+    """Just enough of froggy_motor.py for the self-test: status with a running trial, the camera hub's framed
+    stream of a bundled clip at camera speed, and the detector endpoints."""
+
+    def __init__(self, clip, truth):
+        self.clip, self.truth = clip, truth
+        self.trial_id = "20261204T120000.000Z-abc123"
+        self.running = False
+        self.start_epoch = None
+        self.slips, self.beats, self.traces = [], [], []
+        self.lock = threading.Lock()
+        self.streamed = threading.Event()
+        me = self
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *a):
+                pass
+
+            def _json(self, obj, code=200):
+                b = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_GET(self):
+                if self.path.startswith("/api/status"):
+                    return self._json({"phase": "accel" if me.running else "idle", "rpm_cmd": 120.0 if me.running else 0.0,
+                                       "trial_id": me.trial_id if me.running else None, "cam_port": me.cam_port,
+                                       "dry_run": True, "detector": {"connected": bool(me.beats)}})
+                if self.path.startswith("/api/trials/current"):
+                    return self._json({"meta": {"id": me.trial_id, "start_epoch": me.start_epoch}} if me.running else None)
+                if self.path.startswith("/stream.h264"):
+                    return me.serve_stream(self)
+                self._json({"error": "not found"}, 404)
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n) or b"{}")
+                with me.lock:
+                    if self.path == "/api/lab/slip":
+                        me.slips.append((time.time(), body))
+                        return self._json({"ok": True, "auto_slip": {"acted": body.get("mode") == "active", "rpm": 120.0}})
+                    if self.path == "/api/detector/heartbeat":
+                        me.beats.append(body)
+                        return self._json({"ok": True})
+                    if self.path == "/api/detector/trace":
+                        if me.running:
+                            return self._json({"ok": False, "error": "trial still running"}, 409)
+                        me.traces.append(body)
+                        return self._json({"ok": True})
+                self._json({"error": "not found"}, 404)
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.srv.daemon_threads = True
+        self.port = self.cam_port = self.srv.server_address[1]
+
+    def serve_stream(self, h):
+        h.send_response(200)
+        h.send_header("Content-Type", "application/x-froggy-h264")
+        h.end_headers()
+        timing = dict((int(s), float(t)) for s, t in (self.truth.get("timing") or []))
+        t0 = time.time() + 0.2
+        self.start_epoch = t0 - 0.1
+        self.running = True
+        try:
+            for payload, t, seq, key in fs.file_pictures(self.clip, self.truth.get("fps", 30.0)):
+                when = t0 + timing.get(seq, t)
+                d = when - time.time()
+                if d > 0:
+                    time.sleep(d)
+                h.wfile.write(fs.frg_pack(payload, when, seq, fs.FRG_KEY if key else 0))
+                h.wfile.flush()
+            time.sleep(0.3)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        self.streamed.set()
+        time.sleep(30)            # keep the connection open: the app must not see a new stream
+
+    def start(self):
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+
+def self_test(log):
+    """Exit status 0 when: the slip on the bundled clip is reported within 5 frames of its true start in active
+    mode, heartbeats reach the machine, the trace is uploaded after the trial, and the local page serves."""
+    try:
+        import numpy  # noqa: F401
+        import av  # noqa: F401
+    except ImportError as e:
+        log("FAIL: %s" % e)
+        return 1
+    clip = os.path.join(BUNDLE, "selftest", "selftest_slip.h264")
+    if not os.path.isfile(clip):
+        clip = os.path.join(HERE, "selftest", "selftest_slip.h264")
+    truth = fs.load_sidecar(clip)
+    if not truth:
+        log("FAIL: bundled clip missing: %s" % clip)
+        return 1
+    fake = FakeMachine(clip, truth)
+    fake.start()
+    st = Settings(None)
+    st.d["mode"] = "active"
+    core = Core(st, log=lambda m: log("  app: " + m))
+    core.set_address("http://127.0.0.1:%d" % fake.port)
+    srv = make_page_server(core, 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    page_port = srv.server_address[1]
+    core.start()
+    t_end = time.time() + 25.0
+    ok = True
+    while time.time() < t_end and not fake.streamed.is_set():
+        time.sleep(0.1)
+    time.sleep(0.5)
+    fake.running = False                     # the trial ends: the app must upload its trace
+    t_up = time.time() + 8.0
+    while time.time() < t_up and not fake.traces:
+        time.sleep(0.1)
+    lines = []
+    if not fake.slips:
+        lines.append("FAIL: no slip reported (detector: %s)" % core.health().get("note"))
+        ok = False
+    else:
+        t_post, body = fake.slips[0]
+        late = body["fire_frame"] - truth["slip_frame"]
+        good = 0 <= late <= 5 and body["mode"] == "active" and body["source"] == "auto"
+        ok &= good
+        lines.append("%s: slip reported, true start frame %d, fired at frame %d (%+d frames), movement began at "
+                     "frame %d, reason %s, mode %s" % ("PASS" if good else "FAIL", truth["slip_frame"], body["fire_frame"],
+                                                       late, body["onset_frame"], body["reason"], body["mode"]))
+        lag = t_post - body["fire_epoch"]
+        lines.append("INFO: fire frame arrival to slip POST received: %.1f ms (decode + detect + local HTTP)" % (lag * 1000))
+    n_slip = len(fake.slips)
+    lines.append("%s: %d slip report(s) (exactly one expected)" % ("PASS" if n_slip == 1 else "FAIL", n_slip))
+    ok &= n_slip == 1
+    lines.append("%s: %d heartbeats received" % ("PASS" if len(fake.beats) >= 2 else "FAIL", len(fake.beats)))
+    ok &= len(fake.beats) >= 2
+    if fake.traces:
+        tr = fake.traces[0]["detector"]
+        rows = len(tr.get("trace", {}).get("rows", []))
+        good = rows > 50 and tr.get("fired") is not None
+        lines.append("%s: trace uploaded after the trial (%d frames, box %s from %s, %.2f ms per frame)" % (
+            "PASS" if good else "FAIL", rows, tr.get("box"), tr.get("box_source"), tr.get("proc_ms_mean") or 0))
+        ok &= good
+    else:
+        lines.append("FAIL: no trace uploaded")
+        ok = False
+    try:
+        with _no_proxy.open("http://127.0.0.1:%d/" % page_port, timeout=3) as r:
+            html = r.read().decode("utf-8", "replace")
+        code, stj = http_json("http://127.0.0.1:%d/api/state" % page_port, timeout=3)
+        with _no_proxy.open("http://127.0.0.1:%d/vendor/sprite.svg" % page_port, timeout=3) as r:
+            icons = r.read().count(b"<symbol")
+        good = "Froggy" in html and code == 200 and stj.get("mode") == "active" and icons > 5
+        lines.append("%s: local page served (%d bytes, %d icons) and /api/state answers" % (
+            "PASS" if good else "FAIL", len(html), icons))
+        ok &= good
+    except Exception as e:
+        lines.append("FAIL: local page: %s" % e)
+        ok = False
+    core.stop()
+    srv.shutdown()
+    for ln in lines:
+        log(ln)
+    log("SELF-TEST %s (%s, numpy %s, PyAV %s)" % ("PASSED" if ok else "FAILED", APP, numpy.__version__, av.__version__))
+    return 0 if ok else 1
+
+
+# ------------------------------------------------------------------------------------------------------------------
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="FroggyDetector", description="Froggy Turntable slip detector (laptop app)")
+    ap.add_argument("--self-test", action="store_true", help="headless check on a bundled clip; exit 0 = pass")
+    ap.add_argument("--address", default=None, help="machine address, e.g. 10.42.0.1 or froggy.local")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT, help="local page port (default 7896)")
+    ap.add_argument("--no-browser", action="store_true", help="do not open the browser")
+    ap.add_argument("--log", default=None, help="also write messages to this file")
+    ap.add_argument("--settings", default=None, help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    logf = None
+    if a.log:
+        logf = open(a.log, "a")
+
+    def log(m):
+        line = "%s %s" % (time.strftime("%H:%M:%S"), m)
+        if sys.stdout is not None:
+            try:
+                print(line, flush=True)
+            except Exception:
+                pass
+        if logf:
+            logf.write(line + "\n")
+            logf.flush()
+
+    if a.self_test:
+        rc = self_test(log)
+        if logf:
+            logf.close()
+        return rc
+    if already_running(a.port):            # double-clicked again: show the page of the one already running
+        if not a.no_browser:
+            webbrowser.open("http://127.0.0.1:%d/" % a.port)
+        return 0
+    s = Settings(a.settings or settings_path())
+    core = Core(s, log)
+    if a.address:
+        core.set_address(a.address)
+    try:
+        srv = make_page_server(core, a.port)
+    except OSError:
+        srv = make_page_server(core, 0)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    core.start()
+    url = "http://127.0.0.1:%d/" % port
+    log("Froggy Detector page: %s" % url)
+    if not a.no_browser:
+        webbrowser.open(url)
+    try:
+        while not core.stop_ev.wait(0.5):
+            pass
+    except KeyboardInterrupt:
+        pass
+    core.stop()
+    srv.shutdown()
+    log("Froggy Detector stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

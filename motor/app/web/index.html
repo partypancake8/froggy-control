@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Froggy slip detector</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="titlebar">
+  <h1>Froggy slip detector</h1>
+  <div class="tb-right">
+    <div class="connfield" id="connfield" role="status" aria-live="polite" data-link="wait">
+      <svg class="ic" id="connic" aria-hidden="true" focusable="false"><use href="vendor/sprite.svg#ti-plug-connected"></use></svg><span id="conntxt">Looking for the Froggy machine</span>
+    </div>
+    <a class="tbbtn" id="motorlink" href="#" target="_blank" rel="noopener" hidden><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/sprite.svg#ti-settings"></use></svg>Motor controls</a>
+    <button type="button" class="tbbtn" id="quit"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/sprite.svg#ti-power"></use></svg>Quit</button>
+  </div>
+</header>
+
+<section class="strip warn" id="nomachine" hidden aria-live="polite">
+  <svg class="ic s18" aria-hidden="true" focusable="false"><use href="vendor/sprite.svg#ti-wifi"></use></svg>
+  <div>
+    <p><b>Cannot find the Froggy machine.</b></p>
+    <ol>
+      <li>Switch the machine on and wait about one minute.</li>
+      <li>On this laptop, join the Wi-Fi called <b>froggy</b> (or the same Wi-Fi as the machine).</li>
+      <li>Press Try again. Or type the address shown in the machine's Setup and help panel.</li>
+    </ol>
+    <form class="addrform" id="addrform" autocomplete="off">
+      <label for="addr">Address</label>
+      <input id="addr" type="text" placeholder="10.42.0.1" spellcheck="false">
+      <button type="submit" class="pb">Connect</button>
+      <button type="button" class="pb" id="retry"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/sprite.svg#ti-refresh"></use></svg>Try again</button>
+    </form>
+    <p id="tried"></p>
+  </div>
+</section>
+
+<section class="strip slip" id="slipbanner" hidden role="alert">
+  <svg class="ic s30" aria-hidden="true" focusable="false"><use href="vendor/sprite.svg#ti-alert-triangle-filled"></use></svg>
+  <div><p class="big" id="sliptitle">SLIP DETECTED (auto)</p><p id="sliptxt"></p></div>
+</section>
+
+<main class="panel">
+  <section class="grp camgrp" aria-label="Camera">
+    <h2 class="cap">Camera, with the frog box</h2>
+    <div class="cam" id="camwrap" data-cam="none">
+      <img id="live" alt="Drum camera picture" hidden>
+      <span class="camlbl" id="camlbl"><svg class="ic s32" aria-hidden="true" focusable="false"><use href="vendor/sprite.svg#ti-camera-off"></use></svg><span id="camlbltxt">No camera picture yet</span></span>
+      <div class="boxlayer" id="boxlayer" aria-label="Frog box: drag to draw or move it">
+        <div class="fbox auto" id="autobox" hidden><span class="tag">automatic</span></div>
+        <div class="fbox op" id="opbox" hidden><span class="tag">your box</span><span class="handle" id="handle" aria-hidden="true"></span></div>
+      </div>
+    </div>
+    <p class="health" id="health" role="status" aria-live="polite">Starting.</p>
+  </section>
+
+  <div class="colside">
+    <section class="grp" aria-label="Mode">
+      <h2 class="cap">Mode</h2>
+      <div class="radios three" role="radiogroup" aria-label="Detector mode" id="modeseg">
+        <button type="button" role="radio" data-mode="off" aria-checked="false">Off</button>
+        <button type="button" role="radio" data-mode="shadow" aria-checked="true">Shadow</button>
+        <button type="button" role="radio" data-mode="active" aria-checked="false">Active</button>
+      </div>
+      <p class="hint" id="modehint">Shadow: detects and records the slip. The motor is never stopped by this program.</p>
+    </section>
+
+    <section class="grp" aria-label="Slip meter">
+      <h2 class="cap">Slip meter</h2>
+      <div class="meter"><canvas id="meter" role="img" aria-label="Frog movement over the last 10 seconds, with the slip threshold line"></canvas></div>
+      <div class="legend"><span><i class="sw disp"></i>Frog movement</span><span><i class="sw thr"></i>Slip threshold</span></div>
+      <div class="reads">
+        <div class="rv"><span class="flbl">Movement</span><span class="rvbox" id="r_disp">--</span><span class="u">px</span></div>
+        <div class="rv"><span class="flbl">Threshold</span><span class="rvbox" id="r_thr">--</span><span class="u">px</span></div>
+        <div class="rv"><span class="flbl">Match</span><span class="rvbox" id="r_score">--</span><span class="u"></span></div>
+        <div class="rv"><span class="flbl">Camera</span><span class="rvbox" id="r_fps">--</span><span class="u">fps</span></div>
+      </div>
+    </section>
+
+    <section class="grp" aria-label="Frog box">
+      <h2 class="cap">Frog box</h2>
+      <p class="hint" id="boxhint">Drag on the picture to draw a box around the frog before START. Without one, the frog is found automatically once the drum turns.</p>
+      <div class="btns">
+        <button type="button" class="pb" id="autobtn"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/sprite.svg#ti-refresh"></use></svg>Use automatic box</button>
+      </div>
+    </section>
+
+    <section class="grp" aria-label="Trial">
+      <h2 class="cap">Trial</h2>
+      <div class="lbox"><span class="flbl">Trial</span><span class="pv" id="t_name">none running</span></div>
+      <div class="lbox"><span class="flbl">Motor</span><span class="pv" id="t_motor">--</span></div>
+      <div class="lbox"><span class="flbl">Record</span><span class="pv" id="t_upload">--</span></div>
+      <p class="hint">MARK SLIP on the motor page works in every mode. If this program or the Wi-Fi stops, the motor keeps its run.</p>
+    </section>
+  </div>
+</main>
+<p class="msgbox" id="msg" role="status" aria-live="polite"></p>
+<script src="app.js"></script>
+</body>
+</html>

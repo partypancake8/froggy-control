@@ -9,10 +9,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-      - run: python -m pip install -r requirements-dev.txt
-      - run: sudo apt-get update && sudo apt-get install -y zsh
-      - run: python -m pytest -q motor/test_motor.py tests
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-dev.txt -r motor/app/requirements.txt playwright
+      - run: python -m playwright install --with-deps chromium
+      - run: sudo apt-get update && sudo apt-get install -y zsh ffmpeg
+      # motor program, page (headless Chromium), slip detector and laptop app, repo tools
+      - run: python -m pytest -q motor/test_motor.py motor/ui/test_ui.py motor/test_slip.py tests
+      # Pi appliance: shell syntax, unit files, relay multi-client test, network helpers against a fake nmcli
+      - run: bash motor/pi/test_appliance.sh
       - run: bash -n motor/deploy.sh bin/froggy-pi-flash bin/froggy-pi-net
       - run: zsh -n bin/froggy-motor && zsh -n bin/froggy-cam-live
       - run: cd motor/debs && sha256sum -c SHA256SUMS

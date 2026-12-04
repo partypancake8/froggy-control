@@ -1,0 +1,19 @@
+{
+ "name": "selftest_slip",
+ "kind": "clean slide, short and small (app self-test)",
+ "slip_frame": 100,
+ "slip_t_s": 3.3333,
+ "fps": 30,
+ "frames": 115,
+ "frog_box": [
+  0.5704,
+  0.5195,
+  0.2295,
+  0.3006
+ ],
+ "dropped_frames": [],
+ "late_frame": null,
+ "bitrate_kbps": 1800,
+ "timing": null,
+ "orientation": "camera (upside down); detector rotate = 180"
+}
