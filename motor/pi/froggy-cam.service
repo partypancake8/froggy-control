@@ -1,0 +1,28 @@
+# Froggy drum camera on the camera Pi (froggy-zero, Pi Zero W): raw H.264 on TCP 8554 for the motor Pi's camera hub.
+# RECONSTRUCTION written 2026-12-04 on the Mac (the original unit existed only on the camera Pi's card). Compare it
+# with `systemctl cat froggy-cam` on the Pi before replacing; install-zero.sh keeps an existing, different unit
+# unless it is given --replace-relay. Settings: /etc/default/froggy-cam (CAM_W, CAM_H, CAM_FPS, CAM_BITRATE, ...).
+# @USER@ is filled in by install-zero.sh (the camera Pi's login account). Installed by pi/install-zero.sh. Undo: sudo systemctl disable --now froggy-cam && sudo rm /etc/systemd/system/froggy-cam.service
+[Unit]
+Description=Froggy drum camera (rpicam-vid H.264 on tcp 8554, many clients)
+# the relay listens on 0.0.0.0, so it needs no network to start; clients arrive whenever Wi-Fi is up
+After=local-fs.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+# camera and encoder device nodes (/dev/video*, /dev/media*, /dev/dma_heap) belong to group video
+SupplementaryGroups=video
+EnvironmentFile=-/etc/default/froggy-cam
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /usr/local/bin/froggy-cam-relay.py
+KillSignal=SIGTERM
+TimeoutStopSec=10
+# a camera failure ends rpicam-vid (the relay restarts it itself); anything worse ends the relay: start it again
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

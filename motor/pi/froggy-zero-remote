@@ -1,0 +1,19 @@
+#!/bin/bash
+# froggy-zero-remote: forced command for the motor Pi's key on the camera Pi (froggy-zero). That key can do only:
+#   ping              answers pong
+#   poweroff          shuts the camera Pi down (the page's Shut down button)
+#   settime <epoch>   sets the clock, only while it has no network time (no clock battery, no internet)
+# Installed to /usr/local/bin/froggy-zero-remote by pi/install-zero.sh; authorized_keys line:
+#   restrict,command="/usr/local/bin/froggy-zero-remote" ssh-ed25519 ... froggy-motor-pi
+# Undo: delete that authorized_keys line and sudo rm /usr/local/bin/froggy-zero-remote
+set -u
+read -r cmd arg rest <<<"${SSH_ORIGINAL_COMMAND:-}"
+case "${cmd:-}" in
+  ping) echo pong ;;
+  poweroff) logger -t froggy-zero-remote "poweroff from the motor Pi"; sudo -n systemctl poweroff ;;
+  settime)
+    if [[ ! "${arg:-}" =~ ^[0-9]{10}$ ]]; then echo "bad time"; exit 2; fi
+    if [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" == "yes" ]]; then echo "already synced"; exit 0; fi
+    sudo -n date -s "@$arg" >/dev/null && echo ok ;;
+  *) echo "not allowed"; exit 2 ;;
+esac

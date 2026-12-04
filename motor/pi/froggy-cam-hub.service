@@ -1,0 +1,28 @@
+# Froggy drum camera hub on the motor Pi: reads the camera Pi's H.264 stream (tcp 8554). It feeds the page's picture
+# (MJPEG on port 7885, decoded only while someone watches) and records every run to
+# trials/video/ in the code folder by stream copy. It retries its camera sources forever, so it does not matter
+# whether the camera Pi joins the froggy Wi-Fi before or after this starts. Installed by pi/install.sh.
+# @USER@ and @APP@ are filled in by install.sh (the login account and the code folder).
+# Undo: sudo systemctl disable --now froggy-cam-hub && sudo rm /etc/systemd/system/froggy-cam-hub.service
+[Unit]
+Description=Froggy drum camera hub (picture for the page, per-trial video)
+After=network.target froggy-motor.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+WorkingDirectory=@APP@
+ExecStart=/usr/bin/python3 @APP@/froggy_motor.py cam-hub
+# below the motor program, which keeps its own 10 ms control loop, and pigpiod
+Nice=5
+KillSignal=SIGTERM
+# a recording that is closing gets up to 30 s to finish its MP4
+TimeoutStopSec=40
+Restart=always
+RestartSec=2
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

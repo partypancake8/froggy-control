@@ -1,0 +1,96 @@
+#!/bin/bash
+# froggy-net: the motor Pi's own Wi-Fi "froggy" (NetworkManager profile froggy-hotspot, 10.42.0.1/24, DHCP, no client
+# isolation so a laptop on it reaches both Pis: motor Pi 10.42.0.1 ports 80/7895/7885, camera Pi 10.42.0.2:8554).
+#   boot-fallback  at boot. Mode "hotspot": start the hotspot at once. Mode "fallback": wait up to FROGGY_NET_WAIT_S
+#                  (45) s for wlan0 to join a known network; if none, start the hotspot.
+#   test-start     hotspot for 5 minutes: the revert is scheduled FIRST (systemd timer froggy-hotspot-revert), then on
+#   revert         hotspot off; NetworkManager rejoins the known Wi-Fi by itself
+#   status         one line: mode and network
+# Settings: /etc/default/froggy-net (written by pi/install.sh --net-mode):
+#   FROGGY_NET_MODE=fallback|hotspot   (hotspot = the appliance for a site with no known Wi-Fi, e.g. a handoff)
+#   FROGGY_NET_WAIT_S=45
+# FROGGY_NET_DRY=1 logs what would run and changes nothing (used to prove the timer revert without switching).
+# FROGGY_NET_NMCLI / FROGGY_NET_SYSTEMD_RUN replace the tools (tests on the Mac).
+# Installed to /usr/local/sbin/froggy-net by pi/install.sh. Undo: sudo rm /usr/local/sbin/froggy-net
+set -u
+PROFILE=froggy-hotspot
+DEV=wlan0
+[[ -r /etc/default/froggy-net && -z "${FROGGY_NET_NO_DEFAULTS:-}" ]] && . /etc/default/froggy-net
+MODE="${FROGGY_NET_MODE:-fallback}"
+WAIT_S="${FROGGY_NET_WAIT_S:-45}"
+DRY="${FROGGY_NET_DRY:-}"
+NMCLI="${FROGGY_NET_NMCLI:-nmcli}"
+SDRUN="${FROGGY_NET_SYSTEMD_RUN:-systemd-run}"
+SELF=/usr/local/sbin/froggy-net
+exec 3>&1   # log lines always reach the caller, even from commands whose output is discarded
+log() { echo "froggy-net: $*" >&3; logger -t froggy-net -- "$*" 2>/dev/null || true; }
+run() { if [[ -n "$DRY" ]]; then log "dry run: $*"; else "$@"; fi; }
+
+wifi_state() {   # "<state> <connection>" for wlan0, e.g. "connected LabWiFi"
+  "$NMCLI" -t -f DEVICE,STATE,CONNECTION device status 2>/dev/null | awk -F: -v d="$DEV" '$1==d {print $2" "$3}'
+}
+
+joined() {       # true when wlan0 is on a known network (not our own hotspot)
+  local st con
+  read -r st con <<<"$(wifi_state)"
+  [[ "$st" == "connected" && "$con" != "$PROFILE" ]]
+}
+
+hotspot_up() {   # start the hotspot; the radio may still be coming up at boot, so try for about a minute
+  if ! "$NMCLI" -t -f NAME connection show 2>/dev/null | grep -qx "$PROFILE"; then
+    log "ERROR: no $PROFILE profile: run pi/install.sh on this Pi (it creates it)"; return 1
+  fi
+  # a card whose Wi-Fi country was never set keeps the radio soft-blocked: unblock (install.sh sets the country)
+  run rfkill unblock wifi >/dev/null 2>&1 || true
+  run "$NMCLI" radio wifi on >/dev/null 2>&1 || true
+  local i
+  for i in 1 2 3 4 5 6; do
+    if run "$NMCLI" -w 20 connection up "$PROFILE" >/dev/null 2>&1; then
+      log "hotspot froggy is up: join it and open http://10.42.0.1/"; return 0
+    fi
+    log "hotspot start failed (try $i of 6); trying again in 10 s"
+    [[ -n "$DRY" ]] && return 0
+    sleep 10
+  done
+  log "ERROR: the hotspot did not start"; return 1
+}
+
+case "${1:-status}" in
+  boot-fallback)
+    if [[ "$MODE" == "hotspot" ]]; then
+      if joined; then
+        # an Ethernet-free appliance should not sit on a stray known Wi-Fi (e.g. eduroam) where nobody can find it
+        log "mode hotspot: leaving the joined Wi-Fi for the froggy hotspot"
+      else
+        log "mode hotspot: starting the froggy hotspot (10.42.0.1)"
+      fi
+      hotspot_up; exit $?
+    fi
+    t=0
+    for _ in $(seq 1 $(( (WAIT_S + 2) / 3 ))); do
+      if joined; then log "joined a known Wi-Fi after ${t} s: no hotspot"; exit 0; fi
+      sleep 3; t=$((t + 3))
+    done
+    if joined; then log "joined a known Wi-Fi: no hotspot"; exit 0; fi
+    log "no known Wi-Fi after ${WAIT_S} s: starting the froggy hotspot (10.42.0.1)"
+    hotspot_up
+    ;;
+  test-start)
+    # the way back is scheduled before anything changes, so a lost page never strands the machine on the hotspot
+    run "$SDRUN" --collect --unit froggy-hotspot-revert --on-active=300 "$SELF" revert || {
+      log "could not schedule the revert: hotspot test NOT started"; exit 1; }
+    log "hotspot test: on for 5 minutes, then back to the known Wi-Fi by itself"
+    run "$NMCLI" connection up "$PROFILE"
+    ;;
+  revert)
+    log "hotspot off: back to the known Wi-Fi"
+    run "$NMCLI" connection down "$PROFILE"
+    run "$NMCLI" device connect "$DEV"
+    ;;
+  status)
+    read -r st con <<<"$(wifi_state)"
+    if [[ "$con" == "$PROFILE" ]]; then echo "hotspot froggy ($st), mode $MODE"; else echo "client ${con:-none} ($st), mode $MODE"; fi
+    ;;
+  *)
+    echo "usage: froggy-net boot-fallback|test-start|revert|status" >&2; exit 2 ;;
+esac

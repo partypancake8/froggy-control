@@ -1,0 +1,17 @@
+# Froggy: the motor Pi's own Wi-Fi "froggy" (10.42.0.1, page at http://10.42.0.1/). Mode from /etc/default/froggy-net:
+# "fallback" starts it only when no known Wi-Fi is joined within about 45 s of boot; "hotspot" starts it at once.
+# Known networks and Tailscale are left as they are. Installed by pi/install.sh.
+# Undo: sudo systemctl disable froggy-net-fallback && sudo rm /etc/systemd/system/froggy-net-fallback.service
+[Unit]
+Description=Froggy own Wi-Fi (hotspot mode, or fallback when no known Wi-Fi is found at boot)
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+# exec, not oneshot: boot does not wait the 45 s for it
+Type=exec
+ExecStart=/usr/local/sbin/froggy-net boot-fallback
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

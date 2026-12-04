@@ -1,0 +1,35 @@
+# Froggy motor control page, started at boot on the motor Pi (froggy-pi3bplus). Installed by pi/install.sh.
+# The page answers on every interface: http://10.42.0.1/ on the froggy hotspot, http://froggy.local/ (port 80) and
+# port 7895 (optional ssh tunnel).
+# Restarts: after a power cut or brown-out the Pi reboots and this starts again at boot with the motor off (the
+# program starts idle and only moves on a PIN-gated START from the page). After a crash systemd starts it again in
+# 3 s, forever. A deliberate restart (new code) is only ever done while the motor is idle: pi/froggy-restart-if-idle.
+# @USER@ and @APP@ are filled in by install.sh (the login account and the code folder).
+# Undo: sudo systemctl disable --now froggy-motor && sudo rm /etc/systemd/system/froggy-motor.service
+[Unit]
+Description=Froggy motor control page (froggy_motor.py ui, ports 80 and 7895)
+After=network.target pigpiod.service
+Wants=pigpiod.service
+# never give up restarting (the default gives up after 5 starts in 10 s)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+WorkingDirectory=@APP@
+# pigpiod forks before its socket listens: wait up to 30 s for it, so the program does not exit "pigpiod is not running"
+# ($$ is a literal $ in a unit file; the loop exits 0 either way, so a missing pigpiod shows in the program's own error)
+ExecStartPre=/bin/bash -c 'for n in $$(seq 60); do (exec 3<>/dev/tcp/127.0.0.1/8888) 2>/dev/null && exit 0; sleep 0.5; done; echo "pigpiod not answering on 8888"; exit 0'
+ExecStart=/usr/bin/python3 @APP@/froggy_motor.py ui --host 0.0.0.0 --port 7895 --also-port 80 --no-open
+# port 80 without root
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+# SIGTERM: the program ramps any run down and turns the driver off before it exits
+KillSignal=SIGTERM
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

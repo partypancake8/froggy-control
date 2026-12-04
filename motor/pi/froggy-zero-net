@@ -1,0 +1,66 @@
+#!/bin/bash
+# froggy-zero-net: keeps the camera Pi (froggy-zero) on the motor Pi's own Wi-Fi "froggy" whenever it is in range.
+# Why: the motor Pi only makes that Wi-Fi 45 s or more after power-on, while NetworkManager on the camera Pi backs its
+# scans off to about 2 minutes once nothing known is in range, and it never leaves a joined network for a
+# better one. This loop rescans every 10 s while unconnected and switches to "froggy" as soon as it is seen, so the
+# camera is on 10.42.0.2 within about 10 to 20 s of the hotspot appearing.
+#   run      the loop (froggy-zero-net.service)
+#   once     one pass, then exit (tests)
+#   status   one line: what wlan0 is on
+# /etc/default/froggy-zero-net: FROGGY_ZERO_PREFER_HOTSPOT=1 (default) also leaves another joined Wi-Fi for
+# "froggy" when "froggy" is in range; 0 joins "froggy" only while wlan0 is on nothing.
+# FROGGY_NET_DRY=1 logs instead of switching; FROGGY_NET_NMCLI replaces nmcli (tests on the Mac).
+# Installed to /usr/local/sbin/froggy-zero-net by pi/install-zero.sh. Undo: sudo rm /usr/local/sbin/froggy-zero-net
+set -u
+PROFILE=froggy
+SSID=froggy
+DEV=wlan0
+PREFER="${FROGGY_ZERO_PREFER_HOTSPOT:-1}"
+DRY="${FROGGY_NET_DRY:-}"
+NMCLI="${FROGGY_NET_NMCLI:-nmcli}"
+EVERY_S="${FROGGY_ZERO_NET_EVERY_S:-10}"
+exec 3>&1   # log lines always reach the caller, even from commands whose output is discarded
+log() { echo "froggy-zero-net: $*" >&3; logger -t froggy-zero-net -- "$*" 2>/dev/null || true; }
+run() { if [[ -n "$DRY" ]]; then log "dry run: $*"; else "$@"; fi; }
+
+wifi_state() {   # "<state> <connection>" for wlan0
+  "$NMCLI" -t -f DEVICE,STATE,CONNECTION device status 2>/dev/null | awk -F: -v d="$DEV" '$1==d {print $2" "$3}'
+}
+
+seen() {         # seen <yes|no|auto>: is the SSID froggy in the scan list
+  "$NMCLI" -t -f SSID device wifi list ifname "$DEV" --rescan "$1" 2>/dev/null | grep -qx "$SSID"
+}
+
+LAST_SCAN=0
+pass() {
+  local st con now
+  read -r st con <<<"$(wifi_state)"
+  [[ "$con" == "$PROFILE" && "$st" == "connected" ]] && return 0
+  now=$(date +%s)
+  if [[ "$st" != "connected" ]]; then
+    seen yes || return 0
+  elif [[ "$PREFER" == "1" ]]; then
+    # joined elsewhere: look at the cached list, and ask for a fresh scan at most once a minute (scans cost the
+    # one-core Zero a short hiccup in the video)
+    if (( now - LAST_SCAN >= 60 )); then LAST_SCAN=$now; seen auto || return 0; else seen no || return 0; fi
+  else
+    return 0
+  fi
+  log "the froggy Wi-Fi is in range (wlan0 was: ${st:-?} ${con:-none}): joining it"
+  run "$NMCLI" -w 20 connection up "$PROFILE" >/dev/null 2>&1 || log "joining froggy failed; trying again in ${EVERY_S} s"
+}
+
+case "${1:-status}" in
+  run)
+    # a fresh card with no Wi-Fi country leaves the radio blocked: unblock it (the country is set by install-zero.sh)
+    run rfkill unblock wifi >/dev/null 2>&1 || true
+    run "$NMCLI" radio wifi on >/dev/null 2>&1 || true
+    while true; do pass; sleep "$EVERY_S"; done
+    ;;
+  once) pass ;;
+  status)
+    read -r st con <<<"$(wifi_state)"
+    echo "wlan0: ${con:-none} ($st)"
+    ;;
+  *) echo "usage: froggy-zero-net run|once|status" >&2; exit 2 ;;
+esac

@@ -35,7 +35,9 @@ def test_deploy_uses_selected_login_and_remote_home(tmp_path):
     calls = [json.loads(line) for line in log.read_text().splitlines()]
     assert all(any('bench_user@example.test' in a for a in c['argv']) for c in calls)
     assert any('cd ~/froggy-motor' in c['stdin'] for c in calls)
-    assert any(a.endswith(':~/froggy-motor/') for c in calls for a in c['argv'])
+    # the code goes over ssh as one tar stream into the login's own ~/froggy-motor (no fixed account path)
+    assert any('cd ~/froggy-motor && tar -xf -' in a for c in calls for a in c['argv'])
+    assert not any('/home/' in a for c in calls for a in c['argv'])
 
 
 @pytest.mark.parametrize('script,shell', [

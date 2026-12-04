@@ -1,0 +1,18 @@
+# Froggy camera Pi: join the motor Pi's own Wi-Fi "froggy" (10.42.0.2) as soon as it is in range.
+# Settings: /etc/default/froggy-zero-net (FROGGY_ZERO_PREFER_HOTSPOT=1 default). Installed by pi/install-zero.sh.
+# Undo: sudo systemctl disable --now froggy-zero-net && sudo rm /etc/systemd/system/froggy-zero-net.service
+[Unit]
+Description=Froggy camera Pi: join the froggy Wi-Fi when it appears
+After=NetworkManager.service
+Wants=NetworkManager.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/froggy-zero-net
+ExecStart=/usr/local/sbin/froggy-zero-net run
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

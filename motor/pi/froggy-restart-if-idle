@@ -1,0 +1,51 @@
+#!/bin/bash
+# froggy-restart-if-idle: restart the motor Pi's froggy services (new code, new units) ONLY while the motor is idle.
+# THE RULE: nothing ever restarts froggy-motor.service while the motor is not idle. install.sh never restarts it;
+# deploy.sh leaves .restart-needed; this script is the one place a restart happens, and it refuses unless the page's
+# own /api/status says phase "idle" with zero commanded speed and zero step rate. A stopped service counts as idle
+# (nothing can be driving the motor) and is simply started.
+#   froggy-restart-if-idle            restart froggy-motor and froggy-cam-hub when idle, else exit 3
+#   froggy-restart-if-idle --check    only say whether a restart would be allowed now (exit 0 yes, 3 no)
+# Run ON the motor Pi as the login account that runs the motor program (sudo -n). Installed to /usr/local/sbin/froggy-restart-if-idle by pi/install.sh.
+# Undo: sudo rm /usr/local/sbin/froggy-restart-if-idle
+set -u
+URL="${FROGGY_STATUS_URL:-http://127.0.0.1:7895/api/status}"
+APP="${FROGGY_APP:-$(systemctl show -p WorkingDirectory --value froggy-motor 2>/dev/null)}"
+[[ -n "$APP" ]] || APP="$HOME/froggy-motor"
+CHECK=""; [[ "${1:-}" == "--check" ]] && CHECK=1
+
+idle_verdict() {   # prints "idle" or a reason
+  python3 - "$URL" <<'PY'
+import json, sys, urllib.request
+try:
+    with urllib.request.urlopen(sys.argv[1], timeout=4) as r:
+        s = json.loads(r.read())
+except Exception as e:
+    print("status unreadable: %s" % e); sys.exit(0)
+ph, rpm, hz = s.get("phase"), s.get("rpm_cmd") or 0, s.get("step_hz") or 0
+if ph == "idle" and float(rpm) == 0 and float(hz) == 0:
+    print("idle")
+else:
+    print("not idle: phase=%s rpm_cmd=%s step_hz=%s" % (ph, rpm, hz))
+PY
+}
+
+if systemctl is-active --quiet froggy-motor; then
+  v="$(idle_verdict)"
+  # read twice 1 s apart: a START pressed in between must not slip through
+  if [[ "$v" == idle ]]; then sleep 1; v="$(idle_verdict)"; fi
+else
+  # not running as a service: refuse if a hand-started copy (old `froggy-motor ui` path) owns the motor
+  if pgrep -u "$(id -un)" -f 'froggy_motor\.py (ui|ramp|speed|cl-test)' >/dev/null 2>&1; then
+    v="not idle: a froggy_motor.py started by hand is running (stop it from its own terminal first)"
+  else
+    v=idle
+  fi
+fi
+if [[ "$v" != idle ]]; then echo "froggy-restart-if-idle: REFUSED, $v"; exit 3; fi
+if [[ -n "$CHECK" ]]; then echo "froggy-restart-if-idle: idle, a restart is allowed now"; exit 0; fi
+sudo -n systemctl daemon-reload
+sudo -n systemctl restart froggy-motor || { echo "froggy-restart-if-idle: froggy-motor restart failed" >&2; exit 1; }
+sudo -n systemctl restart froggy-cam-hub || echo "froggy-restart-if-idle: froggy-cam-hub restart failed" >&2
+rm -f "$APP/.restart-needed"
+echo "froggy-restart-if-idle: restarted froggy-motor and froggy-cam-hub (motor was idle)"
