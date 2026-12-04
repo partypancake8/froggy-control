@@ -39,3 +39,23 @@ motor/trials/
 motor/ui/screenshots/
 motor/ui/.api-server.log
 motor/*.pdf
+# small H.264 test clips are part of the tests (about 10 MB in all); every other video stays out
+!motor/testdata/*.h264
+!motor/testdata/slip/*.h264
+!motor/app/selftest/*.h264
+*.mov
+*.avi
+*.mkv
+# the owner's own settings and secrets made or kept on a Pi (see motor/.gitignore)
+motor.local.toml
+control-pin.txt
+.pin-secret
+.hotspot-psk
+hotspot-psk.txt
+motor/pi/keys/
+# laptop app build output
+motor/app/build/
+motor/app/dist/
+build/
+dist/
+*.spec

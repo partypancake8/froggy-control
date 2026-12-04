@@ -68,6 +68,9 @@ h1{margin:0;font:700 var(--fs)/1.25 var(--sans);color:var(--titlefg);min-width:0
 .tbbtn{padding:3px 10px;min-height:26px;font-size:13px}
 .connfield{display:inline-flex;align-items:center;gap:6px;background:var(--conn-bg);border:1px solid var(--conn-line);padding:3px 10px 3px 7px;min-height:26px;
   font:700 13px/1.2 var(--sans);color:var(--conn-wait);min-width:0}
+/* view switch: the same radio segment as Mode and Direction, sized like the title bar buttons */
+.viewseg{flex:none;gap:0}
+.viewseg button{flex:none;min-height:26px;padding:2px 12px 2px 8px;font-size:13px}
 .connfield[data-link="ok"]{color:var(--conn-ok)}
 .connfield[data-link="retry"]{color:var(--conn-retry)}
 .connfield[data-link="down"]{color:var(--conn-bad)}
@@ -123,6 +126,49 @@ h1{margin:0;font:700 var(--fs)/1.25 var(--sans);color:var(--titlefg);min-width:0
 .linkline{display:flex;align-items:center;gap:6px;margin:0 0 10px;padding:6px 8px;font:700 13px/1.3 var(--sans);background:var(--conn-bg);border:1px solid var(--conn-bad);color:var(--conn-bad)}
 .linkline.retry{border-color:var(--conn-retry);color:var(--conn-retry)}
 
+/* ---------- Lab view: same group boxes, fields, buttons and indicator cells as the Motor view ---------- */
+.labtrial{display:flex;flex-direction:column}
+.labtrial .lbox{grid-template-columns:7.2em minmax(0,1fr);margin:0 0 8px}
+/* steps: only the current step's legend is highlighted; later steps use the disabled look (dashed, muted) */
+.grp.step-now>.cap{background:var(--sel);color:var(--selfg)}
+.grp.step-next{border-style:dashed}
+.grp.step-next>.cap{color:var(--dis-fg)}
+/* a required field that is empty or invalid: red asterisk after its label, gone once the value is valid */
+.req{color:var(--bad);font-weight:800;margin-left:3px}
+.txtf input:disabled,.txtf select:disabled,.txtf textarea:disabled,.numf input:disabled{color:var(--dis-fg);border-style:dashed;cursor:not-allowed}
+.labmissing{margin:0 0 8px;font-weight:700;color:var(--bad);min-height:1.3em}
+.labmissing.ok{color:var(--ok)}.labmissing.run{color:var(--fg)}
+.labnewfrog{display:flex;justify-content:flex-end}
+.labnewfrog .pb{min-height:30px;padding:3px 10px;font-size:13px}
+.labtop{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:14px;min-width:0}
+.labtop .rt{grid-area:auto}
+.labtrial .msgbox{min-height:0}
+.labtrial .msgbox:empty{display:none}
+.labtrial .pb.slip{min-height:52px}
+.labtop .rtband{grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:repeat(3,minmax(0,1fr))}
+.labout{display:flex;flex-direction:column;gap:8px}
+.labout .hint{margin:0}
+.labout .radios button{white-space:nowrap}
+.labout .frow{margin:0}
+.labsavebar{margin:0}
+.labsavebar:has(#labcancel[hidden]){grid-template-columns:1fr}
+#laboutmsg{min-height:2.6em}
+#laboutmsg:empty{display:none}
+.labtrial .lbox .pv{overflow-wrap:anywhere}
+.txtf{display:flex;min-width:0}
+.txtf input,.txtf select,.txtf textarea{flex:1 1 auto;min-width:0;width:100%;background:var(--field);color:var(--fieldfg);padding:4px 8px;min-height:30px;
+  border:1px solid var(--fieldline);border-radius:0;font:600 var(--fs)/1.2 var(--sans)}
+.txtf textarea{resize:vertical;min-height:3.4em}
+.labform .frow{margin-bottom:6px}
+.labform .frow:last-of-type{margin-bottom:0}
+.pb.slip{min-height:64px;margin-bottom:8px;font-size:calc(var(--fs) * 1.25);background:var(--warnbg);color:var(--warnfg);border-color:var(--goline)}
+.pb.slip:disabled{background:var(--btn);color:var(--dis-fg);border:1px dashed var(--btnline)}
+.lablog{display:flex;flex-direction:column;gap:6px;min-height:150px}
+.tbtns.two{grid-template-columns:repeat(2,minmax(0,1fr))}
+.tbtns.four{grid-template-columns:repeat(4,minmax(0,1fr))}
+.ttbl td.name,.ttbl td.notes{white-space:normal}
+.ttbl td.notes{min-width:6em;overflow-wrap:anywhere}
+
 /* emergency stop: red round button on a plain yellow ring, 160 px across, always visible */
 .estopwrap{flex:none;display:flex;justify-content:center;align-items:center;padding:14px 10px 8px}
 .estopring{--es:160px;flex:none;width:var(--es);height:var(--es);border-radius:50%;background:var(--collar);border:1px solid #000;padding:16px}
@@ -138,7 +184,11 @@ h1{margin:0;font:700 var(--fs)/1.25 var(--sans);color:var(--titlefg);min-width:0
 .rv .vv{align-self:end;min-width:0;text-align:right;white-space:nowrap;overflow:hidden;line-height:1}
 .rvbox{font:700 min(60cqh,20.4cqw)/1 var(--sans);font-variant-numeric:tabular-nums;color:var(--m-fg)}
 .rv .u{font:600 clamp(12px,15cqh,20px)/1 var(--sans);color:var(--m-unit)}
-.rvbox.state{font-size:min(43.2cqh,13.8cqw)}
+/* Text values (motor state) need room for descenders: .vv and .rvbox both run at line-height 1, so the line box is
+   exactly one em and the descent of p, g and y fell below it, where .vv's overflow:hidden cut them off. Digits sit on
+   the baseline, which is why the numeric cells never showed it. The state box is an inline-block whose own line box
+   (1.3) contains the descent; the numeric cells keep line-height 1 and do not move. */
+.rvbox.state{font-size:min(43.2cqh,13.8cqw);display:inline-block;line-height:1.3}
 #ferrtile.amber .rvbox,#ferrtile.amber + .ferrpct .rvbox{color:var(--m-amber)}
 #ferrtile.bad .rvbox,#ferrtile.bad + .ferrpct .rvbox{color:var(--m-red)}
 .rvbox.state.hold{color:var(--m-lit)}.rvbox.state.amber{color:var(--m-amber)}.rvbox.state.bad{color:var(--m-red)}
@@ -170,12 +220,29 @@ h1{margin:0;font:700 var(--fs)/1.25 var(--sans);color:var(--titlefg);min-width:0
 .params .lbox,.lastrun .lbox{grid-template-columns:7.6em minmax(0,1fr)}
 .pv{padding:1px 7px;background:var(--field);color:var(--fieldfg);font:600 13px/1.35 var(--sans);font-variant-numeric:tabular-nums;overflow-wrap:anywhere;min-height:1.6em}
 .camgrp{flex:none}
-.cam{position:relative;width:100%;max-width:calc(18vh * 16 / 9);margin:0 auto;aspect-ratio:16/9;background:var(--cam-bg);
+/* the drum camera (froggy-zero) is 640 x 480, so the box is 4:3 and the picture fills it with no bars */
+.cam{position:relative;width:100%;max-width:calc(18vh * 4 / 3);margin:0 auto;aspect-ratio:4/3;background:var(--cam-bg);
   border:1px solid var(--conn-line);display:flex;align-items:center;justify-content:center;overflow:hidden}
 .cam img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:var(--cam-bg)}
 /* the camera face is black in both themes, so its label uses the light --m-unit grey (as on the black Data tiles) */
 .camlbl{display:flex;flex-direction:column;align-items:center;gap:4px;font:600 13px/1.3 var(--sans);color:var(--m-unit);padding:3px 8px;text-align:center}
 .cam[data-cam="live"] .camlbl{display:none}
+/* chips pinned inside the picture's top right corner: REC while a trial is being recorded, then the frames per
+   second the camera hub actually sends. 2026-12-02: 1.2x the first size (15.6 px text, 1.2 x 7.2 px padding; the
+   corner radius stays 0 like every other box here). The fps chip is coloured by how well the stream keeps up with the
+   camera's nominal 30 fps, with the Data tile status tokens, which are the same in day and night because the camera
+   face is black in both: --m-lit green from 27 fps, --m-amber from 15, --m-red below 15 or stalled; black text
+   (--m-face) on all three (contrast 15.6, 11.0 and 6.4 to 1). The number always stays, so colour is never the only
+   signal. Thresholds live in app.js (FPS_OK, FPS_WARN). */
+.camchips{position:absolute;top:6px;right:6px;z-index:1;display:flex;gap:5px;align-items:flex-start;pointer-events:none}
+.camfps,.camrec{background:var(--m-face);color:var(--m-fg);border:1px solid var(--conn-line);padding:1.2px 7.2px;
+  font:600 15.6px/1.35 var(--sans);font-variant-numeric:tabular-nums;white-space:nowrap}
+.camfps.lvl-ok{background:var(--m-lit);color:var(--m-face);border-color:var(--m-face)}
+.camfps.lvl-warn{background:var(--m-amber);color:var(--m-face);border-color:var(--m-face)}
+.camfps.lvl-bad{background:var(--m-red);color:var(--m-face);border-color:var(--m-face)}
+.camrec{display:inline-flex;align-items:center;gap:6px}
+.camrec::before{content:"";width:10px;height:10px;border-radius:50%;background:var(--led-fault);flex:none}
+.cam:not([data-cam="live"]) .camfps,.cam:not([data-cam="live"]) .camrec{display:none}
 
 .trials{flex:1 1 auto;display:flex;flex-direction:column;gap:6px;min-height:150px}
 .lastrun{display:flex;flex-direction:column;gap:6px}
@@ -222,6 +289,35 @@ body[data-link="down"] .lamp,body[data-link="down"] .rtband{opacity:.45}
 .dlgbtns{display:flex;justify-content:flex-end;gap:8px;padding:6px 14px 12px;flex-wrap:wrap}
 .dlgbtns .pb{min-width:7em}
 .win.diag{position:fixed;z-index:40;right:16px;top:44px;width:min(600px,calc(100vw - 32px));max-height:calc(100vh - 120px);display:flex;flex-direction:column}
+.win.setup{position:fixed;z-index:41;right:16px;top:44px;width:min(640px,calc(100vw - 32px));max-height:calc(100vh - 60px);display:flex;flex-direction:column}
+/* setup and health: one row per thing a person can check, LED + name + state, and what to do when it is not OK */
+.hrows{display:flex;flex-direction:column;gap:6px;margin-bottom:10px}
+.hrow{display:grid;grid-template-columns:20px 9.5em minmax(0,1fr);align-items:start;gap:4px 8px}
+.hrow .led{margin-top:2px}
+.hrow .hname{font-weight:700}
+.hrow .hval{font-weight:600;overflow-wrap:anywhere}
+.hrow .hdo{grid-column:2 / -1;margin:0;padding:3px 8px;background:var(--warnbg);color:var(--warnfg);font-weight:600;font-size:calc(var(--fs) * .93)}
+.hrow .hdo:empty{display:none}
+.lbox.addr{grid-template-columns:7em minmax(0,1fr);margin-top:4px}
+.lbox.addr .pv{font-size:15px;font-weight:700}
+.hnote{margin:4px 0 10px;font-size:calc(var(--fs) * .93);color:var(--fg)}
+.setupbtns{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-bottom:8px}
+.setupbtns .pb{min-height:36px;font-size:13px;padding:3px 6px}
+#h_msg{min-height:0;margin-bottom:10px}
+#h_msg:empty{display:none}
+.help{border:1px solid var(--line);margin:0 0 8px;background:var(--face)}
+.help .helphd{padding:6px 8px;font-weight:700;color:var(--cap);display:flex;align-items:center;gap:6px}
+.help ol,.help ul{margin:0;padding:4px 14px 10px 32px;line-height:1.45}
+.help li{margin:0 0 4px}
+.tbdot{width:9px;height:9px;border-radius:50%;background:var(--led-warn);border:1px solid var(--led-rim)}
+.tbdot.bad{background:var(--led-fault)}
+.pinin{flex:1;min-width:0}
+.pinin p{margin:0 0 10px;font-weight:600;line-height:1.4}
+#pinfield{width:100%;font:700 28px/1.2 var(--sans);letter-spacing:.3em;text-align:center;padding:6px 8px;background:var(--field);color:var(--fieldfg);border:1px solid var(--fieldline);border-radius:0}
+.pinmsg{min-height:1.3em;color:var(--bad)}
+.offbig{font-size:calc(var(--fs) * 1.4);font-weight:800;margin:10px 0 0}
+#offtxt{margin:0;font-weight:600;line-height:1.45}
+@media (max-width:700px){.setupbtns{grid-template-columns:1fr}.hrow{grid-template-columns:20px 7.5em minmax(0,1fr)}}
 .xbtn{width:22px;height:20px;padding:0;display:flex;align-items:center;justify-content:center}
 .diagin{padding:10px;overflow:auto;min-height:0}
 .diagbtns{display:flex;gap:8px;margin-bottom:8px}
@@ -233,11 +329,35 @@ body[data-link="down"] .lamp,body[data-link="down"] .rtband{opacity:.45}
 @media (min-width:1100px) and (min-height:680px){
   body{height:100vh;overflow:hidden}
   .panel{display:grid;grid-template-columns:minmax(330px,24fr) minmax(0,53fr) minmax(300px,23fr);
-    grid-template-rows:minmax(0,1fr) minmax(0,2fr);grid-template-areas:"cmd rt side" "cmd trend side"}
+    grid-template-rows:minmax(0,1fr) minmax(0,2fr);grid-template-areas:"cmd rt side" "cmd cam side"}
   .colcmd{grid-area:cmd}.rt{grid-area:rt}.trend{grid-area:trend}.colside{grid-area:side}
-  .control,.colside .camgrp{flex:none}
+  /* Motor view: the drum camera takes the big middle group under Data, as large as fits at 4:3; the Trend strip
+     moves to the side column above Trials */
+  .panel>.camgrp{grid-area:cam;container-type:size}
+  .panel>.camgrp .cam{width:min(100cqw,100cqh * 4 / 3);max-width:none}
+  .colside .trend{flex:1 1 0;min-height:240px}
+  .colside .trials{flex:1 1 0}
+  .control{flex:none}
   .lastrun{flex:1 1 0;min-height:0}
   .colside .params,.colside .io{flex:none}
+  /* Lab view: the drum camera is the main group, bottom right, as large as the height allows at 4:3. The Trend
+     strip and the trial log share the bottom left. Four columns so the log can be wider than the form column while
+     the Trial and Live groups (and START/STOP) keep their widths: 24.25 + 52.5 + 23.25 as before, the middle
+     split 18 + 34.5 (the log needs about 560 px for its nine columns). */
+  .labpanel{grid-template-columns:minmax(330px,24.25fr) minmax(0,18fr) minmax(0,34.5fr) minmax(300px,23.25fr);
+    grid-template-rows:auto minmax(0,1fr) auto;
+    grid-template-areas:"cmd top top side" "trend trend cam cam" "log log cam cam"}
+  .labpanel .camgrp{grid-area:cam;container-type:size}
+  .labpanel .cam{width:min(100cqw,100cqh * 4 / 3);max-width:none}
+  .labtop{grid-area:top}
+  .lablog{grid-area:log;min-height:0}
+  .colcmd .labform,.colside .labout{flex:none}
+}
+
+/* 2026-12-02: the Trials group gained a second button row (Video, All trials CSV); on 900 px tall screens the Trend
+   strip gives up those 36 px so nothing in the side column runs under the status bar */
+@media (min-width:1100px) and (min-height:680px) and (max-height:960px){
+  .colside .trend{min-height:200px}
 }
 
 /* ---------- narrower: stacked, page scrolls ---------- */
@@ -246,7 +366,10 @@ body[data-link="down"] .lamp,body[data-link="down"] .rtband{opacity:.45}
   .chartbox{height:260px;flex:none}
   .rtband{flex:none;grid-template-rows:repeat(2,112px)}
   .tblwrap{max-height:16em}
+  .lablog .tblwrap{min-height:8em}
+  .labtop .rtband{grid-template-rows:repeat(3,96px)}
 }
+@media (max-width:900px){.labtop{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:700px){
   .panel{padding:14px 8px 10px}
   body{padding-bottom:84px}
@@ -264,3 +387,6 @@ body[data-link="down"] .lamp,body[data-link="down"] .rtband{opacity:.45}
   .lbox,.params .lbox,.lastrun .lbox{grid-template-columns:7em minmax(0,1fr)}
   .rtband{grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:repeat(3,96px)}
 }
+/* slip detector app indicator (Lab view line and status bar) */
+#labdet{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pv.ok{color:var(--ok);font-weight:700}.pv.amber,.sbp.amber{color:var(--amber);font-weight:700}

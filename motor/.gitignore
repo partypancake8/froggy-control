@@ -1,0 +1,24 @@
+# Never in the repo: this machine's own settings and secrets, made or kept on the Pi or the owner's computer
+motor.local.toml
+control-pin.txt
+.pin-secret
+.hotspot-psk
+.zero-hostkey-scan.txt
+.deployed-hash
+.restart-needed
+pi/hotspot-psk.txt
+pi/keys/
+# run output, recordings and caches
+logs/
+trials/
+*.mp4
+*.mov
+ui/screenshots/
+ui/.api-server*.log
+ui.log
+__pycache__/
+.pytest_cache/
+# laptop app build output
+app/build/
+app/dist/
+*.spec

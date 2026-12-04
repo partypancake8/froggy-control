@@ -16,9 +16,14 @@
     <span class="badge" id="drybadge" hidden><svg class="ic s12" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-flask"></use></svg>DRY RUN</span>
   </div>
   <div class="tb-right">
+    <div class="radios two viewseg" role="radiogroup" aria-label="View" id="viewseg">
+      <button type="button" role="radio" data-view="motor" aria-checked="true">Motor</button>
+      <button type="button" role="radio" data-view="lab" aria-checked="false">Lab</button>
+    </div>
     <div class="connfield" id="connfield" role="status" aria-live="polite" data-link="wait">
       <svg class="ic" id="conn" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-plug-connected"></use></svg><span id="conntxt">CONNECTING to the motor server</span>
     </div>
+    <button type="button" class="tbbtn" id="setupbtn" aria-expanded="false" aria-controls="setupbody"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-settings"></use></svg><span id="setuplbl">Setup and help</span><span class="tbdot" id="setupdot" hidden></span></button>
     <button type="button" class="tbbtn" id="diagbtn" aria-expanded="false" aria-controls="diagbody"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-stethoscope"></use></svg><span id="diaglbl">Diagnostics</span></button>
     <button type="button" class="tbbtn" id="themebtn" aria-label="Switch to day theme"><svg class="ic" id="themeic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-sun"></use></svg><span id="themelbl">Day</span></button>
   </div>
@@ -109,15 +114,13 @@
     </div>
   </section>
 
-  <section class="grp trend" aria-label="Speed trend">
-    <h2 class="cap">Trend</h2>
-    <div class="trendhead">
-      <span id="trendttl">Speed, last 60 s</span>
-      <button type="button" class="pb" id="t_live" hidden><svg class="ic s14" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-player-skip-forward"></use></svg>Live</button>
-      <span class="legend"><i class="sw cmd"></i>Commanded <i class="sw enc"></i>Encoder</span>
+  <section class="grp camgrp" id="camgrp">
+    <h2 class="cap" id="camcap"></h2>
+    <div class="cam" id="camwrap" data-cam="none">
+      <img id="cam" alt="" hidden>
+      <span class="camlbl" id="camlbl"></span>
+      <div class="camchips"><span class="camrec" id="camrec" hidden></span><span class="camfps" id="camfps" hidden></span></div>
     </div>
-    <div class="chartbox"><div id="chart"></div>
-      <span class="tag cmd" id="tagcmd" hidden></span><span class="tag enc" id="tagenc" hidden></span></div>
   </section>
 
   <div class="colside">
@@ -141,12 +144,15 @@
       <div class="lbox"><span class="flbl">Pin map</span><span class="pv" id="p_pins">--</span></div>
     </section>
 
-    <section class="grp camgrp" id="camgrp">
-      <h2 class="cap" id="camcap"></h2>
-      <div class="cam" id="camwrap" data-cam="none">
-        <img id="cam" alt="" hidden>
-        <span class="camlbl" id="camlbl"></span>
+    <section class="grp trend" aria-label="Speed trend">
+      <h2 class="cap">Trend</h2>
+      <div class="trendhead">
+        <span id="trendttl">Speed, last 60 s</span>
+        <button type="button" class="pb" id="t_live" hidden><svg class="ic s14" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-player-skip-forward"></use></svg>Live</button>
+        <span class="legend"><i class="sw cmd"></i>Commanded <i class="sw enc"></i>Encoder</span>
       </div>
+      <div class="chartbox"><div id="chart"></div>
+        <span class="tag cmd" id="tagcmd" hidden></span><span class="tag enc" id="tagenc" hidden></span></div>
     </section>
 
     <section class="grp trials" id="trials" aria-label="Trials">
@@ -160,6 +166,8 @@
       <div class="tbtns">
         <button type="button" class="pb" id="t_csv" disabled><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-file-type-csv"></use></svg>Export CSV</button>
         <button type="button" class="pb" id="t_pdf" disabled><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-file-type-pdf"></use></svg>Export PDF</button>
+        <button type="button" class="pb" id="t_vid" disabled><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-movie"></use></svg>Video</button>
+        <button type="button" class="pb" id="t_all"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-table"></use></svg>All trials CSV</button>
         <button type="button" class="pb" id="t_show" disabled><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-chart-line"></use></svg>Show</button>
       </div>
       <p class="tmsg" id="tmsg" role="status" aria-live="polite"></p>
@@ -168,11 +176,109 @@
   </div>
 </main>
 
+<main class="panel labpanel" id="labpanel" aria-label="Lab view" hidden>
+  <div class="colcmd" id="lableft">
+    <section class="grp labform step" id="labsubject" data-step="1" aria-label="Step 1, Subject">
+      <h2 class="cap">1 Subject</h2>
+      <div class="frow" data-row="species"><label class="flbl" for="lab_species">Species<span class="req" aria-hidden="true">*</span></label><div class="txtf"><input id="lab_species" type="text" autocomplete="off" data-lab="species" aria-required="true" list="labspecies"></div></div>
+      <div class="frow" data-row="frog_id"><label class="flbl" for="lab_frog_id">Frog ID<span class="req" aria-hidden="true">*</span></label><div class="txtf"><input id="lab_frog_id" type="text" autocomplete="off" data-lab="frog_id" aria-required="true"></div></div>
+      <div class="frow" data-row="mass_g"><label class="flbl" for="lab_mass_g">Mass<span class="req" aria-hidden="true">*</span></label><div class="numf"><input id="lab_mass_g" type="text" inputmode="decimal" data-lab="mass_g" aria-required="true"><span class="unit">g</span></div></div>
+      <div class="frow" data-row="svl_mm"><label class="flbl" for="lab_svl_mm">Snout-vent length</label><div class="numf"><input id="lab_svl_mm" type="text" inputmode="decimal" data-lab="svl_mm"><span class="unit">mm</span></div></div>
+      <div class="frow" data-row="sex"><label class="flbl" for="lab_sex">Sex</label><div class="txtf"><select id="lab_sex" data-lab="sex"><option value="unknown">unknown</option><option value="female">female</option><option value="male">male</option></select></div></div>
+      <div class="frow" data-row="operator"><label class="flbl" for="lab_operator">Operator<span class="req" aria-hidden="true">*</span></label><div class="txtf"><input id="lab_operator" type="text" autocomplete="off" data-lab="operator" aria-required="true"></div></div>
+      <div class="labnewfrog"><button type="button" class="pb" id="labnewfrog"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-refresh"></use></svg>New frog</button></div>
+      <datalist id="labspecies"></datalist>
+    </section>
+    <section class="grp labform step" id="labcond" data-step="2" aria-label="Step 2, Conditions">
+      <h2 class="cap">2 Conditions</h2>
+      <div class="frow" data-row="surface"><label class="flbl" for="lab_surface">Surface<span class="req" aria-hidden="true">*</span></label><div class="txtf"><input id="lab_surface" type="text" autocomplete="off" data-lab="surface" aria-required="true" list="labsurfaces"></div></div>
+      <div class="frow" data-row="temp_c"><label class="flbl" for="lab_temp_c">Temperature<span class="req" aria-hidden="true">*</span></label><div class="numf"><input id="lab_temp_c" type="text" inputmode="decimal" data-lab="temp_c" aria-required="true"><span class="unit">&deg;C</span></div></div>
+      <div class="frow" data-row="humidity_pct"><label class="flbl" for="lab_humidity_pct">Humidity<span class="req" aria-hidden="true">*</span></label><div class="numf"><input id="lab_humidity_pct" type="text" inputmode="decimal" data-lab="humidity_pct" aria-required="true"><span class="unit">%</span></div></div>
+      <div class="frow" data-row="radius_mm"><label class="flbl" for="lab_radius_mm">Radius from axis<span class="req" aria-hidden="true">*</span></label><div class="numf"><input id="lab_radius_mm" type="text" inputmode="decimal" data-lab="radius_mm" aria-required="true" value="76.2"><span class="unit">mm</span></div></div>
+      <datalist id="labsurfaces"></datalist>
+    </section>
+  </div>
+
+  <div class="labtop" id="labtop">
+  <section class="grp labtrial step" id="labtrial" data-step="3" aria-label="Step 3, Trial">
+    <h2 class="cap">3 Trial</h2>
+    <div class="lbox"><span class="flbl" id="labnamelbl">Next name</span><span class="pv" id="labname">--</span></div>
+    <div class="lbox"><span class="flbl">Attached</span><span class="pv" id="labsum">--</span></div>
+    <div class="lbox"><span class="flbl">Slip detector</span><span class="pv" id="labdet">not connected</span></div>
+      <div class="frow" data-row="rpm"><label class="flbl" for="labrpm">Target RPM<span class="req" aria-hidden="true">*</span></label><div class="numf"><input id="labrpm" type="text" inputmode="decimal" value="300" aria-required="true"><span class="unit">rpm</span></div></div>
+      <div class="frow" data-row="ramp"><label class="flbl" for="labramp">Ramp time<span class="req" aria-hidden="true">*</span></label><div class="numf"><input id="labramp" type="text" inputmode="decimal" value="30" aria-required="true"><span class="unit">s</span></div></div>
+    <div class="frow">
+      <span class="flbl">Direction</span>
+      <div class="radios two" role="radiogroup" aria-label="Lab direction" id="labdirseg">
+        <button type="button" role="radio" data-dir="cw" aria-checked="true"><svg class="ic s18" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-rotate-clockwise"></use></svg>CW</button>
+        <button type="button" role="radio" data-dir="ccw" aria-checked="false"><svg class="ic s18" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-rotate"></use></svg>CCW</button>
+      </div>
+    </div>
+    <div class="frow" id="labnotesrow"><label class="flbl" for="lab_notes">Notes</label><div class="txtf"><input id="lab_notes" type="text" autocomplete="off"></div></div>
+    <div class="actions">
+      <button type="button" class="pb go" id="labstart" disabled><svg class="ic s18" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-player-play"></use></svg>START</button>
+      <button type="button" class="pb stop" id="labstop"><svg class="ic s18" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-player-stop"></use></svg>STOP</button>
+    </div>
+    <p class="labmissing" id="labmissing" role="status" aria-live="polite">Missing: ...</p>
+    <button type="button" class="pb slip" id="labslip" disabled><svg class="ic s18" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-alert-triangle"></use></svg>MARK SLIP</button>
+    <p class="msgbox" id="labmsg" role="status" aria-live="polite"></p>
+  </section>
+
+  <section class="grp rt" id="labrt" aria-label="Live data">
+    <h2 class="cap">Live</h2>
+    <div class="rtband">
+      <div class="rv"><span class="flbl">Speed, encoder</span><div class="vv"><span class="rvbox" id="lv_rpm">---</span> <span class="u">rpm</span></div></div>
+      <div class="rv"><span class="flbl">Acceleration at frog</span><div class="vv"><span class="rvbox" id="lv_g">0.00</span> <span class="u">g</span></div></div>
+      <div class="rv"><span class="flbl">Elapsed</span><div class="vv"><span class="rvbox" id="lv_elapsed">0.0</span> <span class="u">s</span></div></div>
+      <div class="rv stcell"><span class="flbl">Motor state</span><div class="vv"><span class="rvbox w7 state" id="lv_state">off</span></div></div>
+      <div class="rv"><span class="flbl">Slip RPM</span><div class="vv"><span class="rvbox" id="lv_slip"></span> <span class="u">rpm</span></div></div>
+      <div class="rv"><span class="flbl">Trial number</span><div class="vv"><span class="rvbox" id="lv_num">1</span></div></div>
+    </div>
+  </section>
+  </div>
+
+  <div class="colside" id="labside">
+    <section class="grp labout step" id="labout" data-step="4" aria-label="Step 4, Outcome">
+      <h2 class="cap">4 Outcome</h2>
+      <p class="hint" id="labouttxt">Shown after the motor comes to rest.</p>
+      <div class="radios" role="radiogroup" aria-label="Outcome" id="laboutseg">
+        <button type="button" role="radio" data-out="slipped" aria-checked="false">slipped</button>
+        <button type="button" role="radio" data-out="held to max" aria-checked="false">held to max</button>
+        <button type="button" role="radio" data-out="aborted" aria-checked="false">aborted</button>
+        <button type="button" role="radio" data-out="invalid" aria-checked="false">invalid</button>
+      </div>
+      <div class="actions labsavebar">
+        <button type="button" class="pb go" id="labsave" disabled><svg class="ic s18" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-circle-check"></use></svg><span id="labsavelbl">SAVE TRIAL</span></button>
+        <button type="button" class="pb" id="labcancel" hidden>Cancel</button>
+      </div>
+      <p class="msgbox" id="laboutmsg" role="status" aria-live="polite"></p>
+    </section>
+  </div>
+
+  <section class="grp lablog" id="lablog" aria-label="Trial log">
+    <h2 class="cap">Trial log</h2>
+    <div class="tblwrap">
+      <table class="ttbl" id="labtbl" aria-label="Lab trials, newest first">
+        <thead><tr><th>Name</th><th>Time</th><th>Species</th><th>Frog ID</th><th class="n">Trial</th><th class="n">Slip rpm</th><th class="n">Slip g</th><th>Outcome</th><th>Notes</th></tr></thead>
+        <tbody id="labbody"><tr class="empty"><td colspan="9">No lab trials recorded yet</td></tr></tbody>
+      </table>
+    </div>
+    <div class="tbtns four">
+      <button type="button" class="pb" id="lab_tcsv" disabled><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-file-type-csv"></use></svg>Trial CSV</button>
+      <button type="button" class="pb" id="lab_tpdf" disabled><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-file-type-pdf"></use></svg>Trial PDF</button>
+      <button type="button" class="pb" id="lab_tvid" disabled><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-movie"></use></svg>Video</button>
+      <button type="button" class="pb" id="lab_csv"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-table"></use></svg>All trials CSV</button>
+    </div>
+    <p class="tmsg" id="labtmsg" role="status" aria-live="polite">Select a row to show it in the Trend and correct its outcome.</p>
+  </section>
+</main>
+
 <footer class="statusbar">
   <span class="sbp" id="hdrdriver">Driver: ...</span>
   <span class="sbp" id="hdrloop">Loop: ...</span>
+  <span class="sbp" id="hdrdet">Detector: not connected</span>
   <span class="sbp" id="hdralarm"><svg class="ic s14" id="hdralarmic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-circle-check"></use></svg><span id="hdralarmtxt">Alarm: ...</span></span>
-  <span class="sbp grow" id="sbhint">STOP and EMERGENCY STOP need no confirmation.</span>
+  <span class="sbp grow" id="sbhint">STOP and EMERGENCY STOP need no confirmation and no PIN.</span>
 </footer>
 
 <div class="modal" id="confirm" hidden>
@@ -188,6 +294,89 @@
     </div>
   </div>
 </div>
+
+<div class="modal" id="pindlg" hidden>
+  <form class="dlg" role="dialog" aria-modal="true" aria-labelledby="pinttl" id="pinform" autocomplete="off">
+    <div class="dlgtitle" id="pinttl">Control PIN</div>
+    <div class="dlgbody">
+      <svg class="ic s30 warnicon" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-lock"></use></svg>
+      <div class="pinin">
+        <p id="pintxt">Enter the control PIN to start the motor. You only need it once on this device. STOP and EMERGENCY STOP never need a PIN.</p>
+        <input id="pinfield" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" aria-label="Control PIN" autocomplete="off">
+        <p class="pinmsg" id="pinmsg" role="status" aria-live="polite"></p>
+      </div>
+    </div>
+    <div class="dlgbtns">
+      <button type="submit" class="pb go" id="pinok">Unlock</button>
+      <button type="button" class="pb" id="pincancel">Cancel</button>
+    </div>
+  </form>
+</div>
+
+<div class="modal" id="askdlg" hidden>
+  <div class="dlg" role="alertdialog" aria-modal="true" aria-labelledby="askttl" aria-describedby="asktxt">
+    <div class="dlgtitle" id="askttl">Shut down</div>
+    <div class="dlgbody">
+      <svg class="ic s30 warnicon" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-alert-triangle-filled"></use></svg>
+      <p id="asktxt"></p>
+    </div>
+    <div class="dlgbtns">
+      <button type="button" class="pb stop" id="askyes">Shut down</button>
+      <button type="button" class="pb" id="askno">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="offdlg" hidden>
+  <div class="dlg" role="alertdialog" aria-modal="true" aria-labelledby="offttl" aria-describedby="offtxt">
+    <div class="dlgtitle" id="offttl">Shutting down</div>
+    <div class="dlgbody">
+      <svg class="ic s30 warnicon" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-power"></use></svg>
+      <div><p id="offtxt"></p><p class="offbig" id="offbig"></p></div>
+    </div>
+  </div>
+</div>
+
+<section class="win setup" id="setupbody" aria-label="Setup and help" hidden>
+  <div class="dlgtitle"><span>Setup and help</span><button type="button" class="xbtn" id="setupclose" aria-label="Close setup and help"><svg class="ic s14" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-x"></use></svg></button></div>
+  <div class="diagin">
+    <div class="hrows" id="hrows"></div>
+    <div class="lbox addr"><span class="flbl">Address</span><span class="pv" id="h_addr">--</span></div>
+    <p class="hnote" id="h_addrnote">Type this address into a browser on any laptop or phone on the same Wi-Fi.</p>
+    <div class="setupbtns">
+      <button type="button" class="pb" id="h_hotspot"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-wifi"></use></svg>Test hotspot for 5 minutes</button>
+      <button type="button" class="pb" id="h_forget"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-lock"></use></svg>Forget PIN on this device</button>
+      <button type="button" class="pb stop" id="h_off"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-power"></use></svg>Shut down</button>
+    </div>
+    <p class="msgbox" id="h_msg" role="status" aria-live="polite"></p>
+    <div class="help" id="helpstart">
+      <div class="helphd"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-help-circle"></use></svg>How to start</div>
+      <ol>
+        <li>Plug in the machine. Both computers start by themselves: the motor box and the camera on the drum (its battery must be charged and switched on).</li>
+        <li>Wait about one minute.</li>
+        <li>On a laptop or phone on the same Wi-Fi, open the address shown above. Away from the usual Wi-Fi the machine makes its own Wi-Fi called "froggy": join it and open http://10.42.0.1/ .</li>
+        <li>Check this panel: every line should be green. Then use the Lab view to run a frog trial. The first START asks for the control PIN once.</li>
+      </ol>
+    </div>
+    <div class="help" id="helpstop">
+      <div class="helphd"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-help-circle"></use></svg>How to shut down</div>
+      <ol>
+        <li>Wait until the motor is at rest and the trial is saved.</li>
+        <li>Press Shut down above and confirm. The page stops the motor, turns off the camera on the drum, then turns off the motor box.</li>
+        <li>Wait until the page says it is safe. The green light on the motor box flashes, then goes dark; only the red power light stays on.</li>
+        <li>Unplug. Pulling the plug while the computers are running can damage their memory cards.</li>
+      </ol>
+    </div>
+    <div class="help" id="helpwrong">
+      <div class="helphd"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-help-circle"></use></svg>When something is wrong</div>
+      <ul>
+        <li>Each red or amber line above says what to do.</li>
+        <li>STOP and EMERGENCY STOP always work, from any device, without the PIN.</li>
+        <li>Downloads (CSV, PDF, Video) need no PIN. Trial times come from the machine's clock, which this page sets from your device when the machine has no internet.</li>
+      </ul>
+    </div>
+  </div>
+</section>
 
 <section class="win diag" id="diagbody" aria-label="Diagnostics" hidden>
   <div class="dlgtitle"><span>Diagnostics</span><button type="button" class="xbtn" id="diagclose" aria-label="Close diagnostics"><svg class="ic s14" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-x"></use></svg></button></div>

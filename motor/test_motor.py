@@ -3,6 +3,8 @@ import csv
 import json
 import math
 import os
+import re
+import subprocess
 import sys
 import threading
 import time
@@ -249,6 +251,158 @@ def test_camera_offline_gives_503():
     finally:
         srv.shutdown()
         ctl.shutdown()
+
+
+def test_drum_camera_relay_ffmpeg_command():
+    """The relay reads raw H.264 over TCP with low-latency flags, turns it 180 deg and writes MJPEG to stdout."""
+    cfg = fm.load_config()
+    assert cfg["drum_camera"][0].startswith("tcp://") and cfg["drum_camera_rotate"] == 180
+    cam = fm.RelayCamera(cfg["drum_camera"], cfg["drum_camera_rotate"], ffmpeg="ffmpeg")
+    av = cam.argv(cfg["drum_camera"][0])
+    assert av[0] == "ffmpeg" and av[av.index("-i") + 1] == cfg["drum_camera"][0]
+    assert av[av.index("-f") + 1] == "h264" and "nobuffer" in av and "low_delay" in av
+    assert av[av.index("-vf") + 1] == "hflip,vflip"
+    assert av[-3:] == ["-f", "mjpeg", "pipe:1"]
+    assert "-vf" not in fm.RelayCamera(["tcp://x:1"], 0).argv("tcp://x:1")
+    with pytest.raises(ValueError):
+        fm.RelayCamera(["tcp://x:1"], 45)
+    with pytest.raises(ValueError):
+        fm.RelayCamera([], 180)
+
+
+def test_drum_camera_relay_serves_and_falls_back(tmp_path):
+    """First source gives nothing, the second gives frames: the relay moves on and serves multipart MJPEG;
+    one viewer's stream keeps going across source restarts; stop() ends it."""
+    a = b"\xff\xd8" + b"drum-frame" * 20 + b"\xff\xd9"
+    f = tmp_path / "s.mjpeg"
+    f.write_bytes(a * 3)
+
+    class Fake(fm.RelayCamera):
+        RETRY_S = 0.05
+
+        def argv(self, src):
+            return ["false"] if src == "tcp://dead:1" else ["cat", str(f)]
+
+    cam = Fake(["tcp://dead:1", "tcp://live:2"], 180)
+    srv = fm.make_camera_server(cam, 0, "127.0.0.1")
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    tried = []
+    cam.start(log=lambda m: tried.append(m.split("reading ")[1]) if "reading " in m else None)
+    try:
+        r = urllib.request.urlopen("http://127.0.0.1:%d/stream.mjpg" % srv.server_address[1], timeout=10)
+        assert r.headers["Content-Type"].startswith("multipart/x-mixed-replace")
+        body = b""
+        while body.count(b"--frame") < 5:             # more frames than one cat gives: the relay restarted it
+            body += r.read1(65536)
+        assert a in body
+        r.close()
+        # the fallback worked, yet the relay goes back to the first source each time (it is the low-latency path)
+        assert tried[:3] == ["tcp://dead:1", "tcp://live:2", "tcp://dead:1"], tried[:6]
+    finally:
+        cam.stop()
+        srv.shutdown()
+    assert cam.stop_ev.is_set()
+
+
+def test_drum_camera_relay_fps_counts_frames_sent(tmp_path):
+    """/stats (and /info) report frames actually written out per second over a 2 s window, counted once per frame
+    whatever the viewer count, and 0 once nothing has gone out for 1 s; the page origin may read it."""
+    cam = fm.RelayCamera(["tcp://x:1"], 180)
+    assert cam.stats(now=100.0)["fps"] == 0.0 and cam.stats(now=100.0)["frame_age_s"] is None
+    for i in range(64):                                # 32 fps for 2 s, each frame sent to two viewers
+        cam.mark_sent(i + 1, now=100.0 + i / 32.0)
+        cam.mark_sent(i + 1, now=100.0 + i / 32.0 + 0.001)
+    assert cam.stats(now=102.0)["fps"] == 32.0
+    assert cam.stats(now=103.1)["fps"] == 0.0         # stalled: never a stale number
+    # end to end: a served stream drives the count, and the JSON carries CORS for the page
+    a = b"\xff\xd8" + b"f" * 50 + b"\xff\xd9"
+    (tmp_path / "f.mjpeg").write_bytes(a * 400)
+
+    class Fake(fm.RelayCamera):
+        RETRY_S = 0.05
+
+        def argv(self, src):                           # about 20 frames a second
+            return [sys.executable, "-c", "import sys,time\nfor _ in range(400):\n"
+                    " sys.stdout.buffer.write(%r); sys.stdout.flush(); time.sleep(0.05)" % a]
+
+    cam = Fake(["tcp://live:2"], 180)
+    srv = fm.make_camera_server(cam, 0, "127.0.0.1")
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cam.start(log=lambda m: None)
+    base = "http://127.0.0.1:%d" % srv.server_address[1]
+    try:
+        r = urllib.request.urlopen(base + "/stream.mjpg", timeout=10)
+        body, t_end = b"", time.time() + 10
+        while body.count(b"--frame") < 50 and time.time() < t_end:
+            body += r.read1(65536)
+        s = urllib.request.urlopen(base + "/stats", timeout=5)
+        assert s.headers["Access-Control-Allow-Origin"] == "*"
+        j = json.loads(s.read())
+        assert 10 <= j["fps"] <= 25, j
+        assert j["frame_age_s"] is not None and j["frame_age_s"] < 1.0 and j["viewers"] == 1
+        assert "fps" in json.loads(urllib.request.urlopen(base + "/info", timeout=5).read())
+        r.close()
+    finally:
+        cam.stop()
+        srv.shutdown()
+
+
+def test_drum_camera_relay_caps_a_fallback_source(tmp_path):
+    """A fallback source (Tailscale: falls behind over time) is dropped after FALLBACK_HOLD_S, first source retried."""
+    class Fake(fm.RelayCamera):
+        RETRY_S = 0.05
+        FALLBACK_HOLD_S = 0.5
+
+        def argv(self, src):           # first source dead; the fallback never ends on its own
+            return ["false"] if src == "tcp://lan:1" else ["sh", "-c", "printf '\\377\\330x\\377\\331'; exec sleep 30"]
+
+    cam = Fake(["tcp://lan:1", "tcp://ts:2"], 180)
+    tried = []
+    cam.start(log=lambda m: tried.append(m.split("reading ")[1]) if "reading " in m else None)
+    try:
+        t_end = time.time() + 10
+        while time.time() < t_end and tried.count("tcp://ts:2") < 2:
+            time.sleep(0.05)
+        assert tried.count("tcp://ts:2") >= 2 and tried.count("tcp://lan:1") >= 2, tried
+    finally:
+        cam.stop()
+
+
+def test_cam_relay_exits_with_its_parent():
+    """cam-relay --parent PID ends by itself when that pid is gone, so it never outlives froggy-motor ui."""
+    import socket
+    parent = subprocess.Popen(["sleep", "30"])
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    relay = subprocess.Popen([sys.executable, fm.__file__, "cam-relay", "--port", str(port), "--src", "tcp://127.0.0.1:9",
+                              "--parent", str(parent.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1.5)
+        assert relay.poll() is None
+        parent.kill()
+        parent.wait()
+        assert relay.wait(10) == 0
+    finally:
+        if relay.poll() is None:
+            relay.kill()
+        if parent.poll() is None:
+            parent.kill()
+
+
+def test_ui_camera_url_reaches_status():
+    """froggy-motor ui passes the Mac relay URL; the status carries it for the page's Camera group."""
+    a = fm.build_parser().parse_args(["ui", "--camera-url", "http://127.0.0.1:7885/stream.mjpg"])
+    assert a.camera_url == "http://127.0.0.1:7885/stream.mjpg"
+    assert fm.build_parser().parse_args(["ui"]).camera_url == ""
+    with pytest.raises(SystemExit):
+        fm.build_parser().parse_args(["ui", "--camera-url", "javascript:alert(1)"])
+    cfg, pi, ctl = make()
+    assert ctl.status()["camera_url"] is None
+    ctl.camera_url = a.camera_url
+    assert ctl.status()["camera_url"] == "http://127.0.0.1:7885/stream.mjpg"
+    ctl.shutdown()
 
 
 def test_ena_not_wired_never_touched(tmp_path):
@@ -862,7 +1016,11 @@ def test_no_camera_ui_page_and_stream(tmp_path):
     base = "http://127.0.0.1:%d" % srv.server_address[1]
     try:
         html = urllib.request.urlopen(base + "/").read().decode()
-        assert "Froggy motor" in html and "camera" not in html.lower() and "stream.mjpg" not in html
+        # 2026-12-02: the Setup and help panel describes the whole machine, drum camera included, in plain words;
+        # outside it the page still never names a camera when camera = false
+        import re as _re
+        body = _re.sub(r'<section class="win setup".*?</section>', "", html, flags=_re.S)
+        assert "Froggy motor" in html and "camera" not in body.lower() and "stream.mjpg" not in html
         t0 = time.time()
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(base + "/stream.mjpg", timeout=5)
@@ -913,6 +1071,26 @@ def test_ena_sequence_and_idle_disable(tmp_path):
     assert pi.levels[ena] == 1 and pi.freq == 0         # e-stop disables
     ctl.shutdown()
     assert pi.levels[ena] == 1
+
+
+def test_shipped_dir_mapping_matches_real_drum():
+    """2026-12-02 bring-up: with DIR low for "cw" the page's CW turned the real drum counterclockwise, so the
+    shipped motor.toml drives DIR (GPIO 17) high for "cw" and low for "ccw". Status keeps the commanded name."""
+    cfg = fm.load_config()                              # shipped motor.toml
+    assert cfg["dir_cw_level"] == 1 and cfg["pins"]["dir"] == 17
+    for direction, level in (("cw", 1), ("ccw", 0)):
+        clk = fm.FakeClock()
+        pi = fm.FakePi(cfg, clock=clk)
+        ctl = fm.Controller(cfg, pi, clock=clk, sleep=clk.sleep, out=lambda *a: None)
+        ctl.run_profile(60, 1, 0.5, 1, direction)
+        t_pwm = next(t for t, f in pi.pwm_calls if f > 0)
+        dir_writes = [l for t, g, l in pi.writes if g == 17 and t <= t_pwm]      # the run's write, ahead of PUL
+        assert dir_writes and dir_writes[-1] == level, (direction, dir_writes)
+        assert pi.levels[17] == level
+        st = ctl.status()
+        assert st["dir"] == direction
+        ctl.shutdown()
+    assert fm.CONFIG["dir_cw_level"] == 0               # code default unchanged: the flip lives in motor.toml
 
 
 def test_status_with_alm_unconnected_says_not_wired_and_reads_no_gpio22(capsys, tmp_path):
@@ -1185,8 +1363,8 @@ def test_trials_api_list_json_csv_current(_trials_in_tmp):
         text = b.decode()
         lines = text.splitlines()
         meta_lines = [x for x in lines if x.startswith("#")]
-        assert meta_lines[0].startswith("# froggy trial %s" % tid)
-        assert "# mode: ramp" in meta_lines and "# stop_cause: complete" in meta_lines
+        assert meta_lines[0].startswith("# froggy trial,%s" % tid)
+        assert "# mode,ramp" in meta_lines and "# stop_cause,complete" in meta_lines
         body = [x for x in lines if not x.startswith("#")]
         parsed = list(csv.reader(body))
         assert parsed[0] == fm.TRIAL_COLUMNS
@@ -1254,7 +1432,7 @@ def test_cli_trials_list_export_prune(_trials_in_tmp, tmp_path, capsys):
     body = [x for x in open(c).read().splitlines() if not x.startswith("#")]
     assert next(csv.reader(body)) == fm.TRIAL_COLUMNS
     assert fm.main(["--dry-run", "trials", "export", "latest"]) == 0
-    assert capsys.readouterr().out.startswith("# froggy trial %s" % tid)
+    assert capsys.readouterr().out.startswith("# froggy trial,%s" % tid)
     assert fm.main(["--dry-run", "trials", "prune"]) == 0
     assert "pruned 0 trials" in capsys.readouterr().out
 
@@ -1293,3 +1471,898 @@ def test_status_reports_host_encoder_pins_and_camera():
     assert ctl.status()["camera"] is False            # capture failed: not serving
     srv.server_close()
     ctl.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Lab view: meta["lab"], slip mark, outcome, lab trial log, automatic names
+# ---------------------------------------------------------------------------
+LAB = {"species": "Hyla cinerea", "frog_id": "F03", "mass_g": 7.5, "svl_mm": 42, "sex": "female",
+       "operator": "SS", "surface": "glass", "temp_c": 22.5, "humidity_pct": 60, "radius_mm": 76.2,
+       "notes": "first run"}
+
+
+class _LabSrv:
+    """Real ui server on a free port with the control thread running on the real clock (dry run)."""
+
+    def __init__(self):
+        cfg = fm.load_config("/nonexistent.toml")
+        cfg["pins"]["ena"] = 24
+        cfg["pins"]["enc_a"] = 5
+        self.cfg = cfg
+        self.ctl = fm.Controller(cfg, fm.FakePi(cfg), out=lambda *a: None)
+        self.srv = fm.make_server(self.ctl, "127.0.0.1", 0, True, log=lambda *a: None)
+        self.base = "http://127.0.0.1:%d" % self.srv.server_address[1]
+        self.stop = threading.Event()
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.th = threading.Thread(target=self.ctl.serve, args=(self.stop,), daemon=True)
+        self.th.start()
+
+    def st(self):
+        return json.loads(_get(self.base + "/api/status")[2])
+
+    def wait(self, fn, timeout=10.0, what="condition"):
+        t_end = time.time() + timeout
+        while time.time() < t_end:
+            if fn(self.st()):
+                return
+            time.sleep(0.05)
+        raise AssertionError("timed out: " + what)
+
+    def close(self):
+        self.stop.set()
+        self.th.join(2)
+        self.srv.shutdown()
+        self.ctl.shutdown()
+
+
+@pytest.fixture
+def labsrv(_trials_in_tmp):
+    s = _LabSrv()
+    yield s
+    s.close()
+
+
+def _saved(d, tid, timeout=5.0):
+    """Wait for the trial file: the control thread clears trial_id just before it writes the record."""
+    f = os.path.join(d, tid + ".json.gz")
+    t_end = time.time() + timeout
+    while not os.path.exists(f) and time.time() < t_end:
+        time.sleep(0.02)
+    return _load_trial(d, tid + ".json.gz")
+
+
+def _lab_run(s, lab, rpm=120, accel_s=0.6):
+    r = _post(s.base + "/api/speed", {"rpm": rpm, "accel_s": accel_s, "dir": "cw", "lab": lab})
+    assert r["ok"], r
+    s.wait(lambda st: st["rpm_cmd"] > 30, what="moving")
+    return r
+
+
+def test_lab_start_slip_outcome_and_log(labsrv, _trials_in_tmp):
+    s = labsrv
+    _lab_run(s, LAB)
+    st = s.st()
+    tid = st["trial_id"]
+    assert st["trial_lab"]["species"] == "Hyla cinerea" and st["trial_lab"]["trial_number"] == 1
+    assert st["trial_lab"]["slip_rpm"] is None
+    assert st["trial_lab"]["name"].endswith("_hyla-cinerea_F03_t01")
+    # notes changed during the run land on the open trial
+    r = _post(s.base + "/api/lab/current", {"notes": "toe pads wet"})
+    assert r["ok"] and r["lab"]["notes"] == "toe pads wet" and r["lab"]["species"] == "Hyla cinerea"
+    s.wait(lambda st: st["phase"] == "hold" and abs((st["rpm_encoder"] or 0) - 120) < 3, what="encoder settled")
+    r = _post(s.base + "/api/lab/slip")
+    assert r["ok"], r
+    sl = r["slip"]
+    assert sl["trial_id"] == tid and sl["slip_source"] == "encoder" and abs(sl["slip_rpm"] - 120) < 6
+    assert abs(sl["slip_g"] - fm.lab_g(sl["slip_rpm"], 76.2)) < 1e-6
+    assert 1.2 < sl["slip_g"] < 1.3                       # 120 rpm at 76.2 mm is about 1.23 g
+    assert r["status"]["trial_lab"]["outcome"] == "slipped"
+    s.wait(lambda st: st["trial_id"] is None and st["rpm_cmd"] == 0, what="stopped after slip")
+    rec = _saved(_trials_in_tmp, tid)
+    lab = rec["meta"]["lab"]
+    assert lab["slip_rpm"] == sl["slip_rpm"] and lab["slip_t_s"] == sl["slip_t_s"] and lab["slip_g"] == sl["slip_g"]
+    assert lab["outcome"] == "slipped" and lab["mass_g"] == 7.5 and lab["sex"] == "female"
+    assert lab["notes"] == "toe pads wet" and lab["radius_mm"] == 76.2 and lab["trial_number"] == 1
+    kinds = [e["kind"] for e in rec["events"]]
+    assert kinds.index("slip") < kinds.index("stop") and kinds[-1] == "end"
+    assert [e for e in rec["events"] if e["kind"] == "stop"][0]["source"] == "slip"
+    assert rec["meta"]["stop_cause"] == "stop"
+    # a second slip after rest is refused
+    assert not _post(s.base + "/api/lab/slip")["ok"]
+
+    # the trial now waits for SAVE TRIAL: status says so, and the next lab trial is refused until then
+    pend = s.st()["lab_pending"]
+    assert pend["id"] == tid and pend["outcome"] == "slipped" and pend["name"] == lab["name"]
+    assert pend["slip_rpm"] == sl["slip_rpm"] and pend["trial_number"] == 1
+    r = _post(s.base + "/api/speed", {"rpm": 120, "accel_s": 0.6, "dir": "cw", "lab": LAB})
+    assert r["ok"] is False and r["error"] == "Save the outcome of %s first" % lab["name"]
+    assert s.st()["trial_id"] is None
+    # the pending summary survives a restart of the server (read back from the trial file)
+    again = fm.Controller(s.cfg, fm.FakePi(s.cfg), out=lambda *a: None)
+    assert again.status()["lab_pending"]["id"] == tid
+    again.shutdown()
+
+    # SAVE TRIAL with the outcome changed and notes edited at the Outcome step
+    r = _post(s.base + "/api/lab/trial", {"id": tid, "outcome": "invalid", "notes": "frog jumped", "save": True})
+    assert r["ok"] and r["lab"]["outcome"] == "invalid" and r["lab"]["saved"] is True
+    assert _saved(_trials_in_tmp, tid)["meta"]["lab"]["notes"] == "frog jumped"
+    assert s.st()["lab_pending"] is None
+    assert _post(s.base + "/api/lab/trial", {"id": tid, "outcome": "flew away"})["error"].startswith("outcome must")
+
+    # a Motor view trial has no lab block and stays out of the lab log
+    assert _post(s.base + "/api/ramp", {"rpm": 100, "accel_s": 0.3, "hold_s": 0.2, "decel_s": 0.3})["ok"]
+    s.wait(lambda st: st["trial_id"] is None and st["rpm_cmd"] == 0 and st["last_trial_id"] != tid, what="motor run")
+    motor_tid = s.st()["last_trial_id"]
+    _saved(_trials_in_tmp, motor_tid)
+    r = _post(s.base + "/api/lab/trial", {"id": motor_tid, "outcome": "slipped"})
+    assert "no lab block" in r["error"]
+
+    # second lab trial of the same frog gets number 2
+    _lab_run(s, LAB)
+    assert s.st()["trial_lab"]["trial_number"] == 2
+    tid2 = s.st()["trial_id"]
+    assert _post(s.base + "/api/stop")["ok"]
+    s.wait(lambda st: st["last_trial_id"] == tid2, what="second lab trial saved")
+    assert s.st()["lab_pending"]["id"] == tid2 and s.st()["lab_pending"]["outcome"] is None   # plain STOP: no preset
+    # while it waits, older trials cannot be corrected and SAVE needs an outcome
+    assert _post(s.base + "/api/lab/trial", {"id": tid, "notes": "x"})["error"].startswith("Save the outcome of")
+    assert "choose an outcome" in _post(s.base + "/api/lab/trial", {"id": tid2, "save": True})["error"]
+
+    listed = json.loads(_get(s.base + "/api/trials")[2])
+    assert len(listed) == 3
+    by = {e["id"]: e for e in listed}
+    assert by[tid]["lab"]["outcome"] == "invalid" and by[tid]["lab"]["slip_rpm"] == sl["slip_rpm"]
+    assert "lab" not in by[motor_tid]
+
+    log = json.loads(_get(s.base + "/api/lab/trials")[2])
+    assert [r["trial_id"] for r in log] == [e["id"] for e in listed if e["id"] != motor_tid]   # newest first
+    assert log[0]["trial_number"] == 2 and log[0]["slip_rpm"] is None and log[0]["outcome"] is None
+    assert log[1]["species"] == "Hyla cinerea" and log[1]["slip_g"] == sl["slip_g"]
+
+    code, h, b = _get(s.base + "/api/lab/trials.csv")
+    assert code == 200 and h["Content-Type"].startswith("text/csv")
+    assert re.match(r'attachment; filename="\d{8}-\d{4}_lab-trials\.csv"$', h["Content-Disposition"])
+    rows_ = list(csv.reader(b.decode().splitlines()))
+    assert rows_[0] == fm.LAB_CSV_COLUMNS
+    for col in ("name", "trial_id", "species", "frog_id", "trial_number", "mass_g", "svl_mm", "sex", "operator",
+                "surface", "temp_c", "humidity_pct", "radius_mm", "notes", "slip_rpm", "slip_g", "outcome"):
+        assert col in rows_[0], col
+    assert len(rows_) == 3
+    row = dict(zip(rows_[0], rows_[2]))
+    assert row["trial_id"] == tid and row["outcome"] == "invalid" and row["notes"] == "frog jumped"
+    assert float(row["slip_g"]) == sl["slip_g"] and row["temp_c"] == "22.5" and row["humidity_pct"] == "60.0"
+
+    # per-trial downloads carry the automatic lab name, Motor trials keep froggy-trial-<id>
+    name = log[1]["name"]
+    assert re.match(r"^\d{8}-\d{4}_hyla-cinerea_F03_t01$", name), name
+    code, h, b = _get(s.base + "/api/trials/%s.csv" % tid)
+    assert h["Content-Disposition"] == 'attachment; filename="%s.csv"' % name
+    assert "# lab.species,Hyla cinerea" in b.decode().splitlines()
+    code, h, b = _get(s.base + "/api/trials/%s.json" % tid)
+    assert h["Content-Disposition"] == 'attachment; filename="%s.json"' % name
+    assert json.loads(b)["meta"]["lab"]["name"] == name
+    code, h, _ = _get(s.base + "/api/trials/%s.csv" % motor_tid)
+    assert h["Content-Disposition"] == 'attachment; filename="froggy-trial-%s.csv"' % motor_tid
+    code, h, _ = _get(s.base + "/api/trials/%s.json" % motor_tid)
+    assert h["Content-Disposition"] == 'attachment; filename="froggy-trial-%s.json"' % motor_tid
+
+
+def test_lab_numeric_fields_validated(labsrv):
+    s = labsrv
+    for bad, word in (({"mass_g": "heavy"}, "Mass (g) must be a number"), ({"svl_mm": -3}, "cannot be negative"),
+                      ({"temp_c": -1}, "Temperature (C) cannot be negative"), ({"humidity_pct": 140}, "0 to 100"),
+                      ({"radius_mm": "nan"}, "finite"), ({"mass_g": True}, "must be a number"),
+                      ({"sex": "other"}, "sex must be one of"), ({"species": 5}, "species must be text")):
+        r = _post(s.base + "/api/speed", {"rpm": 100, "accel_s": 1, "dir": "cw", "lab": dict(LAB, **bad)})
+        assert r["ok"] is False and word in r["error"], (bad, r)
+    assert s.st()["rpm_cmd"] == 0 and s.st()["trial_id"] is None          # nothing started
+    # setting fields needs an open trial; the slip mark needs a moving motor
+    assert "no trial" in _post(s.base + "/api/lab/current", {"notes": "x"})["error"]
+    assert "not moving" in _post(s.base + "/api/lab/slip")["error"]
+    # required fields: a lab start names every missing one; Motor view starts (no lab block) are unaffected
+    r = _post(s.base + "/api/speed", {"rpm": 100, "dir": "cw", "lab": {"species": " ", "radius_mm": "", "svl_mm": ""}})
+    assert r["ok"] is False and r["error"] == ("Missing required lab fields: Species, Frog ID, Mass, Operator, Surface, "
+                                               "Temperature, Humidity, Radius from axis, Ramp time")
+    r = _post(s.base + "/api/speed", {"rpm": 0, "accel_s": 1, "dir": "cw", "lab": dict(LAB, surface="")})
+    assert r["error"] == "Missing required lab fields: Surface, Target RPM"
+    opt = {k: v for k, v in LAB.items() if k not in ("svl_mm", "sex", "notes")}      # optional fields left out
+    _lab_run(s, opt)
+    r = _post(s.base + "/api/lab/current", {"mass_g": -2})
+    assert r["ok"] is False and "cannot be negative" in r["error"]
+    lab = s.st()["trial_lab"]
+    assert lab["radius_mm"] == 76.2 and lab["sex"] == "unknown" and lab["svl_mm"] is None and lab["notes"] == ""
+    assert lab["saved"] is False
+    # frog ID typed during the run renames the trial and recounts it
+    r = _post(s.base + "/api/lab/current", {"frog_id": "B 7", "species": "Rana pipiens"})
+    assert r["ok"] and r["lab"]["name"].endswith("_rana-pipiens_B-7_t01")
+    _post(s.base + "/api/stop")
+    s.wait(lambda st: st["trial_id"] is None and st["rpm_cmd"] == 0, what="stopped")
+    assert _post(s.base + "/api/lab/trial", {"id": "../x", "outcome": "slipped"})["error"] == "bad trial id"
+    assert _post(s.base + "/api/ramp", {"rpm": 100, "accel_s": 0.3, "hold_s": 0.1, "decel_s": 0.3})["ok"]  # Motor view
+    s.wait(lambda st: st["trial_id"] is None and st["rpm_cmd"] == 0 and st["last_trial_id"] != lab["name"], what="motor")
+
+
+def test_lab_estop_presets_outcome_aborted(labsrv, _trials_in_tmp):
+    s = labsrv
+    _lab_run(s, LAB)
+    tid = s.st()["trial_id"]
+    assert _post(s.base + "/api/estop")["ok"]
+    s.wait(lambda st: st["last_trial_id"] == tid, what="e-stopped and saved")
+    lab = _saved(_trials_in_tmp, tid)["meta"]["lab"]
+    assert lab["outcome"] == "aborted" and lab["slip_rpm"] is None
+
+
+def test_lab_name_format_and_slugs():
+    ep = time.mktime((2026, 11, 13, 14, 32, 9, 0, 0, -1))          # local time, 24 hour clock
+    assert fm.lab_name(ep, "Hyla cinerea", "F03", 2) == "20261113-1432_hyla-cinerea_F03_t02"
+    assert fm.lab_name(ep, "", "", 1) == "20261113-1432_unknown_t01"
+    assert fm.lab_name(ep, "   ", "F03", 12) == "20261113-1432_unknown_F03_t12"
+    assert fm.lab_name(ep, "Hyla  cinerea (adult)!", "  ", 3) == "20261113-1432_hyla-cinerea-adult_t03"
+    assert fm.lab_name(ep, "Agalychnis callidryas", "Frog #7/b", 1) == "20261113-1432_agalychnis-callidryas_Frog-7-b_t01"
+    assert fm.lab_name(ep, "Hylidae: Smé", "É-1", 100) == "20261113-1432_hylidae-sme_E-1_t100"
+    assert fm.lab_name(ep, "---", "___", None) == "20261113-1432_unknown_t01"
+    assert fm.lab_slug("A..B__c") == "a-b-c" and fm.lab_slug("A..B__c", lower=False) == "A-B-c"
+    pm = time.mktime((2026, 11, 13, 21, 5, 0, 0, 0, -1))
+    assert fm.lab_name(pm, "x", "", 1).startswith("20261113-2105_")      # no 12 hour clock
+    assert fm.trial_file_name({"id": "20261109T171512.345Z-a3f9c2"}) == "froggy-trial-20261109T171512.345Z-a3f9c2"
+    assert fm.trial_file_name({"id": "x", "lab": {"name": "n1"}}) == "n1"
+    assert re.match(r"^\d{8}-\d{4}_lab-trials\.csv$", fm.lab_trials_file_name())
+
+
+def test_trial_without_lab_block_still_lists_and_exports(_trials_in_tmp):
+    """Old trial files (no meta.lab) keep listing, exporting, and stay out of the lab log."""
+    cfg, pi, ctl = make()
+    ctl.run_profile(200, 0.5, 0.2, 0.5)
+    tid = ctl.last_trial_id
+    rec = _saved(_trials_in_tmp, tid)
+    assert "lab" not in rec["meta"]
+    e = ctl.trials.list()[0]
+    assert e["id"] == tid and "lab" not in e
+    assert fm.lab_rows(ctl.trials) == []
+    assert fm.lab_csv([]).strip() == ",".join(fm.LAB_CSV_COLUMNS)
+    assert "# lab." not in fm.trial_csv(rec)
+    with pytest.raises(KeyError):
+        ctl.trials.update_lab(tid, {"outcome": "slipped"})
+
+
+def test_cli_trials_export_default_names(_trials_in_tmp, tmp_path, monkeypatch, capsys):
+    cfg, pi, ctl = make()
+    ctl.request("speed", rpm=100, accel_s=0.5, lab=dict(fm.lab_fields(LAB), trial_number=4))
+    for _ in range(100):
+        ctl.tick()
+        ctl.sleep(cfg["tick_s"])
+    ctl.request("stop")
+    _tick_until_idle(ctl, cfg)
+    lab_tid = ctl.last_trial_id
+    ctl.run_profile(150, 0.5, 0.2, 0.5)
+    motor_tid = ctl.last_trial_id
+    name = _load_trial(_trials_in_tmp, lab_tid + ".json.gz")["meta"]["lab"]["name"]
+    assert name.endswith("_hyla-cinerea_F03_t04")
+    monkeypatch.chdir(tmp_path)
+    assert fm.main(["--dry-run", "trials", "export", lab_tid, "--csv", "--json"]) == 0
+    assert (tmp_path / (name + ".csv")).exists() and (tmp_path / (name + ".json")).exists()
+    assert fm.main(["--dry-run", "trials", "export", motor_tid, "--csv"]) == 0
+    assert (tmp_path / ("froggy-trial-%s.csv" % motor_tid)).exists()
+    capsys.readouterr()
+    assert fm.main(["--dry-run", "trials", "export", lab_tid]) == 0            # no flag: CSV on stdout as before
+    assert capsys.readouterr().out.startswith("# froggy trial,%s" % lab_tid)
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-02 appliance: control PIN, exports for people who are not Sawyer, per-trial video
+# ---------------------------------------------------------------------------
+class _PinSrv(_LabSrv):
+    """_LabSrv with a control PIN and a fake clock for the lockout."""
+
+    def __init__(self, pin="4821", tries=3, lockout=30.0):
+        cfg = fm.load_config("/nonexistent.toml")
+        cfg["pins"]["ena"] = 24
+        cfg["pins"]["enc_a"] = 5
+        self.cfg = cfg
+        self.now = [1000.0]
+        self.gate = fm.PinGate(pin, None, tries, lockout, clock=lambda: self.now[0])
+        self.power_calls = []
+        self.ctl = fm.Controller(cfg, fm.FakePi(cfg), out=lambda *a: None)
+        self.srv = fm.make_server(self.ctl, "127.0.0.1", 0, True, log=lambda *a: None, pin_gate=self.gate,
+                                  power=lambda act: (self.power_calls.append(act) or (True, act)))
+        self.base = "http://127.0.0.1:%d" % self.srv.server_address[1]
+        self.stop = threading.Event()
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.th = threading.Thread(target=self.ctl.serve, args=(self.stop,), daemon=True)
+        self.th.start()
+
+
+def _post_c(url, body, cookie=None):
+    """POST that returns (code, json, Set-Cookie value or None)."""
+    h = {"Content-Type": "application/json"}
+    if cookie:
+        h["Cookie"] = cookie
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST", headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, json.load(r), r.headers.get("Set-Cookie")
+    except urllib.error.HTTPError as e:
+        return e.code, json.load(e), e.headers.get("Set-Cookie")
+
+
+def test_pin_gates_every_motion_start_but_never_stop(_trials_in_tmp):
+    s = _PinSrv()
+    try:
+        st = s.st()
+        assert st["pin_required"] is True and st["pin_ok"] is False
+        # start without the PIN: refused on the server, nothing moves
+        for path, body in (("/api/arm", {}), ("/api/speed", {"rpm": 100, "accel_s": 1}),
+                           ("/api/ramp", {"rpm": 100, "accel_s": 1, "hold_s": 1, "decel_s": 1}),
+                           ("/api/cltest", {"rpm": 100}), ("/api/enable", {"on": True}),
+                           ("/api/lab/slip", {}), ("/api/shutdown", {}), ("/api/hotspot/test", {})):
+            code, j, _ = _post_c(s.base + path, body)
+            assert code == 401 and j["pin_required"] is True, (path, code, j)
+        time.sleep(0.3)
+        st = s.st()
+        assert st["rpm_cmd"] == 0 and st["enabled"] is False and st["phase"] == "idle"
+        assert s.power_calls == []
+        # STOP, E-STOP and driver-off: always accepted, from anyone, no PIN
+        for path, body in (("/api/stop", {}), ("/api/estop", {}), ("/api/enable", {"on": False})):
+            code, j, _ = _post_c(s.base + path, body)
+            assert code == 200 and j["ok"], (path, j)
+        # the right PIN sets a cookie; with it a start is accepted
+        code, j, ck = _post_c(s.base + "/api/pin", {"pin": "4821"})
+        assert code == 200 and j["ok"] and ck and ck.startswith("froggy_pin=") and "HttpOnly" in ck
+        cookie = ck.split(";")[0]
+        assert json.loads(_get(s.base + "/api/pin", {"Cookie": cookie})[2])["ok"] is True
+        code, j, _ = _post_c(s.base + "/api/speed", {"rpm": 100, "accel_s": 0.5, "dir": "cw"}, cookie)
+        assert code == 200 and j["ok"], j
+        s.wait(lambda st: st["rpm_cmd"] > 20, what="moving with the PIN")
+        # a stranger (no cookie) can still stop it at once
+        code, j, _ = _post_c(s.base + "/api/estop", {})
+        assert code == 200 and j["ok"]
+        s.wait(lambda st: st["rpm_cmd"] == 0, what="stopped by a stranger")
+        # a forged or old cookie does nothing
+        code, j, _ = _post_c(s.base + "/api/arm", {}, "froggy_pin=" + "0" * 64)
+        assert code == 401
+    finally:
+        s.close()
+
+
+def test_wrong_pin_refused_then_short_lockout(_trials_in_tmp):
+    s = _PinSrv(tries=3, lockout=30.0)
+    try:
+        for i in range(2):
+            code, j, ck = _post_c(s.base + "/api/pin", {"pin": "0000"})
+            assert code == 403 and not j["ok"] and ck is None and "Wrong PIN" in j["error"]
+        code, j, _ = _post_c(s.base + "/api/pin", {"pin": "1111"})          # third wrong: locked
+        assert code == 403 and "locked" in j["error"] and j["locked_s"] == 30
+        code, j, ck = _post_c(s.base + "/api/pin", {"pin": "4821"})         # even the right PIN waits out the lockout
+        assert code == 403 and ck is None and "Try again" in j["error"]
+        s.now[0] += 31
+        code, j, ck = _post_c(s.base + "/api/pin", {"pin": "4821"})
+        assert code == 200 and ck
+    finally:
+        s.close()
+
+
+def test_pin_cookie_changes_with_the_pin_and_shutdown_needs_it(_trials_in_tmp):
+    a, b = fm.PinGate("1234"), fm.PinGate("1234")
+    assert a.token() != b.token()                  # random secret per gate (the Pi keeps its own in .pin-secret)
+    c = fm.PinGate("1234")
+    old = c.token()
+    c.pin = "9999"
+    assert not c.cookie_ok("froggy_pin=" + old)
+    assert fm.PinGate("").cookie_ok(None)          # no PIN configured: everything open as before
+    s = _PinSrv()
+    try:
+        ck = _post_c(s.base + "/api/pin", {"pin": "4821"})[2].split(";")[0]
+        code, j, _ = _post_c(s.base + "/api/shutdown", {}, ck)
+        assert code == 200 and j["ok"] and j["dry_run"] is True and "motor was at rest" in j["steps"]
+        code, j, _ = _post_c(s.base + "/api/hotspot/test", {}, ck)
+        assert code == 200 and j["ok"] and j["dry_run"] is True
+    finally:
+        s.close()
+
+
+def test_control_pin_env_overrides_config(monkeypatch):
+    cfg = fm.load_config("/nonexistent.toml")
+    cfg["control_pin"] = "2468"
+    monkeypatch.delenv("FROGGY_CONTROL_PIN", raising=False)
+    assert fm.control_pin(cfg) == "2468"
+    monkeypatch.setenv("FROGGY_CONTROL_PIN", "")
+    assert fm.control_pin(cfg) == ""
+
+
+SAMPLE_H264 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata", "zero-sample.h264")
+
+
+def _fake_video(vdir, tid, offset=-2.0, fps=32.5):
+    """A finished trial video: the live-camera sample remuxed exactly as the hub does it."""
+    os.makedirs(vdir, exist_ok=True)
+    p = fm.video_paths(vdir, tid)
+    with open(p["meta"], "w") as f:
+        json.dump({"trial_id": tid, "file": tid + ".mp4", "video_offset_s": offset, "fps": fps,
+                   "rotation_deg": 180, "frames": 98}, f)
+    assert fm.remux_video(SAMPLE_H264, p["mp4"], fps, 180)
+    return p
+
+
+def test_exports_all_trials_csv_lab_metadata_and_video(labsrv, _trials_in_tmp):
+    s = labsrv
+    _lab_run(s, LAB, rpm=150)
+    r = _post(s.base + "/api/lab/slip", {})
+    assert r["ok"], r
+    s.wait(lambda st: st["trial_id"] is None, what="at rest")
+    tid = r["slip"]["trial_id"]
+    rec = _saved(str(_trials_in_tmp), tid)
+    _fake_video(os.path.join(str(_trials_in_tmp), "video"), tid)
+    name = rec["meta"]["lab"]["name"]
+
+    # per-trial CSV: '# field',value rows, then a plain table with video_t_s
+    code, h, b = _get(s.base + "/api/trials/%s.csv" % tid)
+    assert code == 200 and h["Content-Disposition"] == 'attachment; filename="%s.csv"' % name
+    rows_ = list(csv.reader(b.decode().splitlines()))
+    info = {r[0]: r[1:] for r in rows_ if r and r[0].startswith("#")}
+    assert info["# lab.species"] == ["Hyla cinerea"] and info["# lab.mass_g"] == ["7.5"]
+    assert info["# lab.frog_id"] == ["F03"] and info["# lab.surface"] == ["glass"]
+    slip_g = rec["meta"]["lab"]["slip_g"]
+    assert float(info["# lab.slip_force_mN"][0]) == pytest.approx(7.5 * slip_g * 9.80665, rel=1e-3)
+    assert info["# video.first_frame_t_s"] == ["-2.0"] and info["# video.fps"] == ["32.5"]
+    assert float(info["# video.slip_video_t_s"][0]) == pytest.approx(rec["meta"]["lab"]["slip_t_s"] + 2.0)
+    table = [r for r in rows_ if r and not r[0].startswith("#")]
+    assert table[0] == fm.TRIAL_COLUMNS + ["video_t_s"]
+    assert all(len(r) == len(table[0]) for r in table)
+    assert float(table[1][-1]) == pytest.approx(float(table[1][0]) + 2.0)
+
+    # video download, same name stem; the list says which trials have one
+    code, h, b = _get(s.base + "/api/trials/%s.mp4" % tid)
+    assert code == 200 and h["Content-Type"] == "video/mp4" and b[4:8] == b"ftyp"
+    assert h["Content-Disposition"] == 'attachment; filename="%s.mp4"' % name
+    lst = json.loads(_get(s.base + "/api/trials")[2])
+    assert [e["video"] for e in lst if e["id"] == tid] == [True]
+
+    # a Motor view trial: no video, honest about it
+    _post(s.base + "/api/ramp", {"rpm": 80, "accel_s": 0.3, "hold_s": 0.2, "decel_s": 0.3})
+    s.wait(lambda st: st["trial_id"] is not None, what="motor trial")
+    s.wait(lambda st: st["trial_id"] is None, what="motor trial end")
+    mt = s.st()["last_trial_id"]
+    _saved(str(_trials_in_tmp), mt)
+    assert _get(s.base + "/api/trials/%s.mp4" % mt)[0] == 404
+    assert "# video.file,none (no video for this trial)" in _get(s.base + "/api/trials/%s.csv" % mt)[2].decode()
+
+    # export all: one row per trial, plain header first, lab and video columns
+    code, h, b = _get(s.base + "/api/trials.csv")
+    assert code == 200 and re.match(r'attachment; filename="\d{8}-\d{4}_all-trials\.csv"$', h["Content-Disposition"])
+    rows_ = list(csv.reader(b.decode().splitlines()))
+    assert rows_[0] == fm.ALL_TRIALS_COLUMNS and len(rows_) == 3
+    by = {r[0]: dict(zip(rows_[0], r)) for r in rows_[1:]}
+    assert by[tid]["frog_id"] == "F03" and by[tid]["video"] == "True" and by[tid]["name"] == name
+    assert by[mt]["video"] == "False" and by[mt]["frog_id"] == ""
+    # lab log CSV gained force and video alignment
+    rows_ = list(csv.reader(_get(s.base + "/api/lab/trials.csv")[2].decode().splitlines()))
+    row = dict(zip(rows_[0], rows_[1]))
+    assert row["video"] == "True" and float(row["slip_video_t_s"]) > 0 and float(row["slip_force_mN"]) > 0
+    # exports are read-only and need no PIN: the same GETs work on a PIN server without a cookie
+    p = _PinSrv()
+    try:
+        assert _get(p.base + "/api/trials.csv")[0] == 200
+        assert _get(p.base + "/api/lab/trials.csv")[0] == 200
+    finally:
+        p.close()
+
+
+class _FakeZero:
+    """The camera Pi's stream on localhost: the live-camera sample looped at about 30 fps."""
+
+    def __init__(self, loops=100):
+        import socket
+        self.data = open(SAMPLE_H264, "rb").read()
+        self.nals, _ = fm.split_nals(self.data + b"\x00\x00\x00\x01\x09")
+        self.srv = socket.socket()
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(2)
+        self.port = self.srv.getsockname()[1]
+        self.stop = threading.Event()
+        self.loops = loops
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        try:
+            c, _ = self.srv.accept()
+        except OSError:
+            return
+        t0, n = time.monotonic(), 0
+        try:
+            for _ in range(self.loops):
+                for nal in self.nals:
+                    if self.stop.is_set():
+                        return
+                    if fm.nal_type(nal)[1]:
+                        n += 1
+                        while time.monotonic() < t0 + n / 30.0:
+                            time.sleep(0.002)
+                    c.sendall(nal)
+        except OSError:
+            pass
+        finally:
+            c.close()
+
+    def close(self):
+        self.stop.set()
+        self.srv.close()
+
+
+def _hub(tmp, src, **kw):
+    vs = fm.VideoStore(os.path.join(tmp, "video"), kw.pop("keep", 10), kw.pop("max_mb", 500), kw.pop("min_free_mb", 1),
+                       None)
+    cam = fm.HubCamera([src], 180, fps=30, vstore=vs, preroll_s=kw.pop("preroll", 1.0),
+                       postroll_s=kw.pop("postroll", 0.5), log=lambda *a: None)
+    cam.start()
+    return cam, vs
+
+
+def _wait(fn, timeout=10.0, what="condition"):
+    t_end = time.time() + timeout
+    while time.time() < t_end:
+        v = fn()
+        if v:
+            return v
+        time.sleep(0.05)
+    raise AssertionError("timed out: " + what)
+
+
+def test_recorder_start_preroll_stop_postroll_and_mp4(tmp_path):
+    z = _FakeZero()
+    cam, vs = _hub(str(tmp_path), "tcp://127.0.0.1:%d" % z.port)
+    try:
+        _wait(lambda: cam.stats()["camera_found"], what="camera found")
+        time.sleep(1.6)                                   # fill the pre-roll ring
+        tid = fm.new_trial_id()
+        cam.rec_tick(tid)                                 # the motor program says a trial started
+        assert cam.stats()["recording"] and cam.stats()["rec_trial"] == tid
+        assert os.path.exists(fm.video_paths(vs.dir, tid)["raw"])
+        time.sleep(2.0)
+        cam.rec_tick(None)                                # at rest: the post-roll runs, then the file closes
+        assert cam.stats()["recording"]
+        time.sleep(0.7)
+        cam.rec_tick(None)
+        p = fm.video_paths(vs.dir, tid)
+        _wait(lambda: os.path.exists(p["mp4"]) and not cam.closing, what="mp4")
+        assert not os.path.exists(p["raw"])
+        info = fm.video_info(vs.dir, tid)
+        assert info["frames"] >= 90 and info["video_offset_s"] < -0.5      # pre-roll before START
+        assert info["rotation_deg"] == 180 and "no re-encode" in info["codec"]
+        with open(p["mp4"], "rb") as f:
+            assert f.read(12)[4:8] == b"ftyp"
+        import shutil
+        fp = shutil.which("ffprobe") or ("/opt/homebrew/bin/ffprobe" if os.path.exists("/opt/homebrew/bin/ffprobe") else None)
+        if fp:
+            out = json.loads(subprocess.run([fp, "-v", "error", "-show_streams", "-of", "json", p["mp4"]],
+                                            capture_output=True, text=True).stdout)
+            st = out["streams"][0]
+            assert st["codec_name"] == "h264" and st["width"] == 640
+            assert any(abs(abs(d.get("rotation", 0)) - 180) < 1 for d in st.get("side_data_list", []))
+    finally:
+        cam.stop()
+        z.close()
+
+
+def test_recorder_unclean_stop_is_recovered(tmp_path):
+    vs = fm.VideoStore(os.path.join(str(tmp_path), "video"), 10, 500, 1, None)
+    tid = fm.new_trial_id()
+    rec = fm.TrialRecorder(vs, tid, 30.0)
+    data = open(SAMPLE_H264, "rb").read()
+    nals, _ = fm.split_nals(data + b"\x00\x00\x00\x01\x09")
+    for i, nal in enumerate(nals):
+        t, nf = fm.nal_type(nal)
+        rec.write(nal, nf, 1000.0 + i / 30.0, t == 7)
+    rec.f.flush()                                          # power cut here: no close, no sidecar, no mp4
+    assert os.path.getsize(fm.video_paths(vs.dir, tid)["raw"]) == len(b"".join(nals))
+    cam = fm.HubCamera(["tcp://127.0.0.1:9"], 180, vstore=vs, log=lambda *a: None)
+    cam._recover()
+    p = fm.video_paths(vs.dir, tid)
+    assert os.path.exists(p["mp4"]) and not os.path.exists(p["raw"])
+    assert "recovered" in json.load(open(p["meta"]))["stopped"]
+
+
+def test_video_retention_keeps_newest_and_drops_orphans(tmp_path):
+    tdir = str(tmp_path)
+    vs = fm.VideoStore(os.path.join(tdir, "video"), 2, 500, 1, tdir)
+    ids = ["20261202T1600%02d.000Z-aaaaa%d" % (i, i) for i in range(4)]
+    for tid in ids:
+        _fake_video(vs.dir, tid)
+        open(os.path.join(tdir, tid + ".json.gz"), "wb").close()
+    removed = vs.prune()
+    assert removed == ids[:2] and vs.ids() == ids[2:]
+    for tid in ids[:2]:
+        assert not os.path.exists(fm.video_paths(vs.dir, tid)["meta"])
+    os.remove(os.path.join(tdir, ids[2] + ".json.gz"))      # its trial record was pruned: the video goes too
+    assert vs.prune() == [ids[2]] and vs.ids() == [ids[3]]
+    # size limit
+    vs2 = fm.VideoStore(vs.dir, 100, 0.0001, 1, None)
+    assert vs2.prune() == [ids[3]] and vs2.ids() == []
+
+
+def test_recorder_without_camera_and_with_a_full_card(tmp_path):
+    cam, vs = _hub(str(tmp_path), "tcp://127.0.0.1:9")    # nothing listens: camera Pi not found
+    try:
+        time.sleep(0.5)
+        assert cam.stats()["camera_found"] is False
+        tid = fm.new_trial_id()
+        cam.rec_tick(tid)
+        time.sleep(0.3)
+        cam.rec_tick(None)
+        time.sleep(0.7)
+        cam.rec_tick(None)
+        _wait(lambda: not cam.closing and cam.rec is None, what="closed")
+        assert fm.video_info(vs.dir, tid) is None and not os.path.exists(fm.video_paths(vs.dir, tid)["raw"])
+    finally:
+        cam.stop()
+    cam, vs = _hub(str(tmp_path / "full"), "tcp://127.0.0.1:9", min_free_mb=10 ** 9)   # a "full" card
+    try:
+        assert cam.rec_start(fm.new_trial_id()) is False
+        st = cam.stats()
+        assert st["recording"] is False and "nearly full" in st["rec_note"] and st["video_room_min"] == 0
+    finally:
+        cam.stop()
+
+
+def test_split_nals_and_picture_starts():
+    data = open(SAMPLE_H264, "rb").read()
+    nals, rest = fm.split_nals(data)
+    assert b"".join(nals) + rest == data[data.find(b"\x00\x00\x01") - 1:]
+    kinds = [fm.nal_type(n)[0] for n in nals]
+    assert kinds[0] == 7 and 5 in kinds and 1 in kinds
+    # chunked arrival gives the same NALs
+    got, buf = [], b""
+    for i in range(0, len(data), 1500):
+        buf += data[i:i + 1500]
+        n, buf = fm.split_nals(buf)
+        got += n
+    assert got == nals
+
+
+PI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pi")
+
+
+def _froggy_net(tmp_path, args, wifi_line, **env):
+    stub = tmp_path / "nmcli"
+    # the hotspot profile exists (pi/froggy-net refuses to switch without it since 2026-12-04)
+    stub.write_text("#!/bin/bash\necho \"nmcli $*\" >> %s/calls\nif [[ \"$*\" == *\"device status\"* ]]; then echo '%s'; fi\n"
+                    "if [[ \"$*\" == *\"connection show\"* ]]; then echo froggy-hotspot; fi\n"
+                    % (tmp_path, wifi_line))
+    stub.chmod(0o755)
+    sd = tmp_path / "systemd-run"
+    sd.write_text("#!/bin/bash\necho \"systemd-run $*\" >> %s/calls\n" % tmp_path)
+    sd.chmod(0o755)
+    e = dict(os.environ, FROGGY_NET_NMCLI=str(stub), FROGGY_NET_SYSTEMD_RUN=str(sd), FROGGY_NET_WAIT_S="0", **env)
+    r = subprocess.run(["bash", os.path.join(PI_DIR, "froggy-net")] + args, env=e, capture_output=True, text=True,
+                       timeout=20)
+    calls = (tmp_path / "calls").read_text().splitlines() if (tmp_path / "calls").exists() else []
+    return r, calls
+
+
+def test_froggy_net_hotspot_only_when_no_known_wifi_and_test_reverts_first(tmp_path):
+    # joined campus Wi-Fi: the boot fallback leaves everything alone
+    r, calls = _froggy_net(tmp_path, ["boot-fallback"], "wlan0:connected:MWireless")
+    assert r.returncode == 0 and "no hotspot" in r.stdout
+    assert not [c for c in calls if "connection up" in c]
+    # nothing joined: the hotspot comes up (dry run only logs it)
+    (tmp_path / "calls").unlink()
+    r, calls = _froggy_net(tmp_path, ["boot-fallback"], "wlan0:disconnected:", FROGGY_NET_DRY="1")
+    assert re.search(r"dry run: %s (-w \d+ )?connection up froggy-hotspot" % re.escape(str(tmp_path / "nmcli")), r.stdout)
+    assert not [c for c in calls if "connection up" in c]
+    # the 5 minute test schedules its own revert BEFORE switching
+    (tmp_path / "calls").unlink()
+    r, calls = _froggy_net(tmp_path, ["test-start"], "wlan0:connected:MWireless")
+    ups = [i for i, c in enumerate(calls) if "connection up froggy-hotspot" in c]
+    sched = [i for i, c in enumerate(calls) if c.startswith("systemd-run") and "--on-active=300" in c
+             and "--unit froggy-hotspot-revert" in c and c.endswith("/usr/local/sbin/froggy-net revert")]
+    assert sched and ups and sched[0] < ups[0], calls
+    (tmp_path / "calls").unlink()
+    r, calls = _froggy_net(tmp_path, ["revert"], "wlan0:connected:froggy-hotspot")
+    assert [c for c in calls if "connection down froggy-hotspot" in c] and [c for c in calls if "device connect wlan0" in c]
+
+
+def test_pi_unit_files_bind_all_interfaces_and_port_80():
+    unit = open(os.path.join(PI_DIR, "froggy-motor.service")).read()
+    assert "--host 0.0.0.0 --port 7895 --also-port 80 --no-open" in unit
+    assert "AmbientCapabilities=CAP_NET_BIND_SERVICE" in unit and "Restart=on-failure" in unit and "User=@USER@" in unit
+    hub = open(os.path.join(PI_DIR, "froggy-cam-hub.service")).read()
+    # no owner account in the shipped units: install.sh fills in the account and code folder
+    for n in ("froggy-motor.service", "froggy-cam-hub.service", "froggy-cam.service"):
+        u = open(os.path.join(PI_DIR, n)).read()
+        assert "@USER@" in u and "/home/" not in u, n
+    assert "froggy_motor.py cam-hub" in hub and "Nice=5" in hub and "Restart=always" in hub
+    remote = open(os.path.join(PI_DIR, "froggy-zero-remote")).read()
+    assert "ping)" in remote and "poweroff)" in remote and "settime)" in remote and 'echo "not allowed"; exit 2' in remote
+
+
+def test_exports_and_status_never_carry_the_control_pin(_trials_in_tmp):
+    s = _PinSrv(pin="4821")
+    s.cfg["control_pin"] = "4821"
+    try:
+        ck = _post_c(s.base + "/api/pin", {"pin": "4821"})[2].split(";")[0]
+        code, j, _ = _post_c(s.base + "/api/ramp", {"rpm": 80, "accel_s": 0.3, "hold_s": 0.2, "decel_s": 0.3}, ck)
+        assert code == 200 and j["ok"], j
+        s.wait(lambda st: st["trial_id"] is not None, what="trial")
+        s.wait(lambda st: st["trial_id"] is None, what="trial end")
+        tid = s.st()["last_trial_id"]
+        _saved(str(_trials_in_tmp), tid)
+        for path in ("/api/status", "/api/health", "/api/pin", "/api/trials", "/api/trials.csv", "/api/lab/trials.csv",
+                     "/api/trials/%s.json" % tid, "/api/trials/%s.csv" % tid):
+            code, _, body = _get(s.base + path)
+            assert code == 200 and b"4821" not in body, path
+        assert json.loads(_get(s.base + "/api/trials/%s.json" % tid)[2])["meta"]["config"]["control_pin"] == "(hidden)"
+    finally:
+        s.close()
+
+
+def test_detector_link_defaults_and_new_columns_only_at_the_end(_trials_in_tmp):
+    """No detector app: status says so, the trial records it, and the spreadsheets keep every old column in place
+    (the detector columns were added at the end on 2026-12-04)."""
+    cfg, pi, ctl = make()
+    st = ctl.status()
+    assert st["detector"]["connected"] is False and st["detector"]["seen"] is False
+    ctl.run_profile(200, 0.5, 0.3, 0.5)
+    rec = _load_trial(_trials_in_tmp, _trial_files(_trials_in_tmp)[0])
+    d = rec["meta"]["detector"]
+    assert d["connected_fraction"] == 0.0 and d["disconnects"] == 0 and d["modes"] == {}
+    tail = ["auto_slip_t_s", "auto_slip_rpm", "auto_slip_g", "auto_slip_mode", "auto_slip_acted",
+            "auto_slip_video_t_s", "manual_slip_t_s", "manual_slip_rpm", "detector_connected_fraction"]
+    assert fm.LAB_CSV_COLUMNS[-len(tail):] == tail and fm.ALL_TRIALS_COLUMNS[-len(tail):] == tail
+    assert fm.LAB_CSV_COLUMNS[:3] == ["name", "trial_id", "start"]
+    # trials saved before the detector existed: the old manual slip fills the manual columns
+    old = {"lab": {"slip_t_s": 2.5, "slip_rpm": 150.0, "slip_source": "encoder"}}
+    f = fm.detector_fields(old)
+    assert f["manual_slip_t_s"] == 2.5 and f["manual_slip_rpm"] == 150.0 and f["auto_slip_t_s"] is None
+    ctl.shutdown()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 2026-12-04 appliance items: shipped defaults, the owner's local override, captive checks, Setup panel facts,
+# camera Pi host key, and the startup state of the step pulses and the driver.
+# ---------------------------------------------------------------------------------------------------------------
+HERE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def test_shipped_config_puts_the_hotspot_camera_first_and_has_no_fixed_pin():
+    cfg = fm.load_config()                       # conftest turns motor.local.toml off: the shipped settings
+    assert cfg["drum_camera"][0] == "tcp://10.42.0.2:8554"
+    assert cfg["drum_camera"] == fm.CONFIG["drum_camera"] == ["tcp://10.42.0.2:8554", "tcp://froggy-zero.local:8554"]
+    assert cfg["control_pin"] == "" and fm.CONFIG["control_pin"] == ""
+    shipped = open(os.path.join(HERE_DIR, "motor.toml")).read() + open(os.path.join(HERE_DIR, "froggy_motor.py")).read()
+    assert not re.search(r"35\.3\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+", shipped)
+    assert not re.search(r'(?m)^control_pin\s*=\s*"\d', shipped)
+
+
+def test_local_override_file_wins_key_by_key_and_is_never_shipped(tmp_path, monkeypatch):
+    local = tmp_path / "motor.local.toml"
+    local.write_text('pi_user = "labuser"\ncontrol_pin = "2468"\n'
+                     'drum_camera = ["tcp://10.42.0.2:8554", "tcp://192.0.2.7:8554"]\n')
+    monkeypatch.setenv("FROGGY_LOCAL_CONFIG", str(local))
+    cfg = fm.load_config()
+    assert cfg["control_pin"] == "2468" and cfg["drum_camera"][1] == "tcp://192.0.2.7:8554"
+    assert cfg["max_rpm"] == 600 and cfg["pins"]["pul"] == 18          # everything else from motor.toml
+    assert fm.load_config(os.path.join(HERE_DIR, "motor.toml"))["control_pin"] == ""   # an explicit file: no local
+    monkeypatch.setenv("FROGGY_LOCAL_CONFIG", "")
+    assert fm.load_config()["control_pin"] == ""
+    monkeypatch.delenv("FROGGY_LOCAL_CONFIG")
+    assert fm.local_config_path() == os.path.join(fm.HERE, "motor.local.toml")
+    ign = open(os.path.join(HERE_DIR, ".gitignore")).read().split()
+    for name in ("motor.local.toml", "control-pin.txt", ".pin-secret", ".hotspot-psk", "pi/hotspot-psk.txt", "pi/keys/"):
+        assert name in ign, name
+    # deploy.sh reads pi_user from the local file and copies the file to the Pi when it exists
+    dep = open(os.path.join(HERE_DIR, "deploy.sh")).read()
+    assert "pi_user" in dep and "PARTS+=(motor.local.toml)" in dep and "/home/" not in dep
+    assert 'PIUSER="${PIUSER:-froggy}"' in dep                          # neutral default login, no owner account
+
+
+def test_random_pin_is_made_once_outside_the_tracked_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(fm, "HERE", str(tmp_path))
+    pin = fm._install_pin()
+    assert re.match(r"^\d{4}$", pin)
+    f = tmp_path / "control-pin.txt"
+    assert f.read_text().strip() == pin and (f.stat().st_mode & 0o777) == 0o600
+    assert fm._install_pin() == pin                                    # kept across restarts
+
+
+CAPTIVE_EXPECT = [
+    ("/generate_204", "connectivitycheck.gstatic.com", 204, b""),
+    ("/gen_204", "clients3.google.com", 204, b""),
+    ("/hotspot-detect.html", "captive.apple.com", 200, b"<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>"),
+    ("/library/test/success.html", "captive.apple.com", 200, b"<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>"),
+    ("/connecttest.txt", "www.msftconnecttest.com", 200, b"Microsoft Connect Test"),
+    ("/ncsi.txt", "www.msftncsi.com", 200, b"Microsoft NCSI"),
+    ("/success.txt", "detectportal.firefox.com", 200, b"success\n"),
+    ("/check_network_status.txt", "nmcheck.gnome.org", 200, b"NetworkManager is online\n"),
+]
+
+
+def test_captive_checks_answer_online_for_any_host(_trials_in_tmp):
+    cfg, pi, ctl = make()
+    srv = fm.make_server(ctl, "127.0.0.1", 0, True, log=lambda *a: None, pin_gate=fm.PinGate("4821"))
+    base = "http://127.0.0.1:%d" % srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        for path, host, code, body in CAPTIVE_EXPECT:
+            c, _, b = _get(base + path, {"Host": host, "Sec-Fetch-Site": "cross-site"})
+            assert (c, b) == (code, body), path
+        assert _get(base + "/no-such-page")[0] == 404
+        assert ctl.status()["rpm_cmd"] == 0                              # nothing moved
+    finally:
+        srv.shutdown()
+    # the hotspot's DNS points every check name at the motor Pi (lines on, not commented out)
+    conf = open(os.path.join(PI_DIR, "froggy-dnsmasq.conf")).read()
+    for name in ("captive.apple.com", "connectivitycheck.gstatic.com", "clients3.google.com", "www.msftconnecttest.com",
+                 "detectportal.firefox.com", "nmcheck.gnome.org"):
+        assert re.search(r"(?m)^address=/%s/10\.42\.0\.1$" % re.escape(name), conf), name
+
+
+def test_setup_panel_shows_wifi_password_mode_and_pin_only_to_a_pin_holder(_trials_in_tmp, tmp_path, monkeypatch):
+    psk, mode = tmp_path / ".hotspot-psk", tmp_path / "froggy-net"
+    psk.write_text("froggy-abcd2345\n")
+    mode.write_text("# froggy-net boot mode\nFROGGY_NET_MODE=hotspot\nFROGGY_NET_WAIT_S=45\n")
+    monkeypatch.setattr(fm, "HOTSPOT_PSK_PATH", str(psk))
+    monkeypatch.setattr(fm, "NET_MODE_PATH", str(mode))
+    fm._health_cache["v"] = None
+    s = _PinSrv(pin="4821")
+    try:
+        h = json.loads(_get(s.base + "/api/health")[2])
+        assert h["net_mode"] == "hotspot" and h["hotspot_password"] is None and h["control_pin"] is None
+        ck = _post_c(s.base + "/api/pin", {"pin": "4821"})[2].split(";")[0]
+        h = json.loads(_get(s.base + "/api/health", {"Cookie": ck})[2])
+        assert h["hotspot_password"] == "froggy-abcd2345" and h["control_pin"] == "4821"
+    finally:
+        s.close()
+        fm._health_cache["v"] = None
+    js = open(os.path.join(HERE_DIR, "ui", "app.js")).read()
+    assert "h.hotspot_password" in js and "h.net_mode" in js and "h.control_pin" in js and "h.camera_key" in js
+    mode.write_text("FROGGY_NET_MODE=fallback\n")
+    assert fm.net_boot_mode() == "fallback"
+    monkeypatch.setattr(fm, "NET_MODE_PATH", str(tmp_path / "missing"))
+    assert fm.net_boot_mode() == ""
+
+
+def test_camera_pi_host_key_learned_on_first_use_and_a_changed_key_is_reported(tmp_path, monkeypatch):
+    import getpass
+    key = tmp_path / "k"
+    key.write_text("x")
+    cfg = fm.load_config()
+    cfg.update(zero_ssh_key=str(key), zero_known_hosts=str(tmp_path / "kh"))
+    monkeypatch.setattr(fm, "zero_hosts", lambda cfg, port=7885: ["10.42.0.2"])
+    calls, answer = [], [(0, "pong", "")]
+
+    class R:
+        def __init__(self, rc, out, err):
+            self.returncode, self.stdout, self.stderr = rc, out, err
+
+    monkeypatch.setattr(fm.subprocess, "run", lambda argv, **kw: (calls.append(argv), R(*answer[0]))[1])
+    fm._zero_key_changed["v"] = False
+    assert fm.zero_key_state(cfg) == "learn"
+    ok, host, _ = fm.zero_command(cfg, "ping")
+    assert ok and host == "10.42.0.2"
+    argv = calls[-1]
+    assert "StrictHostKeyChecking=accept-new" in argv and "HostKeyAlias=froggy-zero" in argv
+    assert argv[-2] == getpass.getuser() + "@10.42.0.2"
+    answer[0] = (255, "", "@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed.")
+    ok, _, msg = fm.zero_command(cfg, "poweroff")
+    assert not ok and "host key changed" in msg and "--zero-hostkey-scan 10.42.0.2" in msg
+    assert fm.zero_key_state(cfg) == "changed"
+    fm._zero_key_changed["v"] = False
+    cfg["zero_ssh_key"] = str(tmp_path / "none")
+    assert fm.zero_key_state(cfg) == "none"
+
+
+def test_startup_stops_inherited_step_pulses_and_disables_the_driver():
+    """pigpiod keeps hardware PWM running after its client dies: a restarted motor program must stop the step pulses
+    and drive ENA to the disabled level before anything else, whatever state it inherits."""
+    cfg = fm.load_config()
+    clk = fm.FakeClock()
+    pi = fm.FakePi(cfg, clock=clk)
+    p = cfg["pins"]
+    pi.freq = 12000                                       # a crashed run left the PWM pulsing
+    pi.levels[p["ena"]] = cfg["ena_enable_level"]         # and the driver enabled
+    ctl = fm.Controller(cfg, pi, clock=clk, sleep=clk.sleep, out=lambda *a: None)
+    assert pi.freq == 0 and pi.pwm_calls and pi.pwm_calls[-1][1] == 0
+    assert [c for c in pi.pwm_calls if c[1] != 0] == []
+    assert pi.read(p["ena"]) == 1 - cfg["ena_enable_level"] and not ctl.enabled
+    st = ctl.status()
+    assert st["phase"] == "idle" and st["rpm_cmd"] == 0 and st["step_hz"] == 0

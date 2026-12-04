@@ -1,5 +1,7 @@
 # Froggy motor settings. Anything here overrides CONFIG at the top of froggy_motor.py.
 # deploy.sh copies this file to the Pi with the code.
+# This machine's own settings (lab camera addresses, a chosen control PIN, pi_user for deploy.sh) go in
+# motor.local.toml next to this file: it is read after this one, copied by deploy.sh, and never shipped.
 # Driver since 2026-11-09: STEPPERONLINE CL57T-V41 closed loop, wired as Variant A in WIRING-CL57T.md:
 # PUL, DIR and ENA straight from the GPIOs to PUL+, DIR+, ENA+, the minus terminals to Pi GND, S3 on 5V.
 # For the old open-loop bench set [driver] model = "DM320T" and alm to "none".
@@ -9,11 +11,28 @@ microstep = 16               # 3200 pulses/rev: CL57T SW1 OFF, SW2 OFF, SW3 ON, 
 max_rpm = 600
 max_accel_rpm_per_s = 200    # about 0.08 Nm on the 0.0038 kg m^2 drum: well inside the motor
 emergency_decel_s = 0.5      # fine for the bare motor; use 2.0 (400 rpm) or 3.0 (600 rpm) with the drum on
-dir_cw_level = 0             # flip to 1 if "cw" turns the drum the wrong way (or flip CL57T SW5)
+dir_cw_level = 1             # 2026-12-02: was 0, but the page's CW turned the real drum counterclockwise on the
+                             # first bring-up, so DIR is high for "cw" and low for "ccw" now (or flip CL57T SW5)
 ena_enable_level = 0         # GPIO 27 low = ENA opto dark = driver enabled; high = disabled (manual p. 3, 12)
 alm_blocks_start = true      # ALM divider wired 2026-11-09, so an active ALM refuses starts and stops a run.
 camera = false               # the bench Pi 3 B+ has no camera: the ui hides the preview and starts no rpicam-vid
-trials_keep = 500            # trial store trials/<id>.json.gz (one per actuation): keep at most this many files
+# drum camera on the Pi Zero W froggy-zero (raw H.264, TCP 8554). Since 2026-12-02 the camera hub runs on this
+# motor Pi (froggy_motor.py cam-hub, systemd froggy-cam-hub.service): it is the only reader of the Zero's stream,
+# turns it into the page's picture (MJPEG on cam_port, only while someone watches) and records every run to
+# trials/video/ by stream copy. Sources are tried in order and retried forever: the Zero's fixed address
+# on the froggy hotspot first (no name lookup to wait for), then by name. Other networks: motor.local.toml.
+drum_camera = ["tcp://10.42.0.2:8554", "tcp://froggy-zero.local:8554"]
+drum_camera_hub = true       # the page shows the hub's picture from the same host on cam_port
+drum_camera_rotate = 180     # mounted upside down (videos carry a 180 degree display flag, no re-encode)
+cam_port = 7885
+video = true                 # record every run: 2 s before START to 2 s after rest
+video_keep = 300             # keep at most this many trial videos
+video_max_mb = 8000          # and at most this many MB (about 11 to 14 MB a minute: 600+ minutes)
+video_min_free_mb = 1500     # never fill the card: recording stops (the run goes on) below this much free space
+control_pin = ""             # PIN for anything that starts or changes motion; STOP and E-STOP never need it.
+                             # Empty: the Pi makes a random 4-digit PIN at first start (control-pin.txt, shown
+                             # in the Setup panel once unlocked). A chosen PIN goes in motor.local.toml.
+trials_keep = 500           # trial store trials/<id>.json.gz (one per actuation): keep at most this many files
 trials_max_mb = 200          # and at most this many MB; the oldest trial is deleted first when either is exceeded
 
 [driver]

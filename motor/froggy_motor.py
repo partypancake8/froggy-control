@@ -4,7 +4,7 @@
 Driver: STEPPERONLINE CL57T-V41 closed loop (default since 2026-11-09) or the older open-loop
 DM320T. Pick it with [driver] model in motor.toml. See WIRING-CL57T.md and TEST-PLAN-CL57T.md.
 
-Runs on the main Pi 3 B+ (Raspberry Pi OS Lite 64-bit) with pigpio, and on a laptop
+Runs on the bench Pi 3 B+ (froggy-pi3bplus, Raspberry Pi OS Lite 64-bit) with pigpio, and on the Mac
 with a fake pigpio (--dry-run, or automatically when `import pigpio` fails off the Pi).
 
 Step generation: pigpio hardware_PWM on GPIO 18 at 50 percent duty, frequency updated
@@ -24,12 +24,14 @@ Commands: ramp, speed, cl-test, stop, estop-test, index-test, status, ui.  Run w
 from __future__ import annotations
 
 import argparse
+import collections
 import csv
 import json
 import math
 import os
 import re
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -40,6 +42,37 @@ from dataclasses import dataclass, field
 HERE = os.path.dirname(os.path.abspath(__file__))
 PIDFILE = "/tmp/froggy-motor.pid"
 LOCKFILE = "/tmp/froggy-motor.lock"   # one process drives the motor at a time (live only)
+
+
+SECRET_CONFIG_KEYS = ("control_pin",)
+
+
+def public_config(cfg):
+    """The settings as saved with every trial and shown in exports: a plain copy without the control PIN (exports
+    need no PIN, so they must never carry it)."""
+    c = json.loads(json.dumps(cfg or {}, default=str))
+    for k in SECRET_CONFIG_KEYS:
+        if k in c:
+            c[k] = "(hidden)"
+    return c
+
+
+def stop_via_page(holder, ports=(7895, 80)):
+    """`froggy-motor stop` while the page (froggy-motor.service) drives the motor: its EMERGENCY STOP, which never
+    needs the PIN. 0 when the page took it."""
+    import urllib.request
+    for port in ports:
+        req = urllib.request.Request("http://127.0.0.1:%d/api/estop" % port, data=b"{}", method="POST",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=3) as r:
+                if json.loads(r.read()).get("ok"):
+                    print("stop: EMERGENCY STOP sent to the running page on port %d (%s)" % (port, holder))
+                    return 0
+        except Exception:
+            continue
+    print("error: the motor is in use by %s and its page did not answer" % holder, file=sys.stderr)
+    return 4
 
 
 def take_motor_lock():
@@ -109,7 +142,48 @@ CONFIG = {
     "trials_max_mb": 200,
     "camera_cmd": "rpicam-vid -t 0 -n --codec mjpeg --width 960 --height 540 "
                   "--framerate 20 --rotation 180 -o -",
+    # drum camera (Pi Zero W froggy-zero, froggy-cam.service): raw H.264 over TCP. Since 2026-12-02 the camera hub
+    # (`froggy_motor.py cam-hub`, froggy-cam-hub.service) runs on the motor Pi: ONE reader of the Zero's stream that
+    # feeds the page's MJPEG picture (ffmpeg, rotated) and the per-trial video recorder (H.264 copied, never
+    # re-encoded). Sources are tried in order: the fixed address on the machine's own "froggy" hotspot first (no name
+    # lookup to wait for), then by name (mDNS). Other addresses (a lab network, a VPN) go in motor.local.toml, which
+    # is never shipped. The old Mac relay (`cam-relay`) is kept as a fallback.
+    "drum_camera": ["tcp://10.42.0.2:8554", "tcp://froggy-zero.local:8554"],
+    "drum_camera_rotate": 180,
+    "drum_camera_fps": 30,         # the Zero's encoder rate (froggy-cam.service CAM_FPS)
+    "cam_port": 7885,              # camera hub: /stream.mjpg, /stats on this port of the same host as the page
+    "drum_camera_hub": False,      # true where the hub runs (motor.toml on the machine): the page shows its picture
+    # per-trial video (raw H.264 from the Zero, remuxed to MP4 with a 180 degree display flag; no re-encode)
+    "video": True,
+    "video_preroll_s": 2.0,        # seconds kept from before START
+    "video_postroll_s": 2.0,       # seconds recorded after the motor is at rest
+    "video_keep": 300,             # at most this many trial videos; the oldest is deleted first
+    "video_max_mb": 8000,          # and at most this many MB of video
+    "video_min_free_mb": 1500,     # never record when the SD card has less free than this (the run still goes)
+    # page access: a PIN for everything that starts or changes motion (STOP and E-STOP never need it).
+    # Empty (the shipped default) means: on the Pi, a random 4-digit PIN is made at first start and kept in
+    # control-pin.txt next to the code (never in the shipped files); the Setup panel shows it to a PIN holder and
+    # pi/install.sh prints it for the machine's label. A chosen PIN goes in motor.local.toml.
+    # FROGGY_CONTROL_PIN in the environment overrides both (tests).
+    "control_pin": "",
+    "pin_max_tries": 5,            # wrong PINs in a row before the lockout
+    "pin_lockout_s": 60,
+    # camera Pi remote commands (power off, set clock): ssh key restricted to one forced command on froggy-zero.
+    # "~" is the home of the account the motor program runs as; zero_user "" means that same account name.
+    # The camera Pi's host key is learned on first use (accept-new) and then checked: a rebuilt camera Pi shows
+    # "camera Pi host key changed" in the Setup panel until pi/install.sh --zero-hostkey-scan 10.42.0.2 is run.
+    "zero_ssh_key": "~/.ssh/froggy_zero_ed25519",
+    "zero_known_hosts": "~/.ssh/known_hosts_froggy_zero",
+    "zero_user": "",
 }
+
+# Files kept on the Pi next to the code, never shipped (all listed in .gitignore):
+#   motor.local.toml  this machine's own settings over motor.toml (lab camera addresses, a chosen PIN)
+#   control-pin.txt   the random control PIN made at first start when no PIN is configured
+#   .hotspot-psk      the "froggy" Wi-Fi password (pi/install.sh makes or keeps it)
+LOCAL_CONFIG_NAME = "motor.local.toml"
+HOTSPOT_PSK_PATH = os.path.join(HERE, ".hotspot-psk")
+NET_MODE_PATH = "/etc/default/froggy-net"
 
 MOTORS = {
     # rated phase current; DM320T peak current is set on SW1..SW3 (see WIRING.md),
@@ -155,12 +229,26 @@ CL_COLUMNS = ["t_s", "rpm_cmd", "step_hz", "rpm_hall", "rpm_encoder", "cmd_rev",
               "follow_err_deg", "alm", "pend", "brk", "estop", "phase"]
 
 
+def local_config_path():
+    """motor.local.toml next to the code, or FROGGY_LOCAL_CONFIG (empty = none, used by the tests)."""
+    env = os.environ.get("FROGGY_LOCAL_CONFIG")
+    if env is not None:
+        return env or None
+    return os.path.join(HERE, LOCAL_CONFIG_NAME)
+
+
 def load_config(path=None):
+    """CONFIG, then motor.toml (or path), then, for the default file only, motor.local.toml: the owner's own
+    settings (lab camera addresses, a chosen control PIN) that are never shipped. Later files win key by key."""
     cfg = json.loads(json.dumps(CONFIG))
-    path = path or os.path.join(HERE, "motor.toml")
-    if os.path.exists(path):
+    files = [path or os.path.join(HERE, "motor.toml")]
+    if path is None and local_config_path():
+        files.append(local_config_path())
+    for fpath in files:
+        if not os.path.exists(fpath):
+            continue
         import tomllib
-        with open(path, "rb") as f:
+        with open(fpath, "rb") as f:
             over = tomllib.load(f)
         pins = over.pop("pins", {})
         drv = over.pop("driver", {})
@@ -765,7 +853,7 @@ class Trial:
             "mode": mode, "rpm": _clean(float(rpm), 2), "dir": direction,
             "accel_s": _clean(float(accel_s), 3), "hold_s": None if continuous else _clean(float(hold_s), 3),
             "decel_s": None if continuous else _clean(float(decel_s), 3),
-            "config": json.loads(json.dumps(cfg, default=str)),
+            "config": public_config(cfg),
             "driver_settings": driver_switch_text(cfg), "software": software_version(),
             "hostname": socket.gethostname(), "dry_run": isinstance(ctl.pi, FakePi),
             "stop_cause": None, "cl_verdict": None, "summary": None,
@@ -774,6 +862,9 @@ class Trial:
         self.events = []
         self.samples = []
         self.cause = None
+        # laptop detector app (froggy_detector_app): sampled every 100 ms with the trial samples
+        self.det = {"samples": 0, "connected": 0, "modes": {}, "first": None, "was": None, "disconnects": 0,
+                    "lost_t_s": None, "app": None}
         self.event(ctl, "start", mode=mode, rpm=self.meta["rpm"], dir=direction, accel_s=self.meta["accel_s"],
                    hold_s=self.meta["hold_s"], decel_s=self.meta["decel_s"])
 
@@ -802,6 +893,32 @@ class Trial:
         with self.lock:
             self.samples.append(row)
 
+    def note_detector(self, t_rel, snap):
+        """One 100 ms look at the detector app link (control thread)."""
+        d = self.det
+        on = bool(snap.get("connected"))
+        d["samples"] += 1
+        if d["first"] is None:
+            d["first"] = on
+        if on:
+            d["connected"] += 1
+            m = str(snap.get("mode") or "?")
+            d["modes"][m] = d["modes"].get(m, 0) + 1
+            d["app"] = snap.get("app")
+        elif d["was"]:
+            d["disconnects"] += 1
+            d["lost_t_s"] = round(t_rel, 2)
+        d["was"] = on
+
+    def detector_summary(self):
+        d = self.det
+        n = d["samples"]
+        return {"connected_fraction": round(d["connected"] / n, 3) if n else 0.0,
+                "connected_at_start": bool(d["first"]), "connected_at_end": bool(d["was"]),
+                "modes": {k: round(v * TRIAL_SAMPLE_S, 1) for k, v in d["modes"].items()},
+                "disconnects": d["disconnects"], "last_lost_t_s": d["lost_t_s"], "app": d["app"],
+                "note": "seconds of the trial in each detector mode; disconnects never stop the motor"}
+
     def snapshot(self):
         """Copy for /api/trials/current (any thread)."""
         with self.lock:
@@ -816,6 +933,10 @@ class Trial:
             s = self.samples
             enc = [r[idx["rpm_encoder"]] for r in s if r[idx["rpm_encoder"]] is not None]
             fe = [abs(r[idx["follow_err_rev"]]) for r in s if r[idx["follow_err_rev"]] is not None]
+            lab = self.meta.get("lab")
+            if isinstance(lab, dict) and lab.get("outcome") is None and self.cause in ("estop", "alarm", "fault", "exit"):
+                lab["outcome"] = "aborted"
+            self.meta["detector"] = self.detector_summary()
             self.meta.update({
                 "end_epoch": round(self.epoch0 + dur, 3), "end": _iso(self.epoch0 + dur), "duration_s": dur,
                 "stop_cause": self.cause, "cl_verdict": cl_verdict,
@@ -839,6 +960,7 @@ class TrialStore:
         self.path = path or TRIALS_DIR
         self.keep, self.max_mb = int(keep), float(max_mb)
         self.lock = threading.Lock()
+        self.wlock = threading.Lock()   # load-change-save of one saved trial (SAVE TRIAL, detector trace upload)
         self._meta = {}          # file name -> (mtime, size, metadata): list calls do not re-read every file
 
     @classmethod
@@ -877,6 +999,10 @@ class TrialStore:
 
     def list(self):
         """Metadata of every saved trial, newest first, without samples, events or the config snapshot."""
+        return [trial_list_entry(m, size) for m, size in self.metas()]
+
+    def metas(self):
+        """(full meta, file size) of every saved trial, newest first (cached by mtime and size)."""
         out = []
         with self.lock:
             names = self._names()
@@ -894,12 +1020,35 @@ class TrialStore:
                         continue          # half-written or corrupt file: skip it, never crash a list
                     hit = (stt.st_mtime, stt.st_size, m)
                     self._meta[n] = hit
-                out.append(trial_list_entry(hit[2], stt.st_size))
+                out.append((hit[2], stt.st_size))
             for n in list(self._meta):
                 if n not in names:
                     del self._meta[n]
-        out.sort(key=lambda e: e["id"], reverse=True)
+        out.sort(key=lambda e: e[0]["id"], reverse=True)
         return out
+
+    def update_lab(self, tid, changes):
+        """Merge changes into meta["lab"] of a saved trial and rewrite its file. KeyError if it has no lab block."""
+        with self.wlock:
+            rec = self.load(tid)
+            lab = rec["meta"].get("lab")
+            if not isinstance(lab, dict):
+                raise KeyError("trial %s has no lab block (started from the Motor view)" % tid)
+            lab.update(changes)
+            self.save(rec)
+        with self.lock:
+            self._meta.pop(tid + ".json.gz", None)
+        return lab
+
+    def put_detector_trace(self, tid, trace):
+        """The detector app's per-trial upload (settings, box, the slip it saw, per-frame trace): kept at the top
+        level of the record, outside meta, so trial lists stay small. OSError when the trial is not saved."""
+        with self.wlock:
+            rec = self.load(tid)
+            rec["detector_trace"] = trace
+            self.save(rec)
+        with self.lock:
+            self._meta.pop(tid + ".json.gz", None)
 
     def prune(self):
         """Delete oldest first while more than trials_keep files or more than trials_max_mb on disk."""
@@ -931,29 +1080,349 @@ def trial_list_entry(m, size):
     return {"id": m["id"], "start": m.get("start"), "start_epoch": m.get("start_epoch"),
             "duration_s": m.get("duration_s"), "mode": m.get("mode"), "rpm": m.get("rpm"), "dir": m.get("dir"),
             "stop_cause": m.get("stop_cause"), "max_rpm_cmd": s.get("max_rpm_cmd"),
-            "max_rpm_encoder": s.get("max_rpm_encoder"), "dry_run": m.get("dry_run"), "size_bytes": size}
+            "max_rpm_encoder": s.get("max_rpm_encoder"), "dry_run": m.get("dry_run"), "size_bytes": size,
+            **({"lab": lab_summary(m["lab"])} if isinstance(m.get("lab"), dict) else {})}
 
 
-def trial_csv(rec):
-    """Metadata as '# key: value' lines, then a header row, then one row per 100 ms sample."""
+# ---------------------------------------------------------------------------
+# Lab view: frog trial metadata lives in meta["lab"] of the same per-trial record.
+# Trials started from the Motor view have no lab block and stay out of the lab log.
+# ---------------------------------------------------------------------------
+LAB_TEXT = {"species": 120, "frog_id": 60, "operator": 80, "surface": 120, "notes": 2000}
+LAB_NUM = {"mass_g": "Mass (g)", "svl_mm": "Snout-vent length (mm)", "temp_c": "Temperature (C)",
+           "humidity_pct": "Humidity (%)", "radius_mm": "Radius from axis (mm)"}
+LAB_SEX = ("unknown", "female", "male")
+# required before a Lab view trial may start (the page marks the same list with a red asterisk);
+# Target RPM and Ramp time are checked with the start request itself
+LAB_REQUIRED = (("species", "Species"), ("frog_id", "Frog ID"), ("mass_g", "Mass"), ("operator", "Operator"),
+                ("surface", "Surface"), ("temp_c", "Temperature"), ("humidity_pct", "Humidity"),
+                ("radius_mm", "Radius from axis"))
+LAB_OUTCOMES = ("slipped", "held to max", "aborted", "invalid")
+LAB_RADIUS_MM = 76.2           # 6 inch drum: the frog sits on the inside wall, 3 in from the axis
+G0 = 9.80665
+
+
+def lab_g(rpm, radius_mm):
+    """Centripetal acceleration at the frog in g: a = omega^2 r."""
+    if rpm is None or radius_mm is None:
+        return None
+    w = 2.0 * math.pi * float(rpm) / 60.0
+    return round(w * w * float(radius_mm) / 1000.0 / G0, 4)
+
+
+def lab_fields(body, partial=False):
+    """Validated subject and conditions fields from a request body. ValueError with a readable message."""
+    if not isinstance(body, dict):
+        raise ValueError("lab must be an object")
+    out = {}
+    for k, n in LAB_TEXT.items():
+        if k not in body:
+            continue
+        v = body[k]
+        if v is None:
+            v = ""
+        if not isinstance(v, str):
+            raise ValueError("%s must be text" % k)
+        v = v.strip()
+        if len(v) > n:
+            raise ValueError("%s is longer than %d characters" % (k, n))
+        out[k] = v
+    for k, label in LAB_NUM.items():
+        if k not in body:
+            continue
+        v = body[k]
+        if v is None or (isinstance(v, str) and not v.strip()):
+            out[k] = None
+            continue
+        if isinstance(v, bool):
+            raise ValueError("%s must be a number" % label)
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            raise ValueError("%s must be a number, got %r" % (label, v))
+        if not math.isfinite(f):
+            raise ValueError("%s must be a finite number" % label)
+        if f < 0:
+            raise ValueError("%s cannot be negative" % label)
+        if k == "humidity_pct" and f > 100:
+            raise ValueError("Humidity (%) must be 0 to 100")
+        out[k] = round(f, 3)
+    if "sex" in body:
+        v = body["sex"] or "unknown"
+        if v not in LAB_SEX:
+            raise ValueError("sex must be one of %s" % ", ".join(LAB_SEX))
+        out["sex"] = v
+    if "outcome" in body:
+        v = body["outcome"]
+        if v not in LAB_OUTCOMES and v is not None:
+            raise ValueError("outcome must be one of %s" % ", ".join(LAB_OUTCOMES))
+        out["outcome"] = v
+    if not partial:
+        for k in LAB_TEXT:
+            out.setdefault(k, "")
+        for k in LAB_NUM:
+            out.setdefault(k, None)
+        out.setdefault("sex", "unknown")     # radius has no server default: it is a required field
+        out.update(slip_rpm=None, slip_t_s=None, slip_g=None, slip_source=None, outcome=out.get("outcome"))
+    return out
+
+
+def lab_slug(text, lower=True):
+    """ASCII slug: letters and digits kept, every run of anything else collapsed to one hyphen, trimmed."""
+    import unicodedata
+    t = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii")
+    t = re.sub(r"[^A-Za-z0-9]+", "-", t).strip("-")
+    return t.lower() if lower else t
+
+
+def lab_name(epoch, species, frog_id, trial_number):
+    """Automatic lab trial name: YYYYMMDD-HHMM_<species>_<frog-id>_tNN, local time on a 24 hour clock.
+    A blank species becomes "unknown"; the frog ID part is dropped when blank; the frog ID keeps its case."""
+    parts = [time.strftime("%Y%m%d-%H%M", time.localtime(epoch)), lab_slug(species) or "unknown"]
+    fid = lab_slug(frog_id, lower=False)
+    if fid:
+        parts.append(fid)
+    parts.append("t%02d" % int(trial_number or 1))
+    return "_".join(parts)
+
+
+def trial_file_name(meta):
+    """Download file name stem: the lab name for Lab view trials, froggy-trial-<id> for the rest."""
+    lab = meta.get("lab") if isinstance(meta, dict) else None
+    if isinstance(lab, dict) and lab.get("name"):
+        return lab["name"]
+    return "froggy-trial-%s" % meta["id"]
+
+
+def lab_trials_file_name(epoch=None):
+    return time.strftime("%Y%m%d-%H%M", time.localtime(time.time() if epoch is None else epoch)) + "_lab-trials.csv"
+
+
+def lab_missing(lab, body):
+    """Labels of required Lab fields that are blank in a validated lab block, plus Target RPM and Ramp time."""
+    miss = [label for k, label in LAB_REQUIRED if lab.get(k) in (None, "")]
+    try:
+        if not float(body.get("rpm", 0)) > 0:
+            miss.append("Target RPM")
+    except (TypeError, ValueError):
+        miss.append("Target RPM")
+    if body.get("accel_s") in (None, ""):
+        miss.append("Ramp time")
+    return miss
+
+
+def lab_pending_entry(m):
+    """The status summary of a lab trial still waiting for SAVE TRIAL, or None."""
+    lab = m.get("lab") if isinstance(m, dict) else None
+    if not isinstance(lab, dict) or lab.get("saved") is not False:
+        return None
+    return {"id": m["id"], "name": lab.get("name"), "outcome": lab.get("outcome"), "notes": lab.get("notes"),
+            "slip_rpm": lab.get("slip_rpm"), "slip_g": lab.get("slip_g"), "slip_t_s": lab.get("slip_t_s"),
+            "trial_number": lab.get("trial_number"), "duration_s": m.get("duration_s"), "stop_cause": m.get("stop_cause")}
+
+
+def lab_trial_number(store, frog_id):
+    """Saved lab trials for this frog ID, plus one."""
+    n = 0
+    for m, _ in store.metas():
+        lab = m.get("lab")
+        if isinstance(lab, dict) and (lab.get("frog_id") or "") == (frog_id or ""):
+            n += 1
+    return n + 1
+
+
+def lab_summary(lab):
+    return {k: lab.get(k) for k in ("name", "species", "frog_id", "trial_number", "slip_rpm", "slip_g", "outcome", "saved")}
+
+
+LAB_CSV_COLUMNS = ["name", "trial_id", "start", "species", "frog_id", "trial_number", "mass_g", "svl_mm", "sex", "operator",
+                   "surface", "temp_c", "humidity_pct", "radius_mm", "notes", "target_rpm", "ramp_s", "dir",
+                   "slip_rpm", "slip_t_s", "slip_g", "slip_source", "outcome", "stop_cause", "duration_s",
+                   "max_rpm_encoder", "saved", "dry_run", "start_local", "slip_force_mN", "video", "video_file",
+                   "video_first_frame_t_s", "video_fps", "slip_video_t_s"] + [
+                   # detector app (2026-12-04): its slip and the MARK SLIP press, kept apart
+                   "auto_slip_t_s", "auto_slip_rpm", "auto_slip_g", "auto_slip_mode", "auto_slip_acted",
+                   "auto_slip_video_t_s", "manual_slip_t_s", "manual_slip_rpm", "detector_connected_fraction"]
+
+
+def lab_rows(store, vdir=None):
+    """One flat row per saved trial that has a lab block, newest first (with the video alignment columns)."""
+    rows = []
+    for m, _ in store.metas():
+        lab = m.get("lab")
+        if not isinstance(lab, dict):
+            continue
+        r = {k: lab.get(k) for k in LAB_CSV_COLUMNS}
+        r.update(trial_id=m["id"], start=m.get("start"), start_epoch=m.get("start_epoch"), target_rpm=m.get("rpm"),
+                 ramp_s=m.get("accel_s"), dir=m.get("dir"), stop_cause=m.get("stop_cause"),
+                 duration_s=m.get("duration_s"), max_rpm_encoder=(m.get("summary") or {}).get("max_rpm_encoder"),
+                 dry_run=m.get("dry_run"), start_local=_local_iso(m.get("start_epoch")), slip_force_mN=slip_force_mn(lab))
+        r.update(video_fields(video_info(vdir, m["id"]) if vdir else None, lab, trial_file_name(m)))
+        r.update(detector_fields(m, r.get("video_first_frame_t_s")))
+        rows.append(r)
+    return rows
+
+
+def detector_fields(m, video_off=None):
+    """Spreadsheet columns for the detector app's slip and the MARK SLIP press of one saved trial."""
+    a = m.get("auto_slip") if isinstance(m.get("auto_slip"), dict) else {}
+    lab = m.get("lab") if isinstance(m.get("lab"), dict) else {}
+    d = m.get("detector") if isinstance(m.get("detector"), dict) else {}
+    man_t = lab.get("manual_slip_t_s")
+    man_r = lab.get("manual_slip_rpm")
+    if man_t is None and lab.get("slip_source") in ("encoder", "commanded"):   # trials from before 2026-12-04
+        man_t, man_r = lab.get("slip_t_s"), lab.get("slip_rpm")
+    t = a.get("t_s")
+    return {"auto_slip_t_s": t, "auto_slip_rpm": a.get("rpm"), "auto_slip_g": a.get("g"),
+            "auto_slip_mode": a.get("mode"), "auto_slip_acted": a.get("acted"),
+            "auto_slip_video_t_s": None if t is None or video_off is None else round(t - video_off, 3),
+            "manual_slip_t_s": man_t, "manual_slip_rpm": man_r,
+            "detector_connected_fraction": d.get("connected_fraction")}
+
+
+def lab_csv(rows):
+    import io
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    w.writerow(LAB_CSV_COLUMNS)
+    for r in rows:
+        w.writerow(["" if r.get(k) is None else r.get(k) for k in LAB_CSV_COLUMNS])
+    return buf.getvalue()
+
+
+def trial_csv(rec, vinfo=None):
+    """One trial as a spreadsheet: a block of '# field' / value rows (two proper CSV columns, so Excel and Numbers put
+    names in column A and values in column B; pandas skips them with comment='#'), then the header row and one row
+    per 100 ms sample. With a video, the info block says how to line it up and every sample gets video_t_s."""
     import io
     m = rec["meta"]
     buf = io.StringIO()
-    buf.write("# froggy trial %s (%s)\n" % (m["id"], m.get("format", TRIAL_FORMAT)))
+    w = csv.writer(buf, lineterminator="\n")
+    w.writerow(["# froggy trial", m["id"], m.get("format", TRIAL_FORMAT)])
+    w.writerow(["# name", trial_file_name(m)])
+    w.writerow(["# start_local", _local_iso(m.get("start_epoch")) or ""])
     for k in ("start", "end", "duration_s", "mode", "rpm", "dir", "accel_s", "hold_s", "decel_s", "stop_cause",
               "dry_run", "hostname", "software", "driver_settings", "cl_verdict", "sample_period_s"):
         v = m.get(k)
-        buf.write("# %s: %s\n" % (k, "" if v is None else v))
+        w.writerow(["# " + k, "" if v is None else v])
     for k, v in (m.get("summary") or {}).items():
-        buf.write("# summary.%s: %s\n" % (k, "" if v is None else v))
+        w.writerow(["# summary." + k, "" if v is None else v])
+    lab = m.get("lab")
+    if isinstance(lab, dict):
+        for k in sorted(lab):
+            w.writerow(["# lab." + k, "" if lab[k] is None else str(lab[k]).replace("\n", " ")])
+        f = slip_force_mn(lab)
+        w.writerow(["# lab.slip_force_mN", "" if f is None else f])
+    a = m.get("auto_slip")
+    if isinstance(a, dict):
+        for k in sorted(a):
+            w.writerow(["# auto_slip." + k, "" if a[k] is None else a[k]])
+    d = m.get("detector")
+    if isinstance(d, dict):
+        for k in sorted(d):
+            v = d[k]
+            w.writerow(["# detector." + k, "" if v is None else (json.dumps(v, separators=(",", ":"))
+                                                               if isinstance(v, (dict, list)) else v)])
+    dt = rec.get("detector_trace")
+    if isinstance(dt, dict):
+        w.writerow(["# detector_trace", "per-frame detector trace stored in the trial JSON (detector_trace.trace)"])
+    vf = video_fields(vinfo, lab if isinstance(lab, dict) else None, trial_file_name(m))
+    off = vf["video_first_frame_t_s"]
+    if vinfo:
+        w.writerow(["# video.file", vf["video_file"]])
+        w.writerow(["# video.first_frame_t_s", "" if off is None else off])
+        w.writerow(["# video.fps", "" if vf["video_fps"] is None else vf["video_fps"]])
+        w.writerow(["# video.rotation_deg", vinfo.get("rotation_deg", "")])
+        if vf["slip_video_t_s"] is not None:
+            w.writerow(["# video.slip_video_t_s", vf["slip_video_t_s"]])
+        w.writerow(["# video.how_to_align", "video time = t_s - first_frame_t_s (column video_t_s)"])
+    else:
+        w.writerow(["# video.file", "none (no video for this trial)"])
+    w.writerow(["# clock", "times come from the motor Pi clock, which has no battery: after a cold start away from "
+                "the network they can be wrong unless the page set the clock from the browser"])
     for e in rec.get("events", []):
-        buf.write("# event: %s\n" % json.dumps(e, separators=(",", ":")))
-    buf.write("# config: %s\n" % json.dumps(m.get("config"), separators=(",", ":"), sort_keys=True))
-    w = csv.writer(buf, lineterminator="\n")
-    w.writerow(m.get("columns") or TRIAL_COLUMNS)
+        det = {k: v for k, v in e.items() if k not in ("t_s", "kind")}
+        w.writerow(["# event", e.get("t_s"), e.get("kind"), json.dumps(det, separators=(",", ":"))])
+    w.writerow(["# config", json.dumps(public_config(m.get("config")), separators=(",", ":"), sort_keys=True)])
+    cols = list(m.get("columns") or TRIAL_COLUMNS)
+    with_video = vinfo is not None and off is not None and "t_s" in cols
+    w.writerow(cols + (["video_t_s"] if with_video else []))
+    ti = cols.index("t_s") if with_video else None
     for r in rec.get("samples", []):
-        w.writerow(["" if v is None else v for v in r])
+        row = ["" if v is None else v for v in r]
+        if with_video:
+            row.append(round(r[ti] - off, 3) if r[ti] is not None else "")
+        w.writerow(row)
     return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Laptop detector app link (app/froggy_detector_app.py). The app finds the frog in the drum camera picture, detects
+# the slip and reports it here. Its heartbeat is only displayed and recorded: losing it never moves or stops the
+# motor. Its slip report (POST /api/lab/slip with source "auto") is handled like STOP: no PIN, no arm token.
+# ---------------------------------------------------------------------------
+DETECTOR_MODES = ("off", "shadow", "active")
+
+
+class DetectorLink:
+    TIMEOUT_S = 3.0              # no heartbeat for this long = "detector not connected"
+
+    def __init__(self, clock=time.monotonic):
+        self.lock = threading.Lock()
+        self.clock = clock
+        self.last = None
+        self.t = None
+
+    def beat(self, body, addr=""):
+        mode = body.get("mode")
+        if mode not in DETECTOR_MODES:
+            raise ValueError("mode must be one of %s" % ", ".join(DETECTOR_MODES))
+        hb = {"mode": mode, "addr": str(addr)[:64]}
+        for k in ("state", "note", "app", "video", "box_source", "trial_id"):
+            v = body.get(k)
+            hb[k] = v[:160] if isinstance(v, str) else (v if isinstance(v, bool) or v is None else str(v)[:160])
+        for k in ("fps", "proc_ms", "disp_px", "thr_px", "score", "video_delay_ms"):
+            v = body.get(k)
+            hb[k] = round(float(v), 3) if isinstance(v, (int, float)) and not isinstance(v, bool) and \
+                math.isfinite(float(v)) else None
+        with self.lock:
+            self.last, self.t = hb, self.clock()
+
+    def snapshot(self):
+        with self.lock:
+            if self.t is None:
+                return {"connected": False, "seen": False}
+            d = dict(self.last)
+            age = self.clock() - self.t
+        d.update(connected=age < self.TIMEOUT_S, seen=True, age_s=round(age, 1))
+        return d
+
+
+def _num_or_none(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    v = float(v)
+    return v if math.isfinite(v) else None
+
+
+def auto_slip_fields(body):
+    """Validated auto slip report from the detector app. ValueError with a readable message."""
+    if body.get("mode") not in ("shadow", "active"):
+        raise ValueError("mode must be shadow or active")
+    if not valid_trial_id(body.get("trial_id")):
+        raise ValueError("trial_id missing or malformed")
+    onset, fire = _num_or_none(body.get("onset_epoch")), _num_or_none(body.get("fire_epoch"))
+    if onset is None or fire is None or not (1.0e9 < onset < 4.1e9) or not (1.0e9 < fire < 4.1e9):
+        raise ValueError("onset_epoch and fire_epoch must be wall-clock seconds from the camera hub")
+    out = {"mode": body["mode"], "trial_id": body["trial_id"], "onset_epoch": onset, "fire_epoch": fire}
+    for k in ("disp_px", "thr_px", "score"):
+        out[k] = _num_or_none(body.get(k))
+    for k in ("onset_frame", "fire_frame"):
+        v = body.get(k)
+        out[k] = int(v) if isinstance(v, int) and not isinstance(v, bool) else None
+    r = body.get("reason")
+    out["reason"] = r[:40] if isinstance(r, str) else None
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1019,8 +1488,11 @@ class Controller:
         self.trial = None            # Trial while a run is active (rest to rest)
         self.trials = TrialStore.from_config(cfg)
         self.last_trial_id = None
+        self._lab_pending = None
+        self._lab_pending_known = False     # first status() reads the newest saved lab trial once
         self._next_sample_t = 0.0
         self._trial_mode = None      # set by _start_cltest so the trial opens as "cl-test"
+        self.detector = DetectorLink()
         self._setup()
         self._estop_level = self.estop_open()
         self._read_driver()
@@ -1212,6 +1684,7 @@ class Controller:
         st = self.cl_snapshot()
         if self.trial is not None:
             self.trial.add_sample(self, t, st)
+            self.trial.note_detector(t - self.trial.t0, self.detector.snapshot())
         if self.cl is not None:
             self.cl.add_row(t, st)
 
@@ -1227,12 +1700,15 @@ class Controller:
         if tr is None:
             return None
         rec = tr.close(self, cause, verdict)
-        self.last_trial_id = tr.id
+        if isinstance(rec["meta"].get("lab"), dict):
+            self._lab_pending, self._lab_pending_known = lab_pending_entry(rec["meta"]), True
         try:
             path = self.trials.save(rec)
         except Exception as e:
             self.out("trial %s not saved: %s" % (tr.id, e))
             return None
+        finally:
+            self.last_trial_id = tr.id      # after the write: a page that lists trials on this change finds the file
         self.out("trial %s saved: %s, %s, %.1f s, %d samples (%s)" % (
             tr.id, rec["meta"]["mode"], rec["meta"]["stop_cause"], rec["meta"]["duration_s"] or 0,
             len(rec["samples"]), path))
@@ -1365,15 +1841,59 @@ class Controller:
             "follow_err_deg": None if math.isnan(self._follow_deg) else round(self._follow_deg, 1),
             "cl_running": self.cl is not None, "cl_verdict": self.cl_verdict,
             "trial_id": None if self.trial is None else self.trial.id, "last_trial_id": self.last_trial_id,
+            "trial_lab": self._trial_lab(), "lab_pending": self.lab_pending(),
+            "detector": self.detector_status(),
             "host": _hostname(), "enc_ppr": self.cfg["driver"]["enc_ppr"], "pins": dict(self.p),
             # true only when the ui server holds a Camera whose capture has not failed (dry run and camera = false: None)
             "camera": bool(getattr(self, "camera", None) is not None and not getattr(self.camera, "error", "")),
+            # drum camera relay on the viewing Mac (ui --camera-url); the page shows it in the Camera group
+            "camera_url": getattr(self, "camera_url", "") or None,
             "limits": "max %d rpm, accel up to %d rpm/s, e-stop decel %.2f s, 1/%d step (%.0f Hz at max)" % (
                 self.cfg["max_rpm"], self.cfg["max_accel_rpm_per_s"], self.cfg["emergency_decel_s"],
                 self.cfg["microstep"], rpm_to_hz(self.cfg, self.cfg["max_rpm"])),
         }
 
-    def _start_ramp(self, rpm, accel_s, hold_s, decel_s, direction="cw", continuous=False):
+    def detector_status(self):
+        """Detector app link for the page: connected or not, its mode, and what happened in the running trial."""
+        d = self.detector.snapshot()
+        tr = self.trial
+        if tr is not None:
+            d["lost_in_trial"] = bool(tr.det["disconnects"]) and not d.get("connected")
+            with tr.lock:
+                a = tr.meta.get("auto_slip")
+                d["auto_slip"] = dict(a) if isinstance(a, dict) else None
+        return d
+
+    def lab_pending(self):
+        """The newest lab trial if it still waits for its outcome (SAVE TRIAL), else None. Survives a restart."""
+        if not self._lab_pending_known:
+            pend = None
+            try:
+                for m, _ in self.trials.metas():
+                    if isinstance(m.get("lab"), dict):
+                        pend = lab_pending_entry(m)
+                        break
+            except Exception:
+                pend = None
+            self._lab_pending, self._lab_pending_known = pend, True
+        return self._lab_pending
+
+    def lab_saved(self, tid, lab):
+        """SAVE TRIAL or a correction reached the file: refresh the pending summary."""
+        p = self.lab_pending()
+        if p is not None and p["id"] == tid:
+            m = {"id": tid, "lab": lab, "duration_s": p.get("duration_s"), "stop_cause": p.get("stop_cause")}
+            self._lab_pending = lab_pending_entry(m)
+
+    def _trial_lab(self):
+        tr = self.trial
+        if tr is None:
+            return None
+        with tr.lock:
+            lab = tr.meta.get("lab")
+            return dict(lab) if isinstance(lab, dict) else None
+
+    def _start_ramp(self, rpm, accel_s, hold_s, decel_s, direction="cw", continuous=False, lab=None):
         if self.locked:
             raise RuntimeError("server is --locked: ramps are refused")
         if not all(math.isfinite(v) and v >= 0 for v in (rpm, accel_s, hold_s, decel_s)):
@@ -1402,7 +1922,7 @@ class Controller:
             if not self.enabled:
                 self._ena(True)
                 self.sleep(self.cfg["ena_settle_s"])
-            cw = self.cfg["dir_cw_level"]
+            cw = self.cfg["dir_cw_level"]          # GPIO level on DIR for "cw" (motor.toml)
             self.pi.write(self.p["dir"], cw if direction == "cw" else 1 - cw)
             self.peak_rpm = 0.0
             self.total_steps = 0.0
@@ -1429,13 +1949,20 @@ class Controller:
         if self.trial is None:
             self.trial = Trial(self, mode, rpm, accel_s, hold_s, decel_s, direction, continuous)
             self._next_sample_t = self.t()
+            if lab is not None:
+                with self.trial.lock:
+                    lab = dict(lab)
+                    lab["saved"] = False         # SAVE TRIAL (outcome chosen) sets it; until then the Lab flow waits
+                    lab["name"] = lab_name(self.trial.epoch0, lab.get("species"), lab.get("frog_id"),
+                                           lab.get("trial_number"))
+                    self.trial.meta["lab"] = lab
         else:
             self.trial.event(self, "apply", mode=mode, rpm=rpm, accel_s=accel_s,
                              hold_s=None if continuous else hold_s, decel_s=None if continuous else decel_s)
         self.disable_at_rest = True     # every run ends with ENA back at the disabled level (was False: the UI left it enabled)
         self.hold_window = None
 
-    def _set_speed(self, rpm, accel_s=3.0, direction="cw"):
+    def _set_speed(self, rpm, accel_s=3.0, direction="cw", lab=None):
         if not math.isfinite(rpm) or not math.isfinite(accel_s) or rpm < 0 or accel_s < 0:
             raise ValueError("speed and change time must be finite, nonnegative numbers")
         if rpm == 0:
@@ -1444,16 +1971,16 @@ class Controller:
             duration = max(accel_s, self.rpm_cmd / self.cfg["max_accel_rpm_per_s"])
             self._start_decel(duration, "decel")
         else:
-            self._start_ramp(rpm, accel_s, 0, 0, direction, continuous=True)
+            self._start_ramp(rpm, accel_s, 0, 0, direction, continuous=True, lab=lab)
 
-    def _start_cltest(self, rpm, accel_s, hold_s, decel_s, direction="cw", path=None):
+    def _start_cltest(self, rpm, accel_s, hold_s, decel_s, direction="cw", path=None, lab=None):
         """Ramp with a 100 ms closed-loop log and a verdict at the end (CLI cl-test and the UI tile)."""
         if self.rpm_cmd > 0.01 or self.profile is not None:
             raise RuntimeError("cl-test starts from rest: stop first")
         path = path or os.path.join(self.cl_dir, "cl-test-%drpm-%s.csv" % (round(rpm), time.strftime("%Y%m%d-%H%M%S")))
         self._trial_mode = "cl-test"
         try:
-            self._start_ramp(rpm, accel_s, hold_s, decel_s, direction)
+            self._start_ramp(rpm, accel_s, hold_s, decel_s, direction, lab=lab)
         finally:
             self._trial_mode = None
         self.cl = ClTest(self, rpm, path)
@@ -1488,6 +2015,12 @@ class Controller:
                     self._start_cltest(**kw)
                 elif kind == "speed":
                     self._set_speed(**kw)
+                elif kind == "slip":
+                    self._mark_slip(**kw)
+                elif kind == "autoslip":
+                    self._auto_slip(**kw)
+                elif kind == "lab":
+                    self._set_lab(**kw)
                 elif kind == "stop":
                     self.last_stop_reason = "Stop requested from the controls."
                     self._trial_event("stop", cause="stop", source="controls")
@@ -1514,6 +2047,122 @@ class Controller:
                     done(str(e))
                 else:
                     raise
+
+    def _mark_slip(self, out=None):
+        """Lab MARK SLIP: record the speed and time now, write a slip event, then the normal STOP deceleration.
+        Works in every detector mode. When the detector already stopped the run (active mode), the press is still
+        stored (manual_slip_*) beside the automatic one, and the deceleration already under way goes on."""
+        tr = self.trial
+        if tr is None or self.rpm_cmd <= 0.01:
+            raise RuntimeError("the motor is not moving: nothing to mark")
+        lab = tr.meta.get("lab")
+        if isinstance(lab, dict) and (lab.get("manual_slip_rpm") is not None or
+                                      (lab.get("slip_rpm") is not None and lab.get("slip_source") != "auto")):
+            raise RuntimeError("slip already marked for this trial")
+        enc = self._rpm_enc
+        rpm, source = (enc, "encoder") if not math.isnan(enc) else (self.rpm_cmd, "commanded")
+        rpm = round(float(rpm), 2)
+        t_s = tr.rel(self)
+        with tr.lock:
+            if not isinstance(tr.meta.get("lab"), dict):
+                tr.meta["lab"] = lab_fields({})
+                tr.meta["lab"].update(trial_number=1, name=lab_name(tr.epoch0, "", "", 1))
+            lab = tr.meta["lab"]
+            g = lab_g(rpm, lab.get("radius_mm") if lab.get("radius_mm") is not None else LAB_RADIUS_MM)
+            auto_first = lab.get("slip_source") == "auto" and lab.get("slip_rpm") is not None
+            lab.update(manual_slip_rpm=rpm, manual_slip_t_s=t_s, manual_slip_g=g, manual_slip_source=source)
+            if not auto_first:
+                lab.update(slip_rpm=rpm, slip_t_s=t_s, slip_g=g, slip_source=source, outcome="slipped")
+        tr.event(self, "slip", rpm=rpm, source=source, g=g, rpm_cmd=round(self.rpm_cmd, 2), manual=True)
+        if out is not None:
+            out.update(slip_rpm=rpm, slip_t_s=t_s, slip_g=g, slip_source=source, trial_id=tr.id, after_auto=auto_first)
+        if auto_first and self.phase in ("stopping", "decel", "estop"):
+            return                                    # the detector's deceleration is already running
+        self.last_stop_reason = "Slip marked in the Lab view: normal deceleration."
+        self._trial_event("stop", cause="stop", source="slip")
+        self._start_decel(self.cfg["stop_decel_s"], "stopping")
+
+    def _rpm_at(self, tr, t_rel):
+        """Drum speed at trial time t_rel from the 100 ms sample history (encoder when it was measured, else the
+        commanded speed), interpolated; the newest stretch up to now uses the live values. (rpm, source)."""
+        ie, ic = TRIAL_COLUMNS.index("rpm_encoder"), TRIAL_COLUMNS.index("rpm_cmd")
+        with tr.lock:
+            pts = [(r[0], r[ie], r[ic]) for r in tr.samples]
+        enc_now = None if math.isnan(self._rpm_enc) else self._rpm_enc
+        pts.append((tr.rel(self), enc_now, self.rpm_cmd))
+        pts.sort(key=lambda p: p[0])
+        if t_rel <= pts[0][0]:
+            a = b = pts[0]
+        elif t_rel >= pts[-1][0]:
+            a = b = pts[-1]
+        else:
+            k = next(i for i in range(1, len(pts)) if pts[i][0] >= t_rel)
+            a, b = pts[k - 1], pts[k]
+        f = 0.0 if b[0] == a[0] else (t_rel - a[0]) / (b[0] - a[0])
+        hist = len(pts) > 1 and t_rel < pts[-1][0]
+        if a[1] is not None and b[1] is not None:
+            return round(a[1] + f * (b[1] - a[1]), 2), "encoder at the slip frame" + (" (sample history)" if hist else "")
+        return round(a[2] + f * (b[2] - a[2]), 2), "commanded at the slip frame" + (" (sample history)" if hist else "")
+
+    def _auto_slip(self, info, out=None):
+        """The detector app saw the slip. Recorded in every mode; in active mode, and only while the trial is
+        accelerating or holding, it also starts the normal STOP deceleration (source "auto"). The slip time is the
+        camera frame where the movement began (hub clock = this Pi's clock), so the slip speed is looked up at that
+        moment from the sample history, not at the moment the report arrived."""
+        tr = self.trial
+        if tr is None or tr.id != info["trial_id"]:
+            raise RuntimeError("that trial is not running")
+        with tr.lock:
+            if isinstance(tr.meta.get("auto_slip"), dict):
+                raise RuntimeError("auto slip already recorded for this trial")
+        now_rel = tr.rel(self)
+        onset = min(max(info["onset_epoch"] - tr.epoch0, 0.0), now_rel)
+        fire = min(max(info["fire_epoch"] - tr.epoch0, 0.0), now_rel)
+        rpm, src = self._rpm_at(tr, onset)
+        phase = self.phase
+        can_act = phase in ("accel", "hold") and self.rpm_cmd > 0.01
+        acted = info["mode"] == "active" and can_act
+        with tr.lock:
+            lab = tr.meta.get("lab")
+            radius = lab.get("radius_mm") if isinstance(lab, dict) and lab.get("radius_mm") is not None else LAB_RADIUS_MM
+            g = lab_g(rpm, radius)
+            rec = {"t_s": round(onset, 3), "fire_t_s": round(fire, 3), "arrived_t_s": round(now_rel, 3),
+                   "delay_s": round(now_rel - fire, 3), "rpm": rpm, "rpm_source": src, "g": g,
+                   "mode": info["mode"], "acted": acted, "phase": phase, "reason": info.get("reason"),
+                   "disp_px": info.get("disp_px"), "thr_px": info.get("thr_px"), "score": info.get("score"),
+                   "onset_frame": info.get("onset_frame"), "fire_frame": info.get("fire_frame")}
+            tr.meta["auto_slip"] = rec
+            if isinstance(lab, dict):
+                lab.update(auto_slip_t_s=rec["t_s"], auto_slip_rpm=rpm, auto_slip_g=g, auto_slip_mode=info["mode"],
+                           auto_slip_acted=acted)
+                if acted and lab.get("slip_rpm") is None:
+                    lab.update(slip_rpm=rpm, slip_t_s=rec["t_s"], slip_g=g, slip_source="auto", outcome="slipped")
+        tr.event(self, "auto_slip", rpm=rpm, g=g, mode=info["mode"], acted=acted, phase=phase, slip_t_s=rec["t_s"],
+                 delay_s=rec["delay_s"])
+        self.out("auto slip (%s) at %.2f s, %.1f rpm (%s), %s" % (
+            info["mode"], onset, rpm, src, "deceleration started" if acted else "motor not stopped"))
+        if out is not None:
+            out.update(auto_slip=dict(rec), trial_id=tr.id)
+        if acted:
+            self.last_stop_reason = "Slip detected automatically (detector app, active mode): normal deceleration."
+            self._trial_event("stop", cause="stop", source="auto slip")
+            self._start_decel(self.cfg["stop_decel_s"], "stopping")
+
+    def _set_lab(self, fields, trial_number=None, out=None):
+        """Merge validated subject and conditions fields into the open trial's lab block."""
+        tr = self.trial
+        if tr is None:
+            raise RuntimeError("no trial is running")
+        with tr.lock:
+            lab = tr.meta.get("lab")
+            if not isinstance(lab, dict):
+                lab = tr.meta["lab"] = lab_fields({})
+            lab.update(fields)
+            if trial_number is not None:
+                lab["trial_number"] = trial_number
+            lab["name"] = lab_name(tr.epoch0, lab.get("species"), lab.get("frog_id"), lab.get("trial_number"))
+            if out is not None:
+                out.update(lab=dict(lab), trial_id=tr.id)
 
     def _trigger_estop(self, why):
         self.last_stop_reason = ("Emergency stop requested by software (UI or command)." if why == "software"
@@ -1676,11 +2325,42 @@ class Camera:
         self.proc = None
         self.clients = 0
         self.error = ""
+        self.frame_t = 0.0                 # monotonic time the newest frame arrived
+        self.sent = collections.deque()    # (monotonic t, seq) of each distinct frame written out to a viewer
+        self.sent_seq = 0
+
+    FPS_WINDOW_S = 2.0
+
+    def mark_sent(self, seq, now=None):
+        """A viewer's write of frame `seq` finished. Counted once per frame however many viewers there are."""
+        now = time.monotonic() if now is None else now
+        with self.cond:
+            if seq <= self.sent_seq:
+                return
+            self.sent_seq = seq
+            self.sent.append((now, seq))
+            while self.sent and now - self.sent[0][0] > self.FPS_WINDOW_S:
+                self.sent.popleft()
+
+    def stats(self, now=None):
+        """Frames actually delivered per second over the last FPS_WINDOW_S (0 when nothing went out for 1 s),
+        and the age of the newest frame from the camera (None before the first)."""
+        now = time.monotonic() if now is None else now
+        with self.cond:
+            while self.sent and now - self.sent[0][0] > self.FPS_WINDOW_S:
+                self.sent.popleft()
+            n = len(self.sent)
+            fresh = n > 0 and now - self.sent[-1][0] <= 1.0
+            age = round(now - self.frame_t, 3) if self.frame_t else None
+        return {"fps": round(n / self.FPS_WINDOW_S, 1) if fresh else 0.0, "frame_age_s": age, "viewers": self.clients}
 
     def _reader(self, proc):
         buf = b""
+        # read1: return what the pipe has now, so each frame is published as it lands (read(n) waits for n bytes
+        # and, with frames under 64 KB, would batch two and drop one: half rate and a frame of extra delay)
+        read = getattr(proc.stdout, "read1", proc.stdout.read)
         while True:
-            chunk = proc.stdout.read(65536)
+            chunk = read(65536)
             if not chunk:
                 break
             buf += chunk
@@ -1694,6 +2374,7 @@ class Camera:
                 with self.cond:
                     self.frame = buf[a:b + 2]
                     self.seq += 1
+                    self.frame_t = time.monotonic()
                     self.cond.notify_all()
                 buf = buf[b + 2:]
         with self.cond:
@@ -1726,6 +2407,7 @@ class Camera:
                         return
                     last, fr = self.seq, self.frame
                 yield fr
+                self.mark_sent(last)           # resumed: the write of that frame finished
         finally:
             self.clients -= 1
             if self.clients <= 0:
@@ -1737,6 +2419,885 @@ class Camera:
         with self.cond:
             if self.clients <= 0 and self.proc is not None:
                 self.proc.terminate()
+
+
+ROTATE_VF = {0: None, 90: "transpose=1", 180: "hflip,vflip", 270: "transpose=2"}
+
+
+class RelayCamera(Camera):
+    """Mac side drum camera relay: one always-on ffmpeg reads froggy-zero's raw H.264 over TCP, rotates it and
+    re-encodes to MJPEG frames for any number of viewers (the Zero takes one reader; transcoding stays off the Pis).
+    Reconnects by itself and moves to the next source when a connection yields no frame. A viewer's stream
+    stays open across camera drop-outs and resumes when frames come back.
+    Latency (2026-12-02): over Tailscale the Zero's userspace WireGuard cannot keep up with 30 fps, so a held
+    connection fell about 200 ms further behind every minute; over the campus LAN a held connection matched a fresh
+    one. So the LAN address is the first source, and a fallback source is dropped after FALLBACK_HOLD_S to clear
+    any backlog and to retry the first one."""
+    FIRST_FRAME_S = 10.0       # a new viewer with no frame yet gets 503 after this, so the page shows "no stream"
+    RETRY_S = 1.0
+    FALLBACK_HOLD_S = 60.0
+
+    def __init__(self, sources, rotate=180, quality=5, ffmpeg=None):
+        super().__init__("")
+        if rotate not in ROTATE_VF:
+            raise ValueError("rotate must be one of %s" % sorted(ROTATE_VF))
+        self.sources = [s for s in sources if s]
+        if not self.sources:
+            raise ValueError("no drum camera source")
+        self.rotate, self.quality = rotate, quality
+        import shutil
+        self.ffmpeg = ffmpeg or shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+        self.src_i = 0
+        self.stop_ev = threading.Event()
+        self.thread = None
+        self.boot = "%.3f" % time.time()   # /info: a page sees a new relay and reconnects its img
+
+    def argv(self, src):
+        vf = ROTATE_VF[self.rotate]
+        return ([self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+                 "-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "32768", "-analyzeduration", "0",
+                 "-rw_timeout", "8000000", "-f", "h264", "-i", src, "-an"]
+                + (["-vf", vf] if vf else [])
+                + ["-c:v", "mjpeg", "-q:v", str(self.quality), "-f", "mjpeg", "pipe:1"])
+
+    def start(self, log=print):
+        def run():
+            while not self.stop_ev.is_set():
+                src = self.sources[self.src_i]
+                seq0 = self.seq
+                try:
+                    proc = subprocess.Popen(self.argv(src), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                            stdin=subprocess.DEVNULL)
+                except OSError as e:
+                    self.error = str(e)
+                    log("drum camera relay: cannot run ffmpeg: %s" % e)
+                    return
+                with self.cond:
+                    self.proc = proc
+                log("drum camera relay: reading %s" % src)
+                hold = None
+                if self.src_i != 0:                # fallback: cap it so a backlog cannot grow, then retry the first
+                    hold = threading.Timer(self.FALLBACK_HOLD_S, proc.terminate)
+                    hold.daemon = True
+                    hold.start()
+                self._reader(proc)                 # until ffmpeg exits (camera gone, hold time, or stop())
+                if hold is not None:
+                    hold.cancel()
+                try:
+                    proc.wait(5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                if self.seq == seq0:               # nothing from this source: try the next one
+                    self.src_i = (self.src_i + 1) % len(self.sources)
+                elif self.src_i != 0:              # a fallback that worked: still go back to the first source
+                    self.src_i = 0
+                if not self.stop_ev.is_set():
+                    log("drum camera relay: %s ended, reconnecting" % src)
+                    self.stop_ev.wait(self.RETRY_S)
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_ev.set()
+        with self.cond:
+            proc = self.proc
+            self.cond.notify_all()
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    def frames(self):
+        self.clients += 1
+        last = -1
+        try:
+            with self.cond:
+                if not self.cond.wait_for(lambda: self.frame is not None or self.stop_ev.is_set(),
+                                          timeout=self.FIRST_FRAME_S) or self.frame is None:
+                    return
+            while not self.stop_ev.is_set():
+                with self.cond:
+                    # camera paused: keep the viewer's stream open, resending the last frame every 5 s so a
+                    # closed page is noticed (the write fails) and its thread ends
+                    fresh = self.cond.wait_for(lambda: self.seq != last or self.stop_ev.is_set(), timeout=5.0)
+                    if self.stop_ev.is_set():
+                        return
+                    if fresh:
+                        last = self.seq
+                    fr = self.frame
+                yield fr
+                if fresh:
+                    self.mark_sent(last)       # resumed: the write finished (a 5 s keep-alive resend is not counted)
+        finally:
+            self.clients -= 1
+
+
+# ---------------------------------------------------------------------------
+# Camera hub (motor Pi): one reader of the Zero's raw H.264 feeds the page picture and the per-trial recorder.
+# ---------------------------------------------------------------------------
+def split_nals(buf):
+    """Annex-B bytes -> (complete NAL units each with its start code, the unfinished rest). A NAL ends where the next
+    start code begins, so the last one waits for more bytes. Bytes before the first start code are dropped."""
+    starts = []
+    i = buf.find(b"\x00\x00\x01")
+    while i >= 0:
+        starts.append(i - 1 if i > 0 and buf[i - 1] == 0 else i)
+        i = buf.find(b"\x00\x00\x01", i + 3)
+    if not starts:
+        return [], bytes(buf[-3:])
+    nals = [bytes(buf[starts[k]:starts[k + 1]]) for k in range(len(starts) - 1)]
+    return nals, bytes(buf[starts[-1]:])
+
+
+def nal_type(nal):
+    """(nal_unit_type, starts a new picture) for one NAL with its start code."""
+    k = 4 if nal[:4] == b"\x00\x00\x00\x01" else 3
+    if len(nal) <= k:
+        return -1, False
+    t = nal[k] & 0x1F
+    # a slice whose first_mb_in_slice is 0 (ue(v) "1" bit) starts a picture; the Zero sends one slice per frame
+    return t, t in (1, 5) and len(nal) > k + 1 and bool(nal[k + 1] & 0x80)
+
+
+def _tailscale_host(src):
+    m = re.match(r"^tcp://(\d+)\.(\d+)\.\d+\.\d+:", src)
+    return bool(m) and int(m.group(1)) == 100 and 64 <= int(m.group(2)) <= 127
+
+
+def video_paths(vdir, tid):
+    base = os.path.join(vdir, tid)
+    return {"raw": base + ".h264", "mp4": base + ".mp4", "part": base + ".mp4.part", "meta": base + ".video.json"}
+
+
+def video_info(vdir, tid):
+    """The sidecar of a finished trial video (plus its size), or None when the trial has no playable video."""
+    if not valid_trial_id(tid):
+        return None
+    p = video_paths(vdir, tid)
+    if not os.path.isfile(p["mp4"]):
+        return None
+    info = {}
+    try:
+        with open(p["meta"]) as f:
+            info = json.load(f)
+    except (OSError, ValueError):
+        info = {}
+    info["bytes"] = os.path.getsize(p["mp4"])
+    return info
+
+
+def id_epoch(tid):
+    """Trial id (UTC to the millisecond) -> epoch seconds."""
+    import calendar
+    t = time.strptime(tid[:15], "%Y%m%dT%H%M%S")
+    return calendar.timegm(t) + int(tid[16:19]) / 1000.0
+
+
+class VideoStore:
+    """trials/video/<trial id>.mp4 plus <id>.video.json. Oldest deleted first past video_keep or video_max_mb, and a
+    video whose trial record is gone is deleted with it. Only exact file paths built from valid trial ids are removed."""
+
+    def __init__(self, vdir, keep=300, max_mb=8000.0, min_free_mb=1500.0, trials_dir=None):
+        self.dir, self.keep, self.max_mb, self.min_free_mb = vdir, int(keep), float(max_mb), float(min_free_mb)
+        self.trials_dir = trials_dir
+
+    @classmethod
+    def from_config(cls, cfg, trials_dir):
+        return cls(os.path.join(trials_dir, "video"), cfg.get("video_keep", 300), cfg.get("video_max_mb", 8000),
+                   cfg.get("video_min_free_mb", 1500), trials_dir)
+
+    def ids(self):
+        try:
+            names = os.listdir(self.dir)
+        except OSError:
+            return []
+        return sorted(n[:-4] for n in names if n.endswith(".mp4") and valid_trial_id(n[:-4]))
+
+    def used_bytes(self):
+        tot = 0
+        for tid in self.ids():
+            try:
+                tot += os.path.getsize(video_paths(self.dir, tid)["mp4"])
+            except OSError:
+                pass
+        return tot
+
+    def free_bytes(self):
+        import shutil
+        try:
+            os.makedirs(self.dir, exist_ok=True)
+            return shutil.disk_usage(self.dir).free
+        except OSError:
+            return 0
+
+    def room_bytes(self):
+        """Bytes recording may still use: under the free-space floor and under video_max_mb."""
+        return max(0, min(self.free_bytes() - self.min_free_mb * 1e6, self.max_mb * 1e6 - self.used_bytes()))
+
+    def remove(self, tid):
+        p = video_paths(self.dir, tid)
+        for k in ("mp4", "meta", "raw", "part"):
+            try:
+                os.remove(p[k])
+            except OSError:
+                pass
+
+    def prune(self):
+        removed = []
+        ids = self.ids()
+        if self.trials_dir:
+            for tid in list(ids):
+                if not os.path.exists(os.path.join(self.trials_dir, tid + ".json.gz")) and \
+                        time.time() - id_epoch(tid) > 600:     # its trial was pruned (not one still being saved)
+                    self.remove(tid)
+                    ids.remove(tid)
+                    removed.append(tid)
+        sizes = {}
+        for tid in ids:
+            try:
+                sizes[tid] = os.path.getsize(video_paths(self.dir, tid)["mp4"])
+            except OSError:
+                sizes[tid] = 0
+        total = sum(sizes.values())
+        while ids and (len(ids) > self.keep or total > self.max_mb * 1e6):
+            tid = ids.pop(0)
+            self.remove(tid)
+            total -= sizes[tid]
+            removed.append(tid)
+        return removed
+
+
+def remux_video(raw, mp4, fps, rotate=180, ffmpeg=None, timeout=300):
+    """Raw H.264 -> MP4 by stream copy (no re-encode); the picture is mounted upside down, so the file carries a
+    display matrix that players apply (pixels untouched). Written to .part, then renamed. True on success."""
+    import shutil
+    ff = ffmpeg or shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    part = mp4 + ".part"
+    # input -r (not -framerate): the Zero's SPS says 30 fps but it really sends about 32.3, and only -r overrides the
+    # stream's own timing; otherwise a 60 s trial drifts about 5 s against the data
+    argv = [ff, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-r", "%.3f" % fps]
+    if rotate:
+        argv += ["-display_rotation", str(int(rotate))]
+    argv += ["-f", "h264", "-i", raw, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", part]
+    try:
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                           timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if r.returncode != 0 or not os.path.isfile(part) or os.path.getsize(part) < 100:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        return False
+    os.replace(part, mp4)
+    return True
+
+
+class TrialRecorder:
+    """One trial's video: raw Annex-B appended as it arrives (an unclean stop leaves a playable .h264 that the hub
+    remuxes on its next start). The hub's reader thread calls write(); everything else is under the hub lock."""
+
+    def __init__(self, vstore, tid, fps):
+        self.vstore, self.tid, self.fps = vstore, tid, fps
+        self.paths = video_paths(vstore.dir, tid)
+        os.makedirs(vstore.dir, exist_ok=True)
+        self.f = open(self.paths["raw"], "wb")
+        self.frames = 0
+        self.bytes = 0
+        self.first_epoch = None       # wall time the first recorded frame reached the hub
+        self.last_epoch = None
+        self.synced = False           # writes start at a keyframe (SPS)
+        self.stop_at = None           # monotonic: post-roll end
+        self.note = ""
+        self.source = ""
+        self.room = None              # bytes this recording may use (free-space floor and video_max_mb)
+
+    def write(self, nal, new_frame, epoch, is_sps):
+        if not self.synced:
+            if not is_sps:
+                return
+            self.synced = True
+        self.f.write(nal)
+        self.bytes += len(nal)
+        if new_frame:
+            self.frames += 1
+            if self.first_epoch is None:
+                self.first_epoch = epoch
+            self.last_epoch = epoch
+
+    def close(self, reason, rotate=180, ffmpeg=None, hub_rate=None):
+        """Close the raw file, write the sidecar, remux to MP4 (blocking; call from a worker thread)."""
+        try:
+            self.f.close()
+        except OSError:
+            pass
+        start = id_epoch(self.tid)
+        meas = None
+        if self.frames > 1 and self.last_epoch and self.first_epoch and self.last_epoch > self.first_epoch:
+            meas = (self.frames - 1) / (self.last_epoch - self.first_epoch)
+        # timebase: the rate the camera really delivered (TCP loses nothing, so frames/elapsed is the true rate);
+        # a long recording measures it itself, a short one uses the hub's running estimate, else the nominal rate
+        if meas is not None and self.frames >= 150 and 10.0 <= meas <= 90.0:
+            fps, fps_src = meas, "measured over this recording"
+        elif hub_rate:
+            fps, fps_src = hub_rate, "camera hub running estimate"
+        else:
+            fps, fps_src = self.fps, "nominal (no measurement yet)"
+        fps = round(fps, 3)
+        info = {"trial_id": self.tid, "file": self.tid + ".mp4", "rotation_deg": rotate,
+                "first_frame_epoch": None if self.first_epoch is None else round(self.first_epoch, 3),
+                "video_offset_s": None if self.first_epoch is None else round(self.first_epoch - start, 3),
+                "frames": self.frames, "fps": fps, "fps_source": fps_src,
+                "measured_fps": None if meas is None else round(meas, 2),
+                "duration_s": round(self.frames / fps, 3) if fps else None, "raw_bytes": self.bytes,
+                "stopped": reason, "note": self.note, "source": self.source,
+                "codec": "h264 (stream copy from the camera Pi, no re-encode)"}
+        if self.frames == 0:
+            for k in ("raw",):
+                try:
+                    os.remove(self.paths[k])
+                except OSError:
+                    pass
+            return None
+        with open(self.paths["meta"] + ".tmp", "w") as f:
+            json.dump(info, f)
+        os.replace(self.paths["meta"] + ".tmp", self.paths["meta"])
+        if remux_video(self.paths["raw"], self.paths["mp4"], fps, rotate, ffmpeg):
+            try:
+                os.remove(self.paths["raw"])
+            except OSError:
+                pass
+        return info
+
+
+FRG_HEAD = struct.Struct("<4sIdQB")    # /stream.h264 packet: magic, payload length, hub wall clock, frame number, flags
+
+
+class H264Sub:
+    """One /stream.h264 client: a bounded queue of pictures. A slow client loses whole keyframe groups (it resyncs
+    at the next keyframe), never single pictures, so its decoder never sees a broken reference chain."""
+
+    def __init__(self, maxlen=90):
+        import queue
+        self.q = queue.Queue(maxsize=maxlen)
+        self.need_key = True
+        self.dropped = 0
+
+    def offer(self, pkt):
+        if self.need_key and not pkt[3] & 1:
+            return
+        try:
+            self.q.put_nowait(pkt)
+            self.need_key = False
+        except Exception:
+            self.need_key = True
+            self.dropped += 1
+
+    def get(self, timeout=2.0):
+        import queue
+        try:
+            return self.q.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+
+def frg_packet(payload, epoch, seq, flags):
+    return FRG_HEAD.pack(b"FRGP", len(payload), float(epoch), int(seq), int(flags)) + payload
+
+
+def serve_h264(h, camera):
+    """GET /stream.h264 on the camera hub: framed raw H.264 pictures until the client goes away."""
+    sub = camera.h264_subscribe()
+    try:
+        import socket
+        h.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except (OSError, AttributeError):
+        pass
+    try:
+        h.send_response(200)
+        h.send_header("Content-Type", "application/x-froggy-h264")
+        h.send_header("Cache-Control", "no-store")
+        h.end_headers()
+        while not camera.stop_ev.is_set():
+            pkt = sub.get(2.0)
+            if pkt is None:                       # camera silent: a keep-alive notices a closed app
+                h.wfile.write(frg_packet(b"", time.time(), 0, 4))
+                continue
+            h.wfile.write(frg_packet(*pkt))
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        pass
+    finally:
+        camera.h264_unsubscribe(sub)
+
+
+class HubCamera(RelayCamera):
+    """Motor Pi camera hub. One TCP reader of the Zero's raw H.264 (sources tried in order, forever, with backoff).
+    Each NAL goes to: a ring of the last few keyframe groups (pre-roll), the open trial recorder (stream copy), and,
+    only while someone watches, an ffmpeg that turns it into upright MJPEG for the page. The recorder follows the
+    motor program's /api/status: a trial id opens a recording, its end closes it after the post-roll."""
+    LINGER_S = 15.0            # decoder keeps running this long after the last viewer leaves
+    CONNECT_S = 3.0
+    READ_S = 5.0
+    TAILSCALE_HOLD_S = 60.0
+
+    def __init__(self, sources, rotate=180, quality=5, ffmpeg=None, fps=30, vstore=None, status_url=None,
+                 preroll_s=2.0, postroll_s=2.0, log=print):
+        super().__init__(sources, rotate, quality, ffmpeg)
+        self.fps_nominal = float(fps)
+        self.vstore, self.status_url = vstore, status_url
+        self.preroll_s, self.postroll_s = float(preroll_s), float(postroll_s)
+        self.log = log
+        self.hub_lock = threading.RLock()
+        self.gops = collections.deque()          # [wall t, monotonic t, [nals], frames]
+        self.in_times = collections.deque()      # monotonic arrival of each frame, last 2 s
+        self.bytes_win = collections.deque()     # (monotonic t, bytes) last 10 s
+        self.connected = False
+        self.source = ""
+        self.last_frame_mono = 0.0
+        self.dec = None                          # decoder Popen
+        self.dec_q = None
+        self.dec_sync = False
+        self.dec_last_viewer = 0.0
+        self.rec = None
+        self.rec_note = ""                       # shown on the page when a recording could not start or stopped early
+        self.last_video = None
+        self.trial_seen = None
+        self.closing = []
+        self.rate_win = collections.deque()      # (monotonic t, frames in) once a second, last 120 s
+        self.h264_subs = []                      # H264Sub per /stream.h264 client (the laptop detector app)
+        self._pic = []                           # NAL units of the picture being assembled for the relay
+
+    def rate_est(self):
+        """Frames per second the camera really delivers, over up to the last 120 s (None before 10 s of data).
+        The Zero's sensor runs a little faster than its nominal 30 fps (32.5 measured 2026-12-02), so video files
+        use this rate as their timebase: otherwise a 60 s trial would drift about 5 s against the motor data."""
+        with self.hub_lock:
+            if len(self.rate_win) < 2:
+                return None
+            (t0, n0), (t1, n1) = self.rate_win[0], self.rate_win[-1]
+        if t1 - t0 < 10.0 or n1 <= n0:
+            return None
+        r = (n1 - n0) / (t1 - t0)
+        return r if 10.0 <= r <= 90.0 else None
+
+    # ---------- reader ----------
+    def start(self, log=None):
+        if log is not None:
+            self.log = log
+        if self.vstore is not None:
+            threading.Thread(target=self._recover, daemon=True).start()
+        threading.Thread(target=self._read_loop, daemon=True).start()
+        threading.Thread(target=self._decoder_reaper, daemon=True).start()
+        if self.status_url:
+            threading.Thread(target=self._follow_status, daemon=True).start()
+
+    def _connect(self, src):
+        import socket
+        m = re.match(r"^tcp://([^:/]+):(\d+)$", src)
+        if not m:
+            return None
+        s = socket.create_connection((m.group(1), int(m.group(2))), timeout=self.CONNECT_S)
+        s.settimeout(self.READ_S)
+        return s
+
+    def _read_loop(self):
+        backoff = 1.0
+        while not self.stop_ev.is_set():
+            got_any = False
+            for i, src in enumerate(self.sources):
+                if self.stop_ev.is_set():
+                    return
+                try:
+                    sock = self._connect(src)
+                except OSError as e:
+                    self.error = "%s: %s" % (src, e)
+                    continue
+                if sock is None:
+                    continue
+                self.src_i, self.source, self.connected = i, src, True
+                self.log("camera hub: reading %s" % src)
+                t_conn = time.monotonic()
+                buf = b""
+                frames0 = self.seq_in
+                try:
+                    while not self.stop_ev.is_set():
+                        chunk = sock.recv(65536)
+                        if not chunk:
+                            break
+                        buf += chunk
+                        nals, buf = split_nals(buf)
+                        if nals:
+                            self._on_nals(nals, len(chunk))
+                        if _tailscale_host(src) and time.monotonic() - t_conn > self.TAILSCALE_HOLD_S:
+                            break                     # Tailscale backlog grows on the Zero: reconnect, retry LAN first
+                except OSError as e:
+                    self.error = "%s: %s" % (src, e)
+                finally:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    self.connected = False
+                if self.seq_in != frames0:
+                    got_any = True
+                    self.log("camera hub: %s ended, reconnecting" % src)
+                    break                             # it worked: start again from the first source
+            if self.stop_ev.wait(0.5 if got_any else backoff):
+                return
+            backoff = 1.0 if got_any else min(backoff * 2, 10.0)
+
+    seq_in = 0
+
+    def _on_nals(self, nals, nbytes):
+        now_m, now_w = time.monotonic(), time.time()
+        with self.hub_lock:
+            self.bytes_win.append((now_m, nbytes))
+            while self.bytes_win and now_m - self.bytes_win[0][0] > 10.0:
+                self.bytes_win.popleft()
+            for nal in nals:
+                t, new_frame = nal_type(nal)
+                is_sps = t == 7
+                if is_sps:
+                    self.gops.append([now_w, now_m, [], 0])
+                    keep = self.preroll_s + 1.5
+                    while len(self.gops) > 2 and now_m - self.gops[1][1] > keep:
+                        self.gops.popleft()
+                if self.gops:
+                    g = self.gops[-1]
+                    g[2].append(nal)
+                    if new_frame:
+                        g[3] += 1
+                if new_frame:
+                    self.seq_in += 1
+                    if not self.rate_win or now_m - self.rate_win[-1][0] >= 1.0:
+                        if self.rate_win and now_m - self.rate_win[-1][0] > 5.0:
+                            self.rate_win.clear()     # a gap (camera lost): start the estimate again
+                        self.rate_win.append((now_m, self.seq_in))
+                        while now_m - self.rate_win[0][0] > 120.0:
+                            self.rate_win.popleft()
+                    self.last_frame_mono = now_m
+                    self.in_times.append(now_m)
+                    while self.in_times and now_m - self.in_times[0] > 2.0:
+                        self.in_times.popleft()
+                if self.h264_subs:
+                    self._relay_nal(nal, t, new_frame, now_w)
+                rec = self.rec
+                if rec is not None:
+                    try:
+                        rec.write(nal, new_frame, now_w, is_sps)
+                    except OSError as e:
+                        self.rec_note = "recording stopped: %s" % e
+                        self._rec_finish_locked("write error")
+                if self.dec_q is not None:
+                    if not self.dec_sync and is_sps:
+                        self.dec_sync = True
+                    if self.dec_sync:
+                        try:
+                            self.dec_q.put_nowait(nal)
+                        except Exception:             # decoder behind: drop to the next keyframe
+                            self.dec_sync = False
+
+    # ---------- raw H.264 relay (/stream.h264) for the laptop detector app ----------
+    # One packet per picture: parameter sets ride with the slice that follows them. Each packet carries the hub's
+    # wall clock at the picture's arrival and its frame number, so the app can stamp a slip with the same clock the
+    # motor program uses (both run on this Pi). No decoding here: the Pi only forwards bytes.
+    def _relay_nal(self, nal, t, new_frame, now_w):
+        """Called under hub_lock for every NAL while at least one app is subscribed."""
+        if t in (1, 5) and not new_frame and self._pic:      # a further slice of the same picture
+            self._pic.append(nal)
+            return
+        if t in (1, 5):
+            self._pic.append(nal)
+            payload = b"".join(self._pic)
+            key = any(nal_type(x)[0] in (5, 7) for x in self._pic)
+            self._pic = []
+            pkt = (payload, now_w, self.seq_in, 1 if key else 0)
+            for sub in list(self.h264_subs):
+                sub.offer(pkt)
+            return
+        if t == 7 and self._pic and any(nal_type(x)[0] in (1, 5) for x in self._pic):
+            self._pic = []
+        self._pic.append(nal)
+
+    def h264_subscribe(self, maxlen=90):
+        sub = H264Sub(maxlen)
+        with self.hub_lock:
+            self.h264_subs.append(sub)
+        self.log("camera hub: detector app connected to /stream.h264 (%d now)" % len(self.h264_subs))
+        return sub
+
+    def h264_unsubscribe(self, sub):
+        with self.hub_lock:
+            if sub in self.h264_subs:
+                self.h264_subs.remove(sub)
+            if not self.h264_subs:
+                self._pic = []
+        self.log("camera hub: detector app left /stream.h264")
+
+    # ---------- decoder (page picture), on demand ----------
+    def _dec_start_locked(self):
+        import queue
+        if self.dec is not None:
+            return
+        argv = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "32768", "-analyzeduration", "0",
+                "-threads", "1",              # frame threading would hold several frames back
+                "-f", "h264", "-i", "pipe:0", "-an"]
+        vf = ROTATE_VF[self.rotate]
+        argv += (["-vf", vf] if vf else []) + ["-c:v", "mjpeg", "-q:v", str(self.quality), "-f", "mjpeg", "pipe:1"]
+        try:
+            p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            self.error = "cannot run ffmpeg: %s" % e
+            return
+        self.dec, self.dec_q, self.dec_sync = p, queue.Queue(maxsize=60), False
+        # start from the newest keyframe group already in the ring, so a new viewer sees a picture at once
+        if self.gops:
+            for nal in self.gops[-1][2]:
+                try:
+                    self.dec_q.put_nowait(nal)
+                except Exception:
+                    break
+            self.dec_sync = True
+        q = self.dec_q
+        threading.Thread(target=self._dec_writer, args=(p, q), daemon=True).start()
+        threading.Thread(target=self._dec_reader, args=(p,), daemon=True).start()
+        self.log("camera hub: picture decoder started")
+
+    def _dec_writer(self, p, q):
+        try:
+            while True:
+                nal = q.get()
+                if nal is None:
+                    break
+                p.stdin.write(nal)
+                p.stdin.flush()
+        except (OSError, ValueError):
+            pass
+        try:
+            p.stdin.close()
+        except OSError:
+            pass
+
+    def _dec_reader(self, p):
+        buf = b""
+        read = getattr(p.stdout, "read1", p.stdout.read)
+        while True:
+            chunk = read(65536)
+            if not chunk:
+                break
+            buf += chunk
+            while True:
+                a = buf.find(b"\xff\xd8")
+                b = buf.find(b"\xff\xd9", a + 2)
+                if a < 0 or b < 0:
+                    if a > 0:
+                        buf = buf[a:]
+                    break
+                now = time.monotonic()
+                with self.cond:
+                    self.frame = buf[a:b + 2]
+                    self.seq += 1
+                    self.frame_t = now
+                    self.cond.notify_all()
+                buf = buf[b + 2:]
+        with self.hub_lock:
+            if self.dec is p:
+                self.dec, self.dec_q = None, None
+
+    def _dec_stop_locked(self):
+        p, q = self.dec, self.dec_q
+        self.dec, self.dec_q = None, None
+        if q is not None:
+            try:
+                q.put_nowait(None)
+            except Exception:
+                pass
+        if p is not None:
+            try:
+                p.terminate()
+            except OSError:
+                pass
+            self.log("camera hub: picture decoder stopped (no viewers)")
+
+    def _decoder_reaper(self):
+        while not self.stop_ev.wait(1.0):
+            with self.hub_lock:
+                if self.dec is not None and self.clients <= 0 and time.monotonic() - self.dec_last_viewer > self.LINGER_S:
+                    self._dec_stop_locked()
+
+    def frames(self):
+        with self.hub_lock:
+            self.dec_last_viewer = time.monotonic()
+            self._dec_start_locked()
+        try:
+            for fr in super().frames():
+                yield fr
+        finally:
+            with self.hub_lock:
+                self.dec_last_viewer = time.monotonic()
+
+    # ---------- recorder ----------
+    def bitrate_bps(self):
+        with self.hub_lock:
+            if len(self.bytes_win) < 2:
+                return None
+            span = self.bytes_win[-1][0] - self.bytes_win[0][0]
+            return sum(b for _, b in self.bytes_win) * 8 / span if span > 1.0 else None
+
+    def rec_start(self, tid):
+        if self.vstore is None or not valid_trial_id(tid):
+            return False
+        with self.hub_lock:
+            if self.rec is not None:
+                self._rec_finish_locked("next trial")
+            room = self.vstore.room_bytes()
+            if room < 20e6:
+                self.rec_note = "Not recording video: the SD card is nearly full. The run goes on without video."
+                self.log("camera hub: trial %s not recorded (room %.0f MB)" % (tid, room / 1e6))
+                return False
+            try:
+                rec = TrialRecorder(self.vstore, tid, self.fps_nominal)
+            except OSError as e:
+                self.rec_note = "Not recording video: %s" % e
+                return False
+            rec.source = self.source
+            rec.room = room
+            # pre-roll: from the newest keyframe group that began at least preroll_s ago (else the oldest one held)
+            now_m = time.monotonic()
+            rate = self.rate_est() or self.fps_nominal
+            first = 0
+            for k, g in enumerate(self.gops):
+                if now_m - g[1] >= self.preroll_s:
+                    first = k
+            for g in list(self.gops)[first:]:
+                t_w, t_m = g[0], g[1]
+                n = 0
+                for nal in g[2]:
+                    _, nf = nal_type(nal)
+                    # frames in a held group get times spread at the nominal rate from the group's arrival
+                    rec.write(nal, nf, t_w + n / rate, nal_type(nal)[0] == 7)
+                    if nf:
+                        n += 1
+            if not self.connected:
+                rec.note = "camera Pi not connected at the start"
+            self.rec = rec
+            self.rec_note = ""
+            self.log("camera hub: recording trial %s (%d pre-roll frames)" % (tid, rec.frames))
+            return True
+
+    def _rec_finish_locked(self, reason):
+        rec, self.rec = self.rec, None
+        if rec is None:
+            return
+        self.closing.append(rec.tid)
+
+        def work():
+            try:
+                info = rec.close(reason, self.rotate, self.ffmpeg, self.rate_est())
+                self.last_video = info
+                self.log("camera hub: trial %s video %s" % (rec.tid, "saved: %d frames" % info["frames"] if info
+                                                             else "not saved: no frames (camera Pi not connected)"))
+                self.vstore.prune()
+            except Exception as e:
+                self.log("camera hub: trial %s video failed: %s" % (rec.tid, e))
+            finally:
+                with self.hub_lock:
+                    if rec.tid in self.closing:
+                        self.closing.remove(rec.tid)
+        threading.Thread(target=work, daemon=True).start()
+
+    def rec_stop(self, reason="trial end"):
+        with self.hub_lock:
+            self._rec_finish_locked(reason)
+
+    def rec_tick(self, trial_id):
+        """Called with each /api/status trial_id (None at rest): opens, keeps, or closes after the post-roll."""
+        now = time.monotonic()
+        with self.hub_lock:
+            rec = self.rec
+            if rec is not None and rec.room is not None and rec.bytes > rec.room:
+                self.rec_note = "Recording stopped: the SD card is nearly full. The run goes on without video."
+                self._rec_finish_locked("card full")
+                rec = None
+            if rec is not None and trial_id is None and rec.stop_at is None:
+                rec.stop_at = now + self.postroll_s
+            if rec is not None and trial_id is not None and trial_id == rec.tid:
+                rec.stop_at = None
+            if rec is not None and rec.stop_at is not None and now >= rec.stop_at:
+                self._rec_finish_locked("trial end")
+        if trial_id is not None and trial_id != self.trial_seen:
+            self.trial_seen = trial_id
+            if self.rec is None or self.rec.tid != trial_id:
+                self.rec_start(trial_id)
+        if trial_id is None:
+            self.trial_seen = None
+
+    def _follow_status(self):
+        import urllib.request
+        while not self.stop_ev.wait(0.25):
+            try:
+                with urllib.request.urlopen(self.status_url, timeout=2) as r:
+                    st = json.loads(r.read())
+                self.rec_tick(st.get("trial_id"))
+            except Exception:
+                # motor program restarting: a recording runs on to its post-roll as if the trial ended
+                self.rec_tick(None)
+
+    def _recover(self):
+        """Raw .h264 left by an unclean stop: remux it now so the trial still gets its video."""
+        vd = self.vstore.dir
+        try:
+            names = os.listdir(vd)
+        except OSError:
+            return
+        for n in sorted(names):
+            if n.endswith(".h264") and valid_trial_id(n[:-5]):
+                tid = n[:-5]
+                p = video_paths(vd, tid)
+                if not os.path.exists(p["meta"]):
+                    with open(p["meta"], "w") as f:
+                        json.dump({"trial_id": tid, "file": tid + ".mp4", "rotation_deg": self.rotate,
+                                   "fps": self.fps_nominal, "stopped": "recovered after an unclean stop",
+                                   "first_frame_epoch": None, "video_offset_s": None}, f)
+                if remux_video(p["raw"], p["mp4"], self.fps_nominal, self.rotate, self.ffmpeg):
+                    os.remove(p["raw"])
+                    self.log("camera hub: recovered video of trial %s" % tid)
+        self.vstore.prune()
+
+    def stop(self):
+        self.stop_ev.set()
+        with self.hub_lock:
+            self._rec_finish_locked("hub stopped")
+            self._dec_stop_locked()
+
+    def stats(self, now=None):
+        st = super().stats(now)
+        now = time.monotonic()
+        with self.hub_lock:
+            n_in = len([t for t in self.in_times if now - t <= 2.0])
+            fresh = self.connected and self.last_frame_mono and now - self.last_frame_mono < 3.0
+            rec = self.rec
+        br = self.bitrate_bps()
+        st.update({
+            "camera_found": bool(fresh), "source": self.source if self.connected else "",
+            "in_fps": round(n_in / 2.0, 1), "rate_fps": None if self.rate_est() is None else round(self.rate_est(), 2),
+            "decoder": self.dec is not None, "error": "" if fresh else self.error,
+            "recording": rec is not None, "rec_trial": rec.tid if rec is not None else None,
+            "rec_s": round(rec.frames / self.fps_nominal, 1) if rec is not None else None,
+            "rec_note": self.rec_note, "bitrate_kbps": None if br is None else round(br / 1000.0),
+            "h264_clients": len(self.h264_subs),
+        })
+        if self.vstore is not None:
+            room = self.vstore.room_bytes()
+            bps = br if br and br > 1e5 else 1.8e6
+            st.update({"video_room_mb": round(room / 1e6), "video_room_min": int(room * 8 / bps / 60),
+                       "video_used_mb": round(self.vstore.used_bytes() / 1e6), "video_count": len(self.vstore.ids()),
+                       "video_mb_per_min": round(bps / 8 * 60 / 1e6, 1), "video_free_card_mb": round(self.vstore.free_bytes() / 1e6)})
+        return st
 
 
 # ---------------------------------------------------------------------------
@@ -1771,18 +3332,366 @@ class RampTokens:
         return exp is not None and exp > time.monotonic()
 
 
+class PinGate:
+    """Control PIN, entered once per browser. A correct PIN sets an HttpOnly cookie holding HMAC(secret, PIN): a new
+    PIN or a new secret file invalidates every old cookie. Several wrong PINs in a row lock entry for a while.
+    STOP, EMERGENCY STOP and driver-off never pass through here (see OPEN_POSTS in make_server)."""
+    COOKIE = "froggy_pin"
+
+    def __init__(self, pin, secret_path=None, max_tries=5, lockout_s=60.0, clock=time.monotonic):
+        import secrets
+        self.pin = str(pin or "").strip()
+        self.max_tries, self.lockout_s, self.clock = int(max_tries), float(lockout_s), clock
+        self.lock = threading.Lock()
+        self.fails = 0
+        self.locked_until = 0.0
+        self.secret = None
+        if secret_path:
+            try:
+                with open(secret_path, "rb") as f:
+                    self.secret = f.read()
+            except OSError:
+                pass
+            if not self.secret or len(self.secret) < 16:
+                self.secret = secrets.token_bytes(32)
+                try:
+                    fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(self.secret)
+                except OSError:
+                    pass
+        if not self.secret:
+            self.secret = secrets.token_bytes(32)
+
+    @property
+    def required(self):
+        return bool(self.pin)
+
+    def token(self):
+        import hashlib
+        import hmac
+        return hmac.new(self.secret, ("froggy-pin:" + self.pin).encode(), hashlib.sha256).hexdigest()
+
+    def cookie_ok(self, cookie_header):
+        import hmac
+        if not self.required:
+            return True
+        for part in (cookie_header or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == self.COOKIE and hmac.compare_digest(v.strip(), self.token()):
+                return True
+        return False
+
+    def locked_s(self):
+        with self.lock:
+            return max(0.0, self.locked_until - self.clock())
+
+    def check(self, candidate):
+        """(ok, error text). Counts wrong tries; locks entry after max_tries in a row."""
+        import hmac
+        with self.lock:
+            now = self.clock()
+            if now < self.locked_until:
+                return False, "Too many wrong PINs. Try again in %d s." % math.ceil(self.locked_until - now)
+            if hmac.compare_digest(str(candidate or "").strip().encode(), self.pin.encode()):
+                self.fails = 0
+                return True, None
+            self.fails += 1
+            if self.fails >= self.max_tries:
+                self.fails = 0
+                self.locked_until = now + self.lockout_s
+                return False, "Wrong PIN. Too many tries: PIN entry is locked for %d s." % self.lockout_s
+            return False, "Wrong PIN (%d of %d tries)." % (self.fails, self.max_tries)
+
+    def set_cookie(self):
+        return "%s=%s; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict" % (self.COOKIE, self.token())
+
+    @classmethod
+    def clear_cookie(cls):
+        return "%s=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict" % cls.COOKIE
+
+
+def control_pin(cfg):
+    """The PIN from FROGGY_CONTROL_PIN (if set, even empty) or control_pin in motor.toml."""
+    env = os.environ.get("FROGGY_CONTROL_PIN")
+    return (env if env is not None else str(cfg.get("control_pin") or "")).strip()
+
+
+def _run(argv, timeout=5):
+    """Output of a short system command, '' on any failure (never raises)."""
+    try:
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+_health_cache = {"t": 0.0, "v": None}
+
+
+def system_health(cfg, dry_run, force=False):
+    """Network, clock and machine facts for the page's Setup panel. Read only; cached for 5 s. On the Mac (dry run)
+    the Pi-only parts are reported as unknown."""
+    now = time.monotonic()
+    if not force and _health_cache["v"] is not None and now - _health_cache["t"] < 5.0:
+        return _health_cache["v"]
+    import socket
+    h = {"hostname": socket.gethostname(), "mdns_name": "froggy.local", "addresses": [], "wifi_mode": "unknown",
+         "wifi_name": "", "hotspot_ssid": "froggy", "hotspot_test": False, "clock_synced": None,
+         "clock_epoch": round(time.time(), 3), "temp_c": None, "throttled": None, "uptime_s": None,
+         "disk_free_mb": None, "pi": on_pi() and not dry_run}
+    if h["pi"]:
+        for line in _run(["ip", "-4", "-o", "addr", "show"]).splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[1] not in ("lo",):
+                h["addresses"].append({"iface": parts[1], "ip": parts[3].split("/")[0]})
+        act = _run(["nmcli", "-t", "-f", "NAME,DEVICE", "connection", "show", "--active"])
+        for line in act.splitlines():
+            name, _, dev = line.rpartition(":")
+            if dev == "wlan0":
+                if name == "froggy-hotspot":
+                    h["wifi_mode"], h["wifi_name"] = "hotspot", "froggy"
+                else:
+                    h["wifi_mode"] = "client"
+                    h["wifi_name"] = _run(["nmcli", "-t", "-g", "802-11-wireless.ssid", "connection", "show", name]) or name
+        if h["wifi_mode"] == "unknown":
+            h["wifi_mode"] = "none"
+        h["hotspot_test"] = _run(["systemctl", "is-active", "froggy-hotspot-revert.timer"]) == "active"
+        h["clock_synced"] = _run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"]) == "yes"
+        t = _run(["vcgencmd", "measure_temp"])
+        m = re.search(r"([\d.]+)", t)
+        h["temp_c"] = float(m.group(1)) if m else None
+        th = _run(["vcgencmd", "get_throttled"])
+        h["throttled"] = th.split("=")[-1] if th else None
+        try:
+            with open("/proc/uptime") as f:
+                h["uptime_s"] = int(float(f.read().split()[0]))
+        except OSError:
+            pass
+    else:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("10.255.255.255", 1))
+            h["addresses"].append({"iface": "default", "ip": s.getsockname()[0]})
+            s.close()
+        except OSError:
+            pass
+    try:
+        import shutil
+        h["disk_free_mb"] = round(shutil.disk_usage(HERE).free / 1e6)
+    except OSError:
+        pass
+    h["net_mode"] = net_boot_mode()
+    h["camera_key"] = zero_key_state(cfg)
+    _health_cache.update(t=now, v=h)
+    return h
+
+
+def hotspot_password():
+    """The "froggy" Wi-Fi password kept by pi/install.sh (.hotspot-psk next to the code), or "" when unknown."""
+    try:
+        with open(HOTSPOT_PSK_PATH) as f:
+            v = f.readline().strip()
+        return v if 8 <= len(v) <= 63 else ""
+    except OSError:
+        return ""
+
+
+def net_boot_mode():
+    """froggy-net boot mode from /etc/default/froggy-net: "hotspot" (always the froggy Wi-Fi), "fallback" (the
+    froggy Wi-Fi only when no known Wi-Fi joins in 45 s), or "" when the file is missing (not installed)."""
+    try:
+        with open(NET_MODE_PATH) as f:
+            for line in f:
+                m = re.match(r"^\s*FROGGY_NET_MODE=\s*['\"]?(\w+)", line)
+                if m:
+                    return m.group(1)
+    except OSError:
+        pass
+    return ""
+
+
+def zero_key_state(cfg):
+    """Camera Pi remote commands: "none" (no key here: Shut down turns off this box only), "learn" (key, host key
+    learned on first use), "paired" (key and host key), or "changed" (the last try met a different host key)."""
+    key = os.path.expanduser(cfg.get("zero_ssh_key") or "")
+    kh = os.path.expanduser(cfg.get("zero_known_hosts") or "")
+    if not (key and os.path.exists(key)):
+        return "none"
+    if _zero_key_changed["v"]:
+        return "changed"
+    return "paired" if kh and os.path.exists(kh) and os.path.getsize(kh) > 0 else "learn"
+
+
+_zero_key_changed = {"v": False}
+
+
+def zero_hosts(cfg, cam_port=7885):
+    """Where to reach the camera Pi: the address the camera hub reads from right now first, then the drum_camera list."""
+    import urllib.request
+    hosts = []
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/stats" % cam_port, timeout=1.5) as r:
+            src = json.loads(r.read()).get("source") or ""
+        m = re.match(r"^tcp://([^:/]+):", src)
+        if m:
+            hosts.append(m.group(1))
+    except Exception:
+        pass
+    for s in cfg.get("drum_camera") or []:
+        m = re.match(r"^tcp://([^:/]+):", s)
+        if m and m.group(1) not in hosts:
+            hosts.append(m.group(1))
+    return hosts
+
+
+def zero_command(cfg, cmd, timeout=8):
+    """Send one allowed command (poweroff, settime <epoch>, ping) to the camera Pi over the restricted ssh key.
+    The key's forced command on froggy-zero allows nothing else. Returns (ok, host, text)."""
+    import getpass
+    key = os.path.expanduser(cfg.get("zero_ssh_key") or "")
+    kh = os.path.expanduser(cfg.get("zero_known_hosts") or "")
+    if not (key and os.path.exists(key)):
+        return False, "", "no camera Pi key on this machine"
+    user = cfg.get("zero_user") or getpass.getuser()
+    last = "camera Pi not reachable"
+    for host in zero_hosts(cfg, int(cfg.get("cam_port", 7885))):
+        # accept-new: the first camera Pi seen on the froggy Wi-Fi is remembered; a DIFFERENT key later is refused
+        argv = ["ssh", "-i", key, "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "ServerAliveInterval=2",
+                "-o", "ServerAliveCountMax=2", "-o", "HostKeyAlias=froggy-zero", "-o", "UserKnownHostsFile=" + kh,
+                "-o", "StrictHostKeyChecking=accept-new", "-o", "IdentitiesOnly=yes", user + "@" + host, cmd]
+        try:
+            r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError) as e:
+            last = str(e)
+            continue
+        out = (r.stdout + r.stderr).strip()
+        if r.returncode == 255 and ("IDENTIFICATION HAS CHANGED" in out or "Host key verification failed" in out):
+            _zero_key_changed["v"] = True
+            return False, host, ("camera Pi host key changed (was the camera Pi rebuilt?). On the motor box run: "
+                                 "bash pi/install.sh --zero-hostkey-scan 10.42.0.2")
+        # a poweroff drops the connection before ssh sees an exit status: 255 with "closed by remote host" is a yes
+        if r.returncode == 0 or (cmd == "poweroff" and r.returncode == 255 and "closed" in out):
+            _zero_key_changed["v"] = False
+            return True, host, out
+        last = "%s: %s" % (host, out[-200:] or "exit %d" % r.returncode)
+    return False, "", last
+
+
+ALL_TRIALS_COLUMNS = ["trial_id", "name", "start_local", "start_utc", "mode", "target_rpm", "dir", "ramp_s", "hold_s",
+                      "decel_s", "duration_s", "stop_cause", "max_rpm_cmd", "max_rpm_encoder", "follow_err_rev_mean",
+                      "follow_err_rev_max", "alarm_edges", "estop_events", "species", "frog_id", "trial_number",
+                      "mass_g", "svl_mm", "sex", "operator", "surface", "temp_c", "humidity_pct", "radius_mm",
+                      "slip_rpm", "slip_t_s", "slip_g", "slip_force_mN", "slip_source", "outcome", "saved", "notes",
+                      "video", "video_file", "video_first_frame_t_s", "video_fps", "slip_video_t_s", "dry_run",
+                      "auto_slip_t_s", "auto_slip_rpm", "auto_slip_g", "auto_slip_mode", "auto_slip_acted",
+                      "auto_slip_video_t_s", "manual_slip_t_s", "manual_slip_rpm", "detector_connected_fraction"]
+
+
+def slip_force_mn(lab):
+    """F = m w^2 r at the marked slip, in millinewtons (mass in g times slip acceleration in g times g0)."""
+    if not isinstance(lab, dict) or lab.get("mass_g") is None or lab.get("slip_g") is None:
+        return None
+    return round(float(lab["mass_g"]) * float(lab["slip_g"]) * G0, 3)
+
+
+def _local_iso(epoch):
+    if epoch is None:
+        return None
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(epoch))
+
+
+def video_fields(vinfo, lab=None, stem=None):
+    """Columns that line the video up with the data: video time = trial time - video_first_frame_t_s. video_file is
+    the name the page downloads it as (same stem as the CSV and PDF), not the trial-id name on the Pi."""
+    if not vinfo:
+        return {"video": False, "video_file": None, "video_first_frame_t_s": None, "video_fps": None,
+                "slip_video_t_s": None}
+    off = vinfo.get("video_offset_s")
+    slip = lab.get("slip_t_s") if isinstance(lab, dict) else None
+    return {"video": True, "video_file": (stem + ".mp4") if stem else vinfo.get("file"), "video_first_frame_t_s": off, "video_fps": vinfo.get("fps"),
+            "slip_video_t_s": None if off is None or slip is None else round(slip - off, 3)}
+
+
+def all_trials_rows(store, vdir):
+    rows = []
+    for m, _ in store.metas():
+        s = m.get("summary") or {}
+        lab = m.get("lab") if isinstance(m.get("lab"), dict) else {}
+        r = {"trial_id": m["id"], "name": trial_file_name(m), "start_local": _local_iso(m.get("start_epoch")),
+             "start_utc": m.get("start"), "mode": m.get("mode"), "target_rpm": m.get("rpm"), "dir": m.get("dir"),
+             "ramp_s": m.get("accel_s"), "hold_s": m.get("hold_s"), "decel_s": m.get("decel_s"),
+             "duration_s": m.get("duration_s"), "stop_cause": m.get("stop_cause"), "dry_run": m.get("dry_run")}
+        for k in ("max_rpm_cmd", "max_rpm_encoder", "follow_err_rev_mean", "follow_err_rev_max", "alarm_edges",
+                  "estop_events"):
+            r[k] = s.get(k)
+        for k in ("species", "frog_id", "trial_number", "mass_g", "svl_mm", "sex", "operator", "surface", "temp_c",
+                  "humidity_pct", "radius_mm", "slip_rpm", "slip_t_s", "slip_g", "slip_source", "outcome", "saved",
+                  "notes"):
+            r[k] = lab.get(k)
+        r["slip_force_mN"] = slip_force_mn(lab)
+        r.update(video_fields(video_info(vdir, m["id"]), lab, trial_file_name(m)))
+        r.update(detector_fields(m, r.get("video_first_frame_t_s")))
+        rows.append(r)
+    return rows
+
+
+def rows_csv(rows, columns):
+    import io
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    w.writerow(columns)
+    for r in rows:
+        w.writerow(["" if r.get(k) is None else r.get(k) for k in columns])
+    return buf.getvalue()
+
+
+def all_trials_file_name(epoch=None):
+    return time.strftime("%Y%m%d-%H%M", time.localtime(time.time() if epoch is None else epoch)) + "_all-trials.csv"
+
+
 UI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui")
 UI_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
             ".css": "text/css; charset=utf-8", ".txt": "text/plain; charset=utf-8",
             ".png": "image/png", ".svg": "image/svg+xml"}
 
 
-def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=None, log=ui_log, show_camera=True):
-    """require_token defaults to True for the live motor; the dry run (fake pigpio) accepts plain POSTs."""
+# POSTs anyone may send without the PIN: stopping is never gated. /api/enable is open only with on=false.
+# The detector app's heartbeat and trace upload only record data; its slip report (/api/lab/slip with source "auto")
+# can only start the normal STOP deceleration, so it is treated like STOP.
+# connectivity checks: path -> (status, body or None, content type). Apple, Android/Chrome OS, Windows, Firefox,
+# GNOME/NetworkManager. Bodies are what each system expects from its own server.
+_APPLE_OK = "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>"
+CAPTIVE_PROBES = {
+    "/hotspot-detect.html": (200, _APPLE_OK, "text/html"),
+    "/library/test/success.html": (200, _APPLE_OK, "text/html"),
+    "/generate_204": (204, None, None),
+    "/gen_204": (204, None, None),
+    "/connecttest.txt": (200, "Microsoft Connect Test", "text/plain"),
+    "/ncsi.txt": (200, "Microsoft NCSI", "text/plain"),
+    "/success.txt": (200, "success\n", "text/plain"),
+    "/canonical.html": (200, '<meta http-equiv="refresh" content="0;url=https://support.mozilla.org/kb/captive-portal"/>',
+                        "text/html"),
+    "/check_network_status.txt": (200, "NetworkManager is online\n", "text/plain"),
+}
+
+OPEN_POSTS = ("/api/stop", "/api/estop", "/api/pin", "/api/pin/forget", "/api/clock", "/api/detector/heartbeat",
+              "/api/detector/trace")
+DETECTOR_TRACE_MAX_BYTES = 4_000_000
+
+
+def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=None, log=ui_log, show_camera=True,
+                pin_gate=None, power=None):
+    """require_token defaults to True for the live motor; the dry run (fake pigpio) accepts plain POSTs.
+    pin_gate: PinGate (None = no PIN). power: callable(action) for "poweroff" / "hotspot-test" (None = log only)."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     ctl.camera = camera              # read by Controller.status() for the "camera" field
     if require_token is None:
         require_token = not dry_run
+    gate = pin_gate or PinGate("")
+    cfg = ctl.cfg
+    vdir = os.path.join(ctl.trials.path, "video")
+    shutdown_state = {"busy": False}
     mode = "DRY RUN" if dry_run else ("LIVE, LOCKED" if ctl.locked else "LIVE")
     page = UI_HTML.replace("__MODE__", mode).replace("__LABEL__", label) \
                   .replace("__DRY__", "true" if dry_run else "false") \
@@ -1813,18 +3722,42 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
                     return False
             return True
 
-        def _json(self, obj, code=200):
+        def _json(self, obj, code=200, filename=None):
             b = json.dumps(obj).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
+            if filename:
+                self.send_header("Content-Disposition", 'attachment; filename="%s"' % filename)
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(b)))
             self.end_headers()
             self.wfile.write(b)
 
+        def _pin_ok(self):
+            return gate.cookie_ok(self.headers.get("Cookie"))
+
+        def _captive(self, path):
+            """The operating systems' "is there internet" checks (their names point here on the froggy Wi-Fi, see
+            pi/froggy-dnsmasq.conf). Answering "online" keeps phones and laptops on the machine's Wi-Fi instead of
+            a sign-in sheet or mobile data. Plain GET, any Host, no same-origin check: nothing here reads or moves."""
+            code, body, ctype = CAPTIVE_PROBES[path]
+            self.send_response(code)
+            if body is not None:
+                b = body.encode()
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+            else:
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
         def do_GET(self):
             path = self.path.split("?")[0]
-            if path != "/api/status":           # status polls every 200 ms: not logged
+            if path in CAPTIVE_PROBES:
+                return self._captive(path)
+            if path not in ("/api/status", "/api/health", "/api/pin"):   # polled: not logged
                 log("GET %s %s" % (path, self._src()))
             rel = "index.html" if path == "/" else path.lstrip("/")
             full = os.path.realpath(os.path.join(UI_DIR, rel))
@@ -1849,9 +3782,39 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
             elif path == "/api/status":
                 st = ctl.status()
                 st["dry_run"] = dry_run
+                st["pin_required"], st["pin_ok"] = gate.required, self._pin_ok()
+                # the camera hub runs beside the motor program on the Pi; a Mac dry run has one only when asked
+                # (camera = false only means the motor Pi has no camera of its own; the drum camera is separate)
+                hub = cfg.get("drum_camera_hub") and cfg.get("drum_camera") and \
+                    (not dry_run or os.environ.get("FROGGY_CAM_HUB") == "1")
+                st["cam_port"] = int(cfg.get("cam_port", 7885)) if hub else None
+                st["software"] = software_version()
                 self._json(st)
+            elif path == "/api/pin":
+                self._json({"required": gate.required, "ok": self._pin_ok(), "locked_s": round(gate.locked_s())})
+            elif path == "/api/health":
+                h = dict(system_health(cfg, dry_run))
+                pin_ok = self._pin_ok()
+                h.update(pin_required=gate.required, pin_ok=pin_ok, dry_run=dry_run,
+                         shutting_down=shutdown_state["busy"], ports=sorted(set([port] + list(getattr(ctl, "ports", [])))))
+                # secrets for the machine's label: only to a device that already holds the PIN (or when no PIN is set)
+                trusted = pin_ok or not gate.required
+                h["hotspot_password"] = hotspot_password() if trusted else None
+                h["control_pin"] = gate.pin if (pin_ok and gate.required) else None
+                self._json(h)
+            elif path == "/api/trials.csv":
+                if not self._same_origin():
+                    return self._json({"error": "cross-origin request"}, 403)
+                self._csv(rows_csv(all_trials_rows(ctl.trials, vdir), ALL_TRIALS_COLUMNS), all_trials_file_name())
             elif path == "/api/trials" or path.startswith("/api/trials/"):
                 self._trials(path)
+            elif path in ("/api/lab/trials", "/api/lab/trials.csv"):
+                if not self._same_origin():
+                    return self._json({"error": "cross-origin request"}, 403)
+                rows_ = lab_rows(ctl.trials, vdir)
+                if path.endswith(".json") or not path.endswith(".csv"):
+                    return self._json(rows_)
+                self._csv(lab_csv(rows_), lab_trials_file_name())
             elif path == "/stream.mjpg":
                 if camera is None:
                     return self._json({"error": "no camera on this controller (dry run, or camera = false)"}, 503)
@@ -1865,24 +3828,67 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
                 return self._json({"error": "cross-origin request"}, 403)
             store = ctl.trials
             if path == "/api/trials":
-                return self._json(store.list())
+                out = store.list()
+                for e in out:
+                    vi = video_info(vdir, e["id"])
+                    e["video"] = vi is not None
+                    if vi is not None:
+                        e["video_bytes"] = vi.get("bytes")
+                return self._json(out)
             name = path[len("/api/trials/"):]
             if name == "current":
                 return self._json(ctl.current_trial())
             tid, ext = (name[:-5], "json") if name.endswith(".json") else \
-                       (name[:-4], "csv") if name.endswith(".csv") else (name, None)
+                       (name[:-4], "csv") if name.endswith(".csv") else \
+                       (name[:-4], "mp4") if name.endswith(".mp4") else (name, None)
             if ext is None or not valid_trial_id(tid):
                 return self._json({"error": "bad trial id (expected like 20261109T171512.345Z-a3f9c2.json or .csv)"}, 400)
             try:
                 rec = store.load(tid)
             except OSError:
                 return self._json({"error": "no trial %s" % tid}, 404)
+            stem = trial_file_name(rec["meta"])
+            vi = video_info(vdir, tid)
             if ext == "json":
-                return self._json(rec)
-            b = trial_csv(rec).encode()
+                if vi is not None:
+                    rec["video"] = vi
+                if isinstance(rec.get("meta"), dict) and "config" in rec["meta"]:
+                    rec["meta"]["config"] = public_config(rec["meta"]["config"])     # trials saved before 2026-12-02
+                return self._json(rec, filename=stem + ".json")
+            if ext == "mp4":
+                return self._video(tid, vi, stem)
+            self._csv(trial_csv(rec, vi), stem + ".csv")
+
+        def _video(self, tid, vi, stem):
+            if vi is None:
+                return self._json({"error": "no video for trial %s" % tid}, 404)
+            fpath = video_paths(vdir, tid)["mp4"]
+            try:
+                f = open(fpath, "rb")
+            except OSError:
+                return self._json({"error": "no video for trial %s" % tid}, 404)
+            with f:
+                size = os.fstat(f.fileno()).st_size
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Disposition", 'attachment; filename="%s.mp4"' % stem)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(size))
+                self.end_headers()
+                try:
+                    while True:
+                        b = f.read(262144)
+                        if not b:
+                            break
+                        self.wfile.write(b)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        def _csv(self, text, filename):
+            b = text.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/csv; charset=utf-8")
-            self.send_header("Content-Disposition", 'attachment; filename="froggy-trial-%s.csv"' % tid)
+            self.send_header("Content-Disposition", 'attachment; filename="%s"' % filename)
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(b)))
             self.end_headers()
@@ -1892,7 +3898,8 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
             n = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(n) if n else b""
             path = self.path.split("?")[0]
-            log("POST %s %s body=%s" % (path, self._src(), raw[:200].decode("utf-8", "replace")))
+            if path != "/api/detector/heartbeat":        # once a second from the detector app: not logged
+                log("POST %s %s body=%s" % (path, self._src(), raw[:200].decode("utf-8", "replace")))
 
             def refuse(code, why):
                 log("  -> %d refused: %s" % (code, why))
@@ -1908,6 +3915,57 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
                     raise ValueError
             except ValueError:
                 return refuse(400, "bad json")
+            # the control PIN: every POST that can start or change motion (or shut down, or change the network)
+            # needs it; STOP, EMERGENCY STOP and driver-off never do
+            open_ = path in OPEN_POSTS or (path == "/api/enable" and not body.get("on")) or \
+                (path == "/api/lab/slip" and body.get("source") == "auto")
+            if gate.required and not open_ and not self._pin_ok():
+                log("  -> 401 refused: control PIN not entered in this browser")
+                return self._json({"ok": False, "pin_required": True,
+                                   "error": "Enter the control PIN first (STOP and EMERGENCY STOP never need it)."}, 401)
+            if path == "/api/pin":
+                ok, err = gate.check(body.get("pin"))
+                log("  -> PIN %s" % ("accepted" if ok else "refused: " + err))
+                b = json.dumps({"ok": ok, "error": err, "locked_s": round(gate.locked_s())}).encode()
+                self.send_response(200 if ok else 403)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                if ok:
+                    self.send_header("Set-Cookie", gate.set_cookie())
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+                return
+            if path == "/api/pin/forget":
+                b = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Set-Cookie", gate.clear_cookie())
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+                return
+            if path == "/api/clock":
+                return self._clock(body)
+            if path == "/api/detector/heartbeat":
+                try:
+                    ctl.detector.beat(body, self.client_address[0])
+                except ValueError as e:
+                    return refuse(400, str(e))
+                return self._json({"ok": True, "trial_id": None if ctl.trial is None else ctl.trial.id,
+                                   "phase": ctl.phase})
+            if path == "/api/detector/trace":
+                return self._detector_trace(body, len(raw), refuse)
+            if path == "/api/shutdown":
+                return self._shutdown()
+            if path == "/api/hotspot/test":
+                if dry_run or power is None:
+                    log("  -> hotspot test (dry run: nothing switched)")
+                    return self._json({"ok": True, "dry_run": True,
+                                       "message": "Dry run: on the machine this turns on the froggy hotspot for 5 minutes."})
+                ok, msg = power("hotspot-test")
+                log("  -> hotspot test: %s" % msg)
+                return self._json({"ok": ok, "message": msg}, 200 if ok else 500)
             res = {}
             ev = threading.Event()
 
@@ -1934,11 +3992,47 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
                     return self._json({"ok": False, "error": "bad numbers"}, 400)
                 if kw["direction"] not in ("cw", "ccw"):
                     return self._json({"ok": False, "error": "dir must be cw or ccw"}, 400)
+                if body.get("lab") is not None:
+                    try:
+                        lab = lab_fields(body["lab"])
+                    except ValueError as e:
+                        return refuse(400, str(e))
+                    miss = lab_missing(lab, body)
+                    if miss:
+                        return refuse(400, "Missing required lab fields: " + ", ".join(miss))
+                    pend = ctl.lab_pending()
+                    if pend is not None:
+                        return refuse(409, "Save the outcome of %s first" % (pend.get("name") or pend["id"]))
+                    if ctl.trial is not None:
+                        return refuse(409, "a run is already in progress: stop it first")
+                    lab["trial_number"] = lab_trial_number(ctl.trials, lab["frog_id"])
+                    kw["lab"] = lab
                 if path == "/api/speed":
                     kw.pop("hold_s")
                     kw.pop("decel_s")
                 kind = {"/api/speed": "speed", "/api/ramp": "ramp", "/api/cltest": "cltest"}[path]
                 ctl.request(kind, done=done, **kw)
+            elif path == "/api/lab/slip" and body.get("source") == "auto":
+                try:
+                    info = auto_slip_fields(body)
+                except ValueError as e:
+                    return refuse(400, str(e))
+                ctl.request("autoslip", info=info, out=res, done=done)
+            elif path == "/api/lab/slip":
+                ctl.request("slip", out=res, done=done)
+            elif path == "/api/lab/current":
+                try:
+                    fields = lab_fields(body, partial=True)
+                except ValueError as e:
+                    return refuse(400, str(e))
+                fields.pop("outcome", None)
+                num = None
+                cur = ctl._trial_lab()
+                if "frog_id" in fields and (cur is None or cur.get("frog_id") != fields["frog_id"]):
+                    num = lab_trial_number(ctl.trials, fields["frog_id"])
+                ctl.request("lab", fields=fields, trial_number=num, out=res, done=done)
+            elif path == "/api/lab/trial":
+                return self._lab_trial(body, refuse)
             elif path == "/api/stop":
                 ctl.request("stop", done=done)
             elif path == "/api/estop":
@@ -1954,8 +4048,127 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
                     "STARTED" if err is None and ev.is_set() else "REFUSED", err or body))
             else:
                 log("  -> %s" % ("ok" if err is None and ev.is_set() else "error: %s" % err))
-            self._json({"ok": err is None and ev.is_set(), "error": err, "status": ctl.status()},
-                       200 if err is None else 409)
+            reply = {"ok": err is None and ev.is_set(), "error": err, "status": ctl.status()}
+            if path == "/api/lab/slip" and "slip_rpm" in res:
+                reply["slip"] = {k: res[k] for k in ("slip_rpm", "slip_t_s", "slip_g", "slip_source", "trial_id")}
+                reply["slip"]["after_auto"] = bool(res.get("after_auto"))
+            if path == "/api/lab/slip" and "auto_slip" in res:
+                reply["auto_slip"] = res["auto_slip"]
+            if path == "/api/lab/current" and "lab" in res:
+                reply["lab"] = res["lab"]
+            self._json(reply, 200 if err is None else 409)
+
+        def _detector_trace(self, body, nbytes, refuse):
+            """POST /api/detector/trace {trial_id, detector}: the app's record of a finished trial."""
+            if nbytes > DETECTOR_TRACE_MAX_BYTES:
+                return refuse(413, "detector trace too large")
+            tid, det = body.get("trial_id"), body.get("detector")
+            if not valid_trial_id(tid) or not isinstance(det, dict):
+                return refuse(400, "send trial_id and a detector object")
+            if ctl.trial is not None and ctl.trial.id == tid:
+                return refuse(409, "trial still running: send the trace after it is saved")
+            try:
+                ctl.trials.put_detector_trace(tid, det)
+            except OSError:
+                return refuse(404, "no trial %s" % tid)
+            log("  -> detector trace stored for %s (%d bytes)" % (tid, nbytes))
+            return self._json({"ok": True, "trial_id": tid})
+
+        def _clock(self, body):
+            """Set the Pi clocks from the browser, only while the motor Pi has no network time (no clock battery)."""
+            try:
+                epoch = float(body.get("epoch_ms")) / 1000.0
+            except (TypeError, ValueError):
+                return self._json({"ok": False, "error": "epoch_ms must be a number"}, 400)
+            if not (1.7e9 < epoch < 4.1e9):
+                return self._json({"ok": False, "error": "that time is not plausible"}, 400)
+            h = system_health(cfg, dry_run)
+            delta = epoch - time.time()
+            if dry_run or not h.get("pi"):
+                return self._json({"ok": True, "set": False, "reason": "dry run", "delta_s": round(delta, 1)})
+            if h.get("clock_synced"):
+                return self._json({"ok": True, "set": False, "reason": "clock already set from the network"})
+            if abs(delta) < 30:
+                return self._json({"ok": True, "set": False, "reason": "clock already within 30 s"})
+            ok = subprocess.run(["sudo", "-n", "date", "-s", "@%d" % int(epoch)], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=5).returncode == 0
+            log("  -> clock set from the browser (%+.0f s): %s" % (delta, "ok" if ok else "failed"))
+            _health_cache["v"] = None
+            threading.Thread(target=zero_command, args=(cfg, "settime %d" % int(time.time())), daemon=True).start()
+            return self._json({"ok": ok, "set": ok, "delta_s": round(delta, 1)})
+
+        def _shutdown(self):
+            """Stop the motor, power off the camera Pi, then this Pi. Replies before this Pi goes down."""
+            if shutdown_state["busy"]:
+                return self._json({"ok": True, "message": "already shutting down"})
+            shutdown_state["busy"] = True
+            steps = []
+            if ctl.rpm_cmd > 0.01 or ctl.trial is not None:
+                ctl.request("stop")
+                t_end = time.monotonic() + 15.0
+                while (ctl.rpm_cmd > 0.01 or ctl.trial is not None) and time.monotonic() < t_end:
+                    time.sleep(0.1)
+                if ctl.rpm_cmd > 0.01:
+                    ctl.request("estop", why="shut down")
+                    t_end = time.monotonic() + 3.0
+                    while ctl.rpm_cmd > 0.01 and time.monotonic() < t_end:
+                        time.sleep(0.1)
+                steps.append("motor stopped")
+            else:
+                steps.append("motor was at rest")
+            ctl.request("enable", on=False)
+            if dry_run:
+                cam = (True, "", "dry run")
+            else:
+                cam = zero_command(cfg, "poweroff", timeout=10)
+            steps.append("camera Pi: %s" % ("powering off" if cam[0] else "not reached (%s)" % cam[2]))
+            log("  -> SHUT DOWN: %s" % "; ".join(steps))
+            reply = {"ok": True, "camera_off": cam[0], "camera_detail": cam[2] if not cam[0] else "",
+                     "steps": steps, "dry_run": dry_run}
+            self._json(reply)
+            if dry_run or power is None:
+                log("  -> dry run: the motor Pi would power off now")
+                shutdown_state["busy"] = False
+                return
+
+            def later():
+                time.sleep(3.0)
+                power("poweroff")
+            threading.Thread(target=later, daemon=True).start()
+
+        def _lab_trial(self, body, refuse):
+            """POST /api/lab/trial {id, outcome?, notes?, save?}: SAVE TRIAL for the trial waiting for its outcome
+            (save: true, outcome required), or a correction of an older lab trial while nothing is running or waiting."""
+            tid = body.get("id")
+            if not valid_trial_id(tid):
+                return refuse(400, "bad trial id")
+            if ctl.trial is not None:
+                return refuse(409, "a trial is running: outcomes are saved after the motor is at rest")
+            pend = ctl.lab_pending()
+            if pend is not None and pend["id"] != tid:
+                return refuse(409, "Save the outcome of %s first" % (pend.get("name") or pend["id"]))
+            changes = {k: body[k] for k in ("outcome", "notes") if k in body}
+            save = bool(body.get("save"))
+            if not changes and not save:
+                return refuse(400, "nothing to change: send outcome and/or notes")
+            try:
+                changes = lab_fields(changes, partial=True)
+                if save or (pend is not None and pend["id"] == tid):
+                    outcome = changes.get("outcome", pend.get("outcome") if pend else None)
+                    if outcome is None:
+                        return refuse(400, "choose an outcome before SAVE TRIAL")
+                    if save:
+                        changes["saved"] = True
+                lab = ctl.trials.update_lab(tid, changes)
+                ctl.lab_saved(tid, lab)
+            except ValueError as e:
+                return refuse(400, str(e))
+            except KeyError as e:
+                return refuse(400, e.args[0])
+            except OSError:
+                return refuse(404, "no trial %s" % tid)
+            log("  -> lab trial %s updated: %s" % (tid, changes))
+            return self._json({"ok": True, "id": tid, "lab": lab, "status": ctl.status()})
 
     srv = ThreadingHTTPServer((host, port), H)
     srv.daemon_threads = True
@@ -1974,6 +4187,11 @@ def serve_mjpeg(h, camera):
         h.end_headers()
         h.wfile.write(b)
         return
+    try:
+        import socket
+        h.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)   # each frame goes out at once
+    except (OSError, AttributeError):
+        pass
     h.send_response(200)
     h.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
     h.send_header("Cache-Control", "no-store")
@@ -1999,7 +4217,24 @@ def make_camera_server(camera, port, host="127.0.0.1"):
             pass
 
         def do_GET(self):
-            if self.path.split("?")[0] != "/stream.mjpg":
+            path = self.path.split("?")[0]
+            if path in ("/info", "/stats"):
+                # read by the motor page (another origin) every 1 s: a changed boot means the relay restarted, so
+                # the page reopens its MJPEG img (a multipart img that ends just freezes on its last frame);
+                # fps is frames this relay actually wrote out per second, shown in the camera picture's corner
+                b = json.dumps(dict({"boot": getattr(camera, "boot", ""), "seq": camera.seq},
+                                    **camera.stats())).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+                return
+            if path == "/stream.h264" and hasattr(camera, "h264_subscribe"):
+                return serve_h264(self, camera)
+            if path != "/stream.mjpg":
                 self.send_error(404)
                 return
             serve_mjpeg(self, camera)
@@ -2206,19 +4441,108 @@ def build_parser():
     tr = sub.add_parser("trials", help="saved trials (one per actuation): list, export, prune")
     tsub = tr.add_subparsers(dest="trials_cmd", required=True)
     tsub.add_parser("list", help="table of saved trials, newest first")
-    te = tsub.add_parser("export", help="write one trial as CSV and/or JSON (CSV to stdout when no path is given)")
+    te = tsub.add_parser("export", help="write one trial as CSV and/or JSON (CSV to stdout when neither flag is given; "
+                                        "--csv or --json without a PATH writes <trial name>.csv / .json here)")
     te.add_argument("id", help="trial id, or 'latest'")
-    te.add_argument("--csv", default=None, metavar="PATH")
-    te.add_argument("--json", default=None, metavar="PATH")
+    te.add_argument("--csv", default=None, nargs="?", const="", metavar="PATH")
+    te.add_argument("--json", default=None, nargs="?", const="", metavar="PATH")
     tsub.add_parser("prune", help="apply trials_keep / trials_max_mb now")
     tr.add_argument("--dir", default=None, help=argparse.SUPPRESS)     # tests: a different trials directory
     u = sub.add_parser("ui", help="serve the control page and JSON API")
     u.add_argument("--port", type=int, default=7895)
-    u.add_argument("--host", default=None, help="bind address (default 127.0.0.1; reach it through the froggy-motor tunnel)")
+    u.add_argument("--host", default=None, help="bind address (default 127.0.0.1; froggy-motor.service uses 0.0.0.0 so any "
+                                                 "browser on the network opens it, with the control PIN)")
+    u.add_argument("--also-port", type=int, action="append", default=[],
+                   help="serve the same page on this port too (froggy-motor.service: 80, so the address is just http://froggy.local/)")
     u.add_argument("--no-open", action="store_true", help="do not open a browser (dry run on the Mac)")
     u.add_argument("--camera-port", type=int, default=8889)
     u.add_argument("--locked", action="store_true", help="refuse every ramp and enable (testing the page safely)")
+    u.add_argument("--camera-url", default="", type=_camera_url,
+                   help="drum camera MJPEG URL the page shows in its Camera group (the Mac relay; set by froggy-motor ui)")
+    cr = sub.add_parser("cam-relay", help="Mac only: drum camera H.264 (froggy-zero) to MJPEG on 127.0.0.1, rotated")
+    cr.add_argument("--port", type=int, default=7885)
+    cr.add_argument("--src", action="append", default=None,
+                    help="tcp://host:port of the raw H.264 stream; repeat for fallbacks (default: drum_camera in motor.toml)")
+    cr.add_argument("--rotate", type=int, choices=sorted(ROTATE_VF), default=None,
+                    help="degrees (default: drum_camera_rotate in motor.toml)")
+    cr.add_argument("--parent", type=int, default=0,
+                    help="exit when this pid is gone (froggy-motor ui passes its own, so the relay never outlives it)")
+    ch = sub.add_parser("cam-hub", help="motor Pi: drum camera hub (page picture + per-trial video), froggy-cam-hub.service")
+    ch.add_argument("--host", default="0.0.0.0", help="bind address (default all interfaces: the page loads it from the same host)")
+    ch.add_argument("--port", type=int, default=None, help="default: cam_port in motor.toml (7885)")
+    ch.add_argument("--src", action="append", default=None, help="tcp://host:port, repeat for fallbacks (default: drum_camera)")
+    ch.add_argument("--status-url", default="http://127.0.0.1:7895/api/status",
+                    help="motor program status: a trial id starts a recording, its end stops it ('' = never record)")
+    ch.add_argument("--video-dir-trials", default=None, help=argparse.SUPPRESS)   # tests and the Mac sample run
     return ap
+
+
+def _camera_url(s):
+    if s and not re.match(r"^https?://[^\s\"'<>]+$", s):
+        raise argparse.ArgumentTypeError("camera url must be http(s)://...")
+    return s
+
+
+def cmd_cam_relay(cfg, a):
+    """Serve the drum camera as MJPEG at http://127.0.0.1:<port>/stream.mjpg until SIGTERM / Ctrl-C."""
+    cam = RelayCamera(a.src or cfg.get("drum_camera") or [],
+                      a.rotate if a.rotate is not None else int(cfg.get("drum_camera_rotate", 180)))
+    srv = make_camera_server(cam, a.port, "127.0.0.1")
+    done = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", signal.SIGTERM)):
+        signal.signal(sig, lambda *_: done.set())
+    cam.start(log=ui_log)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    ui_log("drum camera relay on http://127.0.0.1:%d/stream.mjpg (rotate %d)" % (a.port, cam.rotate))
+    def parent_gone():
+        if not a.parent:
+            return False
+        try:
+            os.kill(a.parent, 0)
+            return False
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+    try:
+        while not done.wait(0.5):
+            if parent_gone():
+                ui_log("drum camera relay: parent %d is gone" % a.parent)
+                break
+    finally:
+        cam.stop()
+        srv.shutdown()
+        ui_log("drum camera relay stopped")
+    return 0
+
+
+def cmd_cam_hub(cfg, a):
+    """Motor Pi camera hub until SIGTERM: page picture at :<cam_port>/stream.mjpg and /stats, per-trial video."""
+    port = a.port or int(cfg.get("cam_port", 7885))
+    tdir = a.video_dir_trials or TRIALS_DIR
+    vstore = VideoStore.from_config(cfg, tdir) if cfg.get("video", True) else None
+    cam = HubCamera(a.src or cfg.get("drum_camera") or [], int(cfg.get("drum_camera_rotate", 180)),
+                    fps=float(cfg.get("drum_camera_fps", 30)), vstore=vstore, status_url=a.status_url or None,
+                    preroll_s=cfg.get("video_preroll_s", 2.0), postroll_s=cfg.get("video_postroll_s", 2.0), log=ui_log)
+    srv = make_camera_server(cam, port, a.host)
+    done = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", signal.SIGTERM)):
+        signal.signal(sig, lambda *_: done.set())
+    cam.start(log=ui_log)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    ui_log("camera hub on http://%s:%d/stream.mjpg and /stats (rotate %d, sources %s, video %s)" % (
+        a.host, port, cam.rotate, ", ".join(cam.sources), vstore.dir if vstore else "off"))
+    try:
+        done.wait()
+    finally:
+        cam.stop()
+        # let a closing recording finish its remux (bounded) so a clean stop never leaves raw files
+        t_end = time.monotonic() + 30
+        while cam.closing and time.monotonic() < t_end:
+            time.sleep(0.2)
+        srv.shutdown()
+        ui_log("camera hub stopped")
+    return 0
 
 
 def _setup_signals(on_signal):
@@ -2241,6 +4565,10 @@ def main(argv=None):
         cfg["driver"]["model"] = a.driver
     if a.cmd == "trials":            # files only: no pigpio, no motor lock
         return cmd_trials(TrialStore.from_config(cfg, a.dir), a)
+    if a.cmd == "cam-relay":         # camera only: no pigpio, no motor lock, never touches the motor
+        return cmd_cam_relay(cfg, a)
+    if a.cmd == "cam-hub":           # camera only: no pigpio, no motor lock, never touches the motor
+        return cmd_cam_hub(cfg, a)
     if a.cmd in ("ramp", "speed", "cl-test") and not (0 < a.rpm <= cfg["max_rpm"]):
         print("error: --rpm must be in 0..%d" % cfg["max_rpm"], file=sys.stderr)
         return 2
@@ -2260,6 +4588,8 @@ def main(argv=None):
         if lockf is None:
             if a.cmd == "status":
                 return cmd_status_readonly(cfg, pi, backend, holder)
+            if a.cmd == "stop":              # the boot service holds the motor: stop it through its own page
+                return stop_via_page(holder)
             print("error: the motor is in use by %s; stop it first (froggy-motor stop, or Ctrl-C in its window)"
                   % holder, file=sys.stderr)
             return 4
@@ -2535,12 +4865,17 @@ def cmd_trials(store, a):
         except OSError:
             print("error: no trial %s in %s" % (tid, store.path), file=sys.stderr)
             return 2
-        if not a.csv and not a.json:
-            sys.stdout.write(trial_csv(rec))
+        if a.csv is None and a.json is None:
+            sys.stdout.write(trial_csv(rec, video_info(os.path.join(store.path, "video"), rec["meta"]["id"])))
             return 0
+        stem = trial_file_name(rec["meta"])
+        if a.csv == "":
+            a.csv = stem + ".csv"
+        if a.json == "":
+            a.json = stem + ".json"
         if a.csv:
             with open(a.csv, "w", newline="") as f:
-                f.write(trial_csv(rec))
+                f.write(trial_csv(rec, video_info(os.path.join(store.path, "video"), rec["meta"]["id"])))
             print("wrote %s" % a.csv)
         if a.json:
             with open(a.json, "w") as f:
@@ -2606,21 +4941,76 @@ def cmd_index_test(cfg, ctl, secs, rpm, clock, sleep):
     return 0
 
 
+def _install_pin():
+    """control-pin.txt next to the code: created once with 4 random digits when motor.toml sets no control_pin."""
+    import secrets
+    path = os.path.join(HERE, "control-pin.txt")
+    try:
+        with open(path) as f:
+            v = f.read().strip()
+        if re.match(r"^\d{4,8}$", v):
+            return v
+    except OSError:
+        pass
+    v = "%04d" % secrets.randbelow(10000)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(v + "\n")
+    except OSError:
+        pass
+    return v
+
+
+def pi_power(action):
+    """Machine actions the page may ask for (PIN checked by the server first). Returns (ok, message)."""
+    if action == "poweroff":
+        r = subprocess.run(["sudo", "-n", "systemctl", "poweroff"], stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=10)
+        return r.returncode == 0, "powering off" if r.returncode == 0 else (r.stderr.strip() or "poweroff failed")
+    if action == "hotspot-test":
+        # froggy-net schedules its own revert timer BEFORE switching, so a closed browser cannot strand the Pi
+        r = subprocess.run(["sudo", "-n", "systemd-run", "--collect", "--unit", "froggy-hotspot-test",
+                            "/usr/local/sbin/froggy-net", "test-start"], stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=10)
+        if r.returncode != 0:
+            return False, "Could not start the hotspot test: %s" % (r.stderr.strip()[-200:] or "systemd-run failed")
+        return True, ("In about 5 s this machine leaves its normal Wi-Fi and becomes the hotspot 'froggy' for 5 "
+                      "minutes. Join it and open http://10.42.0.1/ . After 5 minutes it goes back by itself.")
+    return False, "unknown action"
+
+
 def cmd_ui(cfg, ctl, a, dry, stop_ev, backend):
-    # loopback only: the Mac reaches it through the SSH tunnel, nothing on campus Wi-Fi can
+    # default loopback only (a hand-started run reached through an SSH tunnel); froggy-motor.service passes
+    # --host 0.0.0.0 so laptops and phones on the machine's Wi-Fi reach the page (PIN-gated for motion)
     host = a.host or "127.0.0.1"
     camera = None if dry or not cfg.get("camera", True) else Camera(cfg["camera_cmd"])
     label = "%s, %s, 1/%d step" % (backend, cfg["motor"], cfg["microstep"])
     ctl.log_dir = os.path.join(HERE, "logs")
     ctl.out = ui_log
+    ctl.camera_url = a.camera_url
     if a.locked:
         ctl.locked = True
         ctl._ena(False)
         label += ", LOCKED: ramps refused"
     if not dry and camera is None:
         label += ", no camera (camera = false)"
-    srv = make_server(ctl, host, a.port, dry, camera, label, show_camera=bool(cfg.get("camera", True)))
+    pin = control_pin(cfg)
+    if not pin and not dry and os.environ.get("FROGGY_CONTROL_PIN") is None:
+        pin = _install_pin()          # live and no PIN configured: a random 4 digits, kept on the Pi
+    gate = PinGate(pin, None if dry else os.path.join(HERE, ".pin-secret"), cfg.get("pin_max_tries", 5),
+                   cfg.get("pin_lockout_s", 60))
+    ctl.ports = [a.port] + list(a.also_port)
+    power = None if dry else pi_power
+    srv = make_server(ctl, host, a.port, dry, camera, label, show_camera=bool(cfg.get("camera", True)),
+                      pin_gate=gate, power=power)
     servers = [srv]
+    for ap in a.also_port:
+        try:
+            servers.append(make_server(ctl, host, ap, dry, camera, label, show_camera=bool(cfg.get("camera", True)),
+                                       pin_gate=gate, power=power))
+        except OSError as e:
+            ui_log("port %d not served: %s" % (ap, e))
     if camera is not None:
         try:
             servers.append(make_camera_server(camera, a.camera_port, host))

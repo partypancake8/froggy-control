@@ -2,7 +2,9 @@
 //  - Nothing that moves the motor is sent on load, reload or on a timer. Only /api/status is polled.
 //  - START (or APPLY) asks for a one-time token (POST /api/arm) inside the click handler, then sends the run call.
 //  - The first START after each page load needs a second click on "Yes, spin the motor" in the confirm dialog.
-//  - STOP and EMERGENCY STOP never need a token or a confirmation.
+//  - STOP and EMERGENCY STOP never need a token, a confirmation or the control PIN.
+//  - Anything that starts or changes motion needs the control PIN once per browser: the server answers 401 and the
+//    page asks for it, then repeats the request once. Downloads and viewing never need it.
 //  - START/APPLY is disabled while the link to the motor server is down.
 (function () {
   'use strict';
@@ -23,7 +25,7 @@
     confirm: $('confirm'), confirmTxt: $('confirmtxt'), yes: $('confirmyes'), no: $('confirmno'),
     start: $('start'), stop: $('stop'), estop: $('estop'), msg: $('msg'),
     rCmd: $('r_cmd'), rEnc: $('r_enc'), rFerr: $('r_ferr'), rFerrPct: $('r_ferrpctv'), rEncU: $('r_encu'), rState: $('r_state'),
-    rElapsed: $('r_elapsed'), ferrTile: $('ferrtile'), cam: $('cam'), camWrap: $('camwrap'), camLbl: $('camlbl'),
+    rElapsed: $('r_elapsed'), ferrTile: $('ferrtile'), cam: $('cam'), camWrap: $('camwrap'), camLbl: $('camlbl'), camFps: $('camfps'),
     lDrv: $('l_drv'), rDrv: $('r_drv'), lEstop: $('l_estop'), rEstop: $('r_estop'), lAlarm: $('l_alarm'), rAlarm: $('r_alarm'),
     lPulses: $('l_pulses'), rPulses: $('r_pulses'), lRun: $('l_run'), rRun: $('r_run'),
     pDriver: $('p_driver'), pLoop: $('p_loop'), pPpr: $('p_ppr'), pMax: $('p_max'), pAcc: $('p_acc'), pEnc: $('p_enc'), pPins: $('p_pins'),
@@ -34,8 +36,28 @@
     limits: $('diaglimits'), stopReason: $('diagstop'), summary: $('diagsummary'),
     csvWrap: $('diagcsv'), csv: $('csvlink'), logTail: $('logtail'), raw: $('rawjson'),
     camCap: $('camcap'), camGrp: $('camgrp'), trendTtl: $('trendttl'), tLive: $('t_live'),
-    tBody: $('tbody'), tCsv: $('t_csv'), tPdf: $('t_pdf'), tShow: $('t_show'), tMsg: $('tmsg'), tDl: $('t_dl')
+    tBody: $('tbody'), tCsv: $('t_csv'), tPdf: $('t_pdf'), tShow: $('t_show'), tMsg: $('tmsg'), tDl: $('t_dl'),
+    viewSeg: $('viewseg'), motorPanel: document.querySelector('main.panel:not(.labpanel)'), labPanel: $('labpanel'),
+    labLeft: $('lableft'), labSide: $('labside'), labLog: $('lablog'), labMsg: $('labmsg'),
+    labName: $('labname'), labNameLbl: $('labnamelbl'), labSum: $('labsum'), labRpm: $('labrpm'), labRamp: $('labramp'),
+    labDirSeg: $('labdirseg'), labStart: $('labstart'), labStop: $('labstop'), labSlip: $('labslip'), labMissing: $('labmissing'),
+    labNewFrog: $('labnewfrog'), labNotes: $('lab_notes'), labNotesRow: $('labnotesrow'), labTrial: $('labtrial'),
+    labOut: $('labout'), labOutSeg: $('laboutseg'), labOutTxt: $('labouttxt'), labSave: $('labsave'), labSaveLbl: $('labsavelbl'),
+    labCancel: $('labcancel'), labOutMsg: $('laboutmsg'),
+    lvRpm: $('lv_rpm'), lvG: $('lv_g'), lvElapsed: $('lv_elapsed'), lvState: $('lv_state'), lvSlip: $('lv_slip'), lvNum: $('lv_num'),
+    labBody: $('labbody'), labCsv: $('lab_csv'), labTCsv: $('lab_tcsv'), labTMsg: $('labtmsg'),
+    labSpecies: $('labspecies'), labSurfaces: $('labsurfaces'), radius: $('lab_radius_mm'),
+    camRec: $('camrec'), tVid: $('t_vid'), tAll: $('t_all'), labTPdf: $('lab_tpdf'), labTVid: $('lab_tvid'),
+    setupBtn: $('setupbtn'), setupBody: $('setupbody'), setupClose: $('setupclose'), setupDot: $('setupdot'),
+    hRows: $('hrows'), hAddr: $('h_addr'), hAddrNote: $('h_addrnote'), hHotspot: $('h_hotspot'), hForget: $('h_forget'),
+    hOff: $('h_off'), hMsg: $('h_msg'),
+    pinDlg: $('pindlg'), pinForm: $('pinform'), pinField: $('pinfield'), pinMsg: $('pinmsg'), pinTxt: $('pintxt'),
+    pinCancel: $('pincancel'),
+    askDlg: $('askdlg'), askTtl: $('askttl'), askTxt: $('asktxt'), askYes: $('askyes'), askNo: $('askno'),
+    offDlg: $('offdlg'), offTxt: $('offtxt'), offBig: $('offbig'),
+    labDet: $('labdet'), hdrDet: $('hdrdet')
   };
+  var NOLINK = 'Server not reachable. Check that the machine is on and this device is on the same Wi-Fi.';
 
   var MODES = {
     speed: { call: '/api/speed', hint: 'Ramps to the speed and holds until you press STOP.' },
@@ -59,7 +81,7 @@
     u.setAttribute('href', SPRITE + name); svg.appendChild(u); return svg;
   }
 
-  function msg(t) { el.msg.textContent = t; }
+  function msg(t) { el.msg.textContent = t; if (el.labMsg) el.labMsg.textContent = t; }    // Motor and Lab message boxes
   function num(x) { var v = parseFloat(x); return isFinite(v) ? v : NaN; }
   function fmt(v, d) {
     if (v == null || !isFinite(v)) return '--';
@@ -67,14 +89,49 @@
     return /^-0(\.0+)?$/.test(t) ? t.slice(1) : t;      // never show "-0.00"
   }
 
-  async function api(path, body) {
+  async function api(path, body, retried) {
     var opts = body === undefined ? { cache: 'no-store' }
       : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
     var r = await fetch(API + path, opts);
     var j = {};
     try { j = await r.json(); } catch (e) { j = { ok: false, error: 'bad reply (' + r.status + ')' }; }
+    if (r.status === 401 && j.pin_required && !retried && body !== undefined) {
+      // the control PIN, once per browser: ask, then send the same request once more
+      if (await askPin()) return api(path, body, true);
+      return { ok: false, error: 'Nothing was started: the control PIN was not entered.' };
+    }
     return j;
   }
+
+  // ---------- control PIN dialog ----------
+  var pinWait = null;
+  function askPin(why) {
+    if (pinWait) return pinWait.p;
+    var w = {}; w.p = new Promise(function (res) { w.res = res; }); pinWait = w;
+    el.pinTxt.textContent = why || 'Enter the control PIN to start the motor. You only need it once on this device. STOP and EMERGENCY STOP never need a PIN.';
+    el.pinMsg.textContent = ''; el.pinField.value = '';
+    el.pinDlg.hidden = false; el.pinField.focus();
+    return w.p;
+  }
+  function pinDone(ok) {
+    el.pinDlg.hidden = true;
+    var w = pinWait; pinWait = null;
+    if (w) w.res(ok);
+  }
+  el.pinForm.addEventListener('submit', async function (e) {
+    e.preventDefault();
+    var v = el.pinField.value.trim(); if (!v) { el.pinMsg.textContent = 'Type the PIN first.'; return; }
+    el.pinMsg.textContent = 'Checking...';
+    try {
+      var r = await fetch(API + '/api/pin', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: v }) });
+      var j = await r.json();
+      if (j.ok) { pinState.ok = true; pinDone(true); renderSetup(); return; }
+      el.pinMsg.textContent = j.error || 'Wrong PIN.'; el.pinField.value = ''; el.pinField.focus();
+    } catch (err) { el.pinMsg.textContent = NOLINK; }
+  });
+  el.pinCancel.addEventListener('click', function () { pinDone(false); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && !el.pinDlg.hidden) pinDone(false); });
+  var pinState = { required: null, ok: null };
 
   // ---------- radio groups ----------
   function setSeg(seg, attr, val) {
@@ -165,7 +222,7 @@
       else msg(j.error || 'The server refused the command.');
       if (j.status) render(j.status);
     } catch (err) {
-      msg('Server not reachable. Keep froggy-motor ui running.');
+      msg('Server not reachable. Check that the machine is on and this device is on the same Wi-Fi.');
     } finally { state.busy = false; renderButtons(); }
   }
 
@@ -174,7 +231,7 @@
       var j = await api(path, body || {});
       msg(j.ok ? okText : (j.error || 'Request failed.'));
       if (j.status) render(j.status);
-    } catch (err) { msg('Server not reachable. Keep froggy-motor ui running.'); }
+    } catch (err) { msg('Server not reachable. Check that the machine is on and this device is on the same Wi-Fi.'); }
   }
   el.stop.addEventListener('click', function () { hideConfirm(); simple('/api/stop', {}, 'Stopping with normal deceleration.'); });
   el.estop.addEventListener('click', function () { hideConfirm(); simple('/api/estop', {}, 'EMERGENCY STOP sent.'); });
@@ -196,6 +253,7 @@
     el.start.disabled = state.busy || link.mode === 'down';
     el.dirSeg.querySelectorAll('button').forEach(function (b) { b.disabled = state.running; });
     el.modeSeg.querySelectorAll('button').forEach(function (b) { b.disabled = state.running; });
+    labButtons();
   }
 
   // ---------- connection ----------
@@ -359,6 +417,8 @@
     el.cStop.textContent = s.last_stop_reason || 'none';
     el.cSum.textContent = s.summary ? String(s.summary).replace(/^summary:\s*/, '').replace(/,?\s*log \S+$/, '') : 'none yet';
     trialsOnStatus(s);
+    renderDetector(s);
+    labRender(s);
 
     if (!el.diagBody.hidden) {
       el.limits.textContent = 'Limits: ' + (s.limits || 'n/a');
@@ -387,10 +447,179 @@
       var s = await r.json();
       link.lastOk = Date.now(); link.missed = 0;
       render(s); record(s);
+      if (s.pin_required != null) { pinState.required = s.pin_required; pinState.ok = s.pin_ok; }
     } catch (e) { link.missed++; }
     renderLink();
     draw();
     setTimeout(poll, POLL_MS);
+  }
+
+  // ---------- Setup and help: health of every part a person can check, the address to type, shut down ----------
+  var health = { h: null, busy: false, clockTried: false, off: false };
+  function fetchHealth() {
+    if (health.busy || health.off) return;
+    health.busy = true;
+    fetch(API + '/api/health', { cache: 'no-store' }).then(function (r) { return r.json(); })
+      .then(function (h) {
+        health.h = h;
+        if (h.pin_required != null) { pinState.required = h.pin_required; pinState.ok = h.pin_ok; }
+        // no clock battery and no internet: set the clock from this device once, so trial times are right
+        if (h.pi && h.clock_synced === false && !health.clockTried) {
+          health.clockTried = true;
+          fetch(API + '/api/clock', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ epoch_ms: Date.now() }) })
+            .then(function (r) { return r.json(); }).then(function (j) { health.clockSet = !!j.set; }).catch(function () {});
+        }
+        renderSetup();
+      })
+      .catch(function () { health.h = null; renderSetup(); })
+      .then(function () { health.busy = false; });
+  }
+  function hrow(led, name, val, todo) {
+    var r = document.createElement('div'); r.className = 'hrow';
+    var l = document.createElement('span'); l.className = 'led ' + led; r.appendChild(l);
+    var n = document.createElement('span'); n.className = 'hname'; n.textContent = name; r.appendChild(n);
+    var v = document.createElement('span'); v.className = 'hval'; v.textContent = val; r.appendChild(v);
+    var d = document.createElement('p'); d.className = 'hdo'; d.textContent = todo || ''; r.appendChild(d);
+    return r;
+  }
+  function addressFor(h) {
+    var port = location.port && location.port !== '80' ? ':' + location.port : '';
+    if (!h || !h.pi) return { main: location.protocol + '//' + location.host + '/', ip: '' };
+    var a = (h.addresses || []).filter(function (x) { return x.iface === 'wlan0'; })[0] || (h.addresses || [])[0];
+    return { main: 'http://' + (h.mdns_name || 'froggy.local') + '/', ip: a ? 'http://' + a.ip + '/' : '', port: port };
+  }
+  function setupRows() {
+    var s = state.st, h = health.h, c = camInfo.last, rows = [], bad = 0, warn = 0;
+    function add(led, name, val, todo) { if (led === 'r' || led === 'e') bad++; else if (led === 'a') warn++; rows.push(hrow(led, name, val, todo)); }
+    if (!s || link.mode === 'down') {
+      add('r', 'Motor box', 'not reachable', 'Check that the motor box is plugged in and this device is on the same Wi-Fi. It takes about a minute to start.');
+    } else {
+      add('g', 'Motor box', 'running' + (s.dry_run ? ' (dry run on a computer, no motor)' : '') + (s.software ? ', software ' + s.software : ''));
+      var alarm = s.alarm_latched || s.phase === 'alarm' || s.phase === 'fault';
+      if (alarm) add('r', 'Motor alarm', 'ALARM', 'The motor driver reports a fault. Press EMERGENCY STOP, shut down, unplug for 10 s, and check the motor cable before starting again.');
+      else add('g', 'Motor alarm', s.alm_wired === false ? 'clear (alarm wire not fitted)' : 'clear');
+      if (s.estop) add('e', 'Emergency stop', 'PRESSED', 'Twist the red button to release it, then press STOP on this page.');
+      else if (s.estop_latched) add('a', 'Emergency stop', 'latched', 'Press STOP on this page to clear it before the next start.');
+      else add('g', 'Emergency stop', 'ready');
+    }
+    if (s && s.cam_port == null && !(typeof s.camera_url === 'string' && s.camera_url)) add('dg', 'Camera Pi', s.dry_run ? 'not used in this dry run' : 'not set up');
+    else if (!c) add('r', 'Camera Pi', 'camera service not answering', 'The camera service on the motor box is not running. Shut down and start the machine again.');
+    else if (c.camera_found === false) add('r', 'Camera Pi', 'not found', 'Camera Pi not found: check the drum battery is charged and switched on, then wait a minute.');
+    else {
+      add('g', 'Camera Pi', 'found' + (c.source ? ' at ' + String(c.source).replace(/^tcp:\/\//, '') : ''));
+      var f = typeof c.fps === 'number' ? c.fps : null, lv = f == null ? null : fpsLevel(f, null);
+      if (f == null) add('dg', 'Camera speed', 'no picture open');
+      else if (lv === 2) add('g', 'Camera speed', Math.round(f) + ' fps');
+      else if (lv === 1) add('a', 'Camera speed', Math.round(f) + ' fps (slow)', 'The picture is slow. Close other camera pages, or move the Wi-Fi router closer to the machine.');
+      else add('r', 'Camera speed', Math.round(f) + ' fps (stalled)', 'The picture has stopped. Check the drum battery; the picture comes back by itself within a few seconds.');
+      if (c.video_room_min != null) {
+        var room = Math.round(c.video_room_min);
+        if (c.rec_note) add('a', 'Trial video', c.rec_note, 'Videos are recorded for every run. Download the videos you need, then old ones are removed automatically.');
+        else if (room < 30) add('a', 'Trial video', 'room for about ' + room + ' min', 'The memory card is nearly full. Download the videos you need; the oldest are removed first.');
+        else add('g', 'Trial video', (c.recording ? 'recording now, ' : '') + 'room for about ' + room + ' min (' + (c.video_count || 0) + ' saved)');
+      }
+    }
+    if (h && h.pi) {
+      if (h.wifi_mode === 'hotspot') add('g', 'Network', 'own Wi-Fi "froggy"' + (h.hotspot_test ? ' (5 minute test, goes back by itself)' : ''));
+      else if (h.wifi_mode === 'client') add('g', 'Network', 'Wi-Fi ' + (h.wifi_name || ''));
+      else add('r', 'Network', 'no Wi-Fi', 'Shut down and start again. Away from the usual Wi-Fi the machine makes its own Wi-Fi called "froggy".');
+      if (h.hotspot_password) add('g', 'Machine Wi-Fi', 'froggy, password ' + h.hotspot_password);
+      else if (h.hotspot_password === null) add('dg', 'Machine Wi-Fi', 'froggy (the password shows here after the control PIN is entered)');
+      if (h.net_mode === 'hotspot') add('g', 'Start-up network', 'always its own Wi-Fi "froggy"');
+      else if (h.net_mode === 'fallback') add('g', 'Start-up network', 'a known Wi-Fi, else its own Wi-Fi "froggy" after 45 s');
+      if (h.camera_key === 'changed') add('a', 'Camera Pi control', 'camera Pi key changed', 'Shut down cannot switch off the camera Pi. On the motor box run: bash pi/install.sh --zero-hostkey-scan 10.42.0.2');
+      else if (h.camera_key === 'none') add('dg', 'Camera Pi control', 'not paired: Shut down switches off the motor box only');
+      if (h.clock_synced) add('g', 'Clock', 'set from the internet');
+      else if (health.clockSet) add('g', 'Clock', 'set from this device');
+      else add('a', 'Clock', 'not set from the internet', 'Trial times may be off. This page sets the clock from your device when it opens.');
+      if (h.throttled && h.throttled !== '0x0') add('a', 'Power supply', 'too weak (' + h.throttled + ')', 'Use the original power supply for the motor box.');
+      if (h.temp_c != null && h.temp_c >= 80) add('a', 'Motor box temperature', Math.round(h.temp_c) + ' C', 'Let it cool down and keep its vents open.');
+    } else if (h && !h.pi) add('dg', 'Network', 'running on a computer (dry run)');
+    if (pinState.required === false) add('a', 'Control PIN', 'none set', 'Anyone on this Wi-Fi can start the motor. Set control_pin in motor.local.toml.');
+    else if (pinState.ok) add('g', 'Control PIN', 'unlocked on this device' + (h && h.control_pin ? ' (PIN ' + h.control_pin + ')' : ''));
+    else if (pinState.required) add('g', 'Control PIN', 'locked: the first START asks for it');
+    return { rows: rows, bad: bad, warn: warn };
+  }
+  function renderSetup() {
+    var r = setupRows();
+    el.setupDot.hidden = !(r.bad || r.warn);
+    el.setupDot.className = 'tbdot' + (r.bad ? ' bad' : '');
+    if (el.setupBody.hidden) return;
+    el.hRows.replaceChildren.apply(el.hRows, r.rows);
+    var a = addressFor(health.h);
+    el.hAddr.textContent = a.main + (a.ip ? '   or   ' + a.ip : '');
+    el.hAddrNote.textContent = a.ip ? 'Type either address into a browser on any laptop or phone on the same Wi-Fi. On some campus networks only the number works.'
+      : 'Type this address into a browser on any laptop or phone on the same network.';
+    el.hForget.disabled = !pinState.ok;
+  }
+  function toggleSetup(force) {
+    var open = force != null ? force : el.setupBody.hidden;
+    el.setupBody.hidden = !open;
+    el.setupBtn.setAttribute('aria-expanded', String(open));
+    if (open && !el.diagBody.hidden) toggleDiag();
+    if (open) fetchHealth();
+    renderSetup();
+  }
+  el.setupBtn.addEventListener('click', function () { toggleSetup(); });
+  el.setupClose.addEventListener('click', function () { toggleSetup(false); });
+  setInterval(function () { if (!el.setupBody.hidden || !health.h) fetchHealth(); else renderSetup(); }, 3000);
+  setInterval(fetchHealth, 30000);
+  function hmsg(t) { el.hMsg.textContent = t; }
+
+  var askDo = null;
+  function ask(title, text, yes, fn) {
+    el.askTtl.textContent = title; el.askTxt.textContent = text; el.askYes.textContent = yes;
+    askDo = fn; el.askDlg.hidden = false; el.askNo.focus();
+  }
+  el.askNo.addEventListener('click', function () { el.askDlg.hidden = true; askDo = null; });
+  el.askYes.addEventListener('click', function () { el.askDlg.hidden = true; var f = askDo; askDo = null; if (f) f(); });
+
+  el.hForget.addEventListener('click', async function () {
+    try { await api('/api/pin/forget', {}); pinState.ok = false; hmsg('This device will ask for the PIN again at the next START.'); }
+    catch (e) { hmsg(NOLINK); }
+    renderSetup();
+  });
+  el.hHotspot.addEventListener('click', function () {
+    ask('Test hotspot', 'For 5 minutes the machine leaves this Wi-Fi and makes its own Wi-Fi called "froggy". This page loses its connection. ' +
+        'Join "froggy" and open http://10.42.0.1/ to check it, then the machine goes back to the normal Wi-Fi by itself.', 'Start test', async function () {
+      try { var j = await api('/api/hotspot/test', {}); hmsg(j.ok ? (j.message || 'Hotspot test started.') : (j.error || 'Hotspot test refused.')); }
+      catch (e) { hmsg(NOLINK); }
+    });
+  });
+  el.hOff.addEventListener('click', function () {
+    ask('Shut down', 'This stops the motor, turns off the camera on the drum, then turns off the motor box. Saved trials and videos are kept. ' +
+        'Wait for the page to say it is safe before unplugging.', 'Shut down', shutDown);
+  });
+  async function shutDown() {
+    var j;
+    try { j = await api('/api/shutdown', {}); } catch (e) { hmsg(NOLINK); return; }
+    if (!j.ok) { hmsg(j.error || 'Shut down refused.'); return; }
+    el.offDlg.hidden = false;
+    var steps = (j.steps || []).join(', ') + '.';
+    if (j.dry_run) {
+      el.offTxt.textContent = 'Dry run: ' + steps + ' On the machine the motor box would now turn off.';
+      el.offBig.textContent = 'Nothing was turned off.';
+      setTimeout(function () { el.offDlg.hidden = true; }, 6000);
+      return;
+    }
+    health.off = true;
+    var camLine = j.camera_off ? 'The camera on the drum is turning off.' : 'The camera on the drum did not answer: switch its battery off by hand after this.';
+    el.offTxt.textContent = steps.charAt(0).toUpperCase() + steps.slice(1) + ' ' + camLine + ' The motor box is turning off now: its green light flashes, then goes dark.';
+    el.offBig.textContent = 'Do not unplug yet.';
+    var gone = 0, t0 = Date.now();
+    (function watch() {
+      fetch(API + '/api/status', { cache: 'no-store' }).then(function () { gone = 0; }, function () { gone++; })
+        .then(function () {
+          if (gone >= 3 || Date.now() - t0 > 90000) {
+            var left = 15;
+            (function count() {
+              if (left > 0) { el.offBig.textContent = 'Almost done: wait ' + left + ' s more.'; left--; setTimeout(count, 1000); return; }
+              el.offTxt.textContent = 'The motor box and the camera are off. Only the red power light on the motor box stays on.' + (j.camera_off ? '' : ' Switch off the drum camera battery by hand.');
+              el.offBig.textContent = 'Safe to unplug now.';
+            })();
+          } else setTimeout(watch, 2000);
+        });
+    })();
   }
 
   // ---------- theme: night is the default, day is the alternate; only a saved toggle changes it ----------
@@ -414,7 +643,9 @@
   // ---------- camera view (Closed-loop test group) ----------
   // The stream is requested only when /api/status says a camera is present; otherwise the placeholder stays.
   // The label text is set here, not in index.html: test_motor.py asserts the served page never names it when camera = false.
-  var camOn = false;
+  // The drum camera is on its own Pi Zero; `froggy-motor ui` runs a relay on the viewing Mac and the status
+  // carries its address in camera_url. That wins over the motor Pi's own /stream.mjpg (none on the bench Pi).
+  var camOn = '', camRetry = null;
   el.camCap.textContent = 'Camera';
   el.camGrp.setAttribute('aria-label', 'Camera');
   // camera-off icon above the label; added here (not in index.html) for the same no-camera-name rule
@@ -423,14 +654,68 @@
   camLblTxt.textContent = 'Camera: not connected';
   el.cam.alt = 'Camera view of the turntable';
   function camPresent(s) { return s.camera === true || s.camera_ok === true || s.has_camera === true || s.camera_present === true; }
+  // Since 2026-12-02 the camera hub runs on the motor Pi itself: same host as this page, port cam_port (7885), so
+  // the picture works from any device that opened the page, by name or by address. An explicit camera_url (an old
+  // Mac relay) still wins.
+  function camSrc(s) {
+    if (typeof s.camera_url === 'string' && /^https?:\/\//.test(s.camera_url)) return s.camera_url;
+    if (s.cam_port && location.hostname) return location.protocol + '//' + location.hostname + ':' + s.cam_port + '/stream.mjpg';
+    return camPresent(s) ? API + '/stream.mjpg' : '';
+  }
+  // fps chip colour against the camera's nominal 30 fps: green from FPS_OK, amber from FPS_WARN, red below or stalled.
+  // The number is the hub's 2 s rolling count; FPS_HYST keeps the colour from flickering on a threshold.
+  var FPS_OK = 27, FPS_WARN = 15, FPS_HYST = 1;
+  function fpsLevel(f, prev) {
+    if (!(f > 0)) return 0;
+    var lvl = f >= FPS_OK ? 2 : f >= FPS_WARN ? 1 : 0;
+    if (prev != null && lvl < prev && f >= [FPS_WARN, FPS_OK][prev - 1] - FPS_HYST) return prev;   // dropping: only when clearly below
+    return lvl;
+  }
+  var FPS_CLS = ['lvl-bad', 'lvl-warn', 'lvl-ok'];
+  // The relay's /info (same origin as camera_url) says which relay process is serving, and its fps. A multipart img whose
+  // stream ends just freezes on its last frame, so when the relay restarts (new boot) or comes back after being
+  // unreachable, the img is reopened. Only GETs to the relay; nothing here talks to the motor.
+  var camInfo = { boot: null, down: false, busy: false, last: null, lvl: null };
+  function camReopen() { if (camOn) el.cam.src = camOn + (camOn.indexOf('?') < 0 ? '?' : '&') + 't=' + Date.now(); }
+  setInterval(function () {
+    if (!camOn || !/^https?:\/\//.test(camOn) || !window.fetch || camInfo.busy) return;
+    camInfo.busy = true;
+    fetch(camOn.replace(/\/stream\.mjpg.*$/, '/info'), { cache: 'no-store' })   // /info = /stats on the hub
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        var reopen = camInfo.down || (camInfo.boot !== null && j.boot !== camInfo.boot);
+        camInfo.boot = j.boot; camInfo.down = false;
+        camInfo.last = j;
+        // frames the relay actually wrote out per second (0 when stalled); never left showing a stale number
+        if (typeof j.fps === 'number' && isFinite(j.fps)) {
+          camInfo.lvl = fpsLevel(j.fps, camInfo.lvl);
+          el.camFps.textContent = Math.round(j.fps) + ' fps'; el.camFps.hidden = false;
+          el.camFps.className = 'camfps ' + FPS_CLS[camInfo.lvl];
+        } else { el.camFps.hidden = true; camInfo.lvl = null; }
+        el.camRec.hidden = !j.recording;
+        if (j.recording) el.camRec.textContent = 'REC ' + (j.rec_s != null ? Math.round(j.rec_s) + ' s' : '');
+        if (j.camera_found === false && el.camWrap.getAttribute('data-cam') !== 'live') camLblTxt.textContent = 'Camera Pi not found: check the drum battery';
+        if (reopen) camReopen();
+      })
+      .catch(function () { camInfo.down = true; camInfo.last = null; el.camFps.hidden = true; el.camRec.hidden = true; })
+      .then(function () { camInfo.busy = false; });
+  }, 1000);
   function renderCamera(s) {
-    var want = camPresent(s);
+    var want = camSrc(s);
     if (want === camOn) return;
     camOn = want;
+    el.camFps.hidden = true;
+    clearTimeout(camRetry);
     if (want) {
       el.cam.onload = function () { el.cam.hidden = false; el.camWrap.setAttribute('data-cam', 'live'); };
-      el.cam.onerror = function () { el.cam.hidden = true; el.camWrap.setAttribute('data-cam', 'none'); camLblTxt.textContent = 'Camera: no stream'; };
-      el.cam.src = API + '/stream.mjpg';
+      el.cam.onerror = function () {
+        el.cam.hidden = true; el.camWrap.setAttribute('data-cam', 'none');
+        camLblTxt.textContent = camInfo.last && camInfo.last.camera_found === false ? 'Camera Pi not found: check the drum battery' : 'Camera: no stream';
+        // relay starting or camera rebooting: try again while this is still the wanted stream
+        clearTimeout(camRetry);
+        camRetry = setTimeout(function () { if (camOn === want) el.cam.src = want + (want.indexOf('?') < 0 ? '?' : '&') + 't=' + Date.now(); }, 3000);
+      };
+      el.cam.src = want;
     } else {
       el.cam.removeAttribute('src'); el.cam.hidden = true;
       el.camWrap.setAttribute('data-cam', 'none'); camLblTxt.textContent = 'Camera: not connected';
@@ -583,12 +868,41 @@
     });
     renderTrialButtons();
   }
+  // download file name: the automatic lab name for Lab view trials, froggy-trial-<id> for the rest
+  function fileStem(id) {
+    var e = trials.list.filter(function (t) { return t.id === id; })[0] || labLog.rows.filter(function (r) { return r.trial_id === id; })[0];
+    var n = e && (e.lab ? e.lab.name : e.name);
+    return n || 'froggy-trial-' + id;
+  }
   function selectedSaved() {
     return trials.sel && trials.sel !== trials.curId ? trials.sel : null;
   }
+  // Exports work on the selected row, or on the newest saved trial when nothing is selected, so the buttons are
+  // usable at once (2026-12-02: they used to stay disabled until a row was clicked, which read as broken).
+  function exportTarget() {
+    var id = selectedSaved();
+    if (id) return { id: id, how: 'selected' };
+    var t = trials.list.filter(function (x) { return x.id !== trials.curId; })[0];
+    return t ? { id: t.id, how: 'newest' } : null;
+  }
+  function entryOf(id) { return trials.list.filter(function (t) { return t.id === id; })[0] || null; }
+  function hasVideo(id) {
+    var e = entryOf(id); if (e) return !!e.video;
+    var r = labLog.rows.filter(function (x) { return x.trial_id === id; })[0];
+    return !!(r && (r.video === true || r.video === 'True'));
+  }
   function renderTrialButtons() {
-    var ok = !!selectedSaved() && !trials.loading;
-    el.tCsv.disabled = el.tPdf.disabled = el.tShow.disabled = !ok;
+    var tg = exportTarget(), ok = !!tg && !trials.loading;
+    el.tCsv.disabled = el.tPdf.disabled = !ok;
+    el.tVid.disabled = !ok || !hasVideo(tg.id);
+    el.tVid.title = ok && !hasVideo(tg.id) ? 'No video for this trial' : '';
+    el.tShow.disabled = !selectedSaved() || trials.loading;
+    el.tAll.disabled = !trials.list.length;
+    if (ok && !selectedSaved() && !el.tMsg.dataset.busy) tmsg('Exports: newest trial. Click a row for another.');
+  }
+  function download(href, name, say) {
+    el.tDl.href = API + href; el.tDl.download = name; el.tDl.click();
+    say('Download: ' + name);
   }
   el.tBody.addEventListener('click', function (e) {
     var tr = e.target.closest('tr'); if (!tr || !tr.dataset.id) return;
@@ -599,11 +913,15 @@
   });
 
   el.tCsv.addEventListener('click', function () {
-    var id = selectedSaved(); if (!id) return;
-    el.tDl.href = API + '/api/trials/' + id + '.csv';
-    el.tDl.download = 'froggy-trial-' + id + '.csv';
-    el.tDl.click();
-    tmsg('CSV download: froggy-trial-' + id + '.csv');
+    var tg = exportTarget(); if (!tg) return;
+    download('/api/trials/' + tg.id + '.csv', fileStem(tg.id) + '.csv', tmsg);
+  });
+  el.tVid.addEventListener('click', function () {
+    var tg = exportTarget(); if (!tg || !hasVideo(tg.id)) return;
+    download('/api/trials/' + tg.id + '.mp4', fileStem(tg.id) + '.mp4', tmsg);
+  });
+  el.tAll.addEventListener('click', function () {
+    download('/api/trials.csv', stamp(new Date()) + '_all-trials.csv', tmsg);
   });
 
   async function fetchTrial(id) {
@@ -616,17 +934,23 @@
     return (rec.samples || []).map(function (row) { var v = i < 0 ? null : row[i]; return v == null ? null : +v; });
   }
 
+  // replay a saved trial in the Trend chart (Motor view Show, Lab view row selection)
+  async function showTrial(id, say) {
+    var rec = await fetchTrial(id);
+    view = { id: id, t: column(rec, 't_s'), c: column(rec, 'rpm_cmd'), e: column(rec, 'rpm_encoder') };
+    var lab = rec.meta.lab;
+    el.trendTtl.textContent = lab && lab.name ? 'Trial ' + lab.name + ', ' + fmt(rec.meta.rpm, 0) + ' rpm target'
+      : 'Trial ' + hhmmss(rec.meta.start_epoch) + ' (' + id + '), ' + (rec.meta.mode || '') + ' ' + fmt(rec.meta.rpm, 0) + ' rpm';
+    el.tLive.hidden = false;
+    remakeChart();
+    say('Trend shows trial ' + (lab && lab.name ? lab.name : id) + '. Press Live to return.');
+    return rec;
+  }
   el.tShow.addEventListener('click', async function () {
     var id = selectedSaved(); if (!id) return;
     trials.loading = true; renderTrialButtons();
     try {
-      var rec = await fetchTrial(id);
-      view = { id: id, t: column(rec, 't_s'), c: column(rec, 'rpm_cmd'), e: column(rec, 'rpm_encoder') };
-      el.trendTtl.textContent = 'Trial ' + hhmmss(rec.meta.start_epoch) + ' (' + id + '), ' + (rec.meta.mode || '') + ' ' +
-        fmt(rec.meta.rpm, 0) + ' rpm';
-      el.tLive.hidden = false;
-      remakeChart();
-      tmsg('Trend shows trial ' + id + '. Press Live to return.');
+      await showTrial(id, tmsg);
     } catch (err) { tmsg('Could not load trial ' + id + ': ' + err.message); }
     finally { trials.loading = false; renderTrialButtons(); }
   });
@@ -641,7 +965,7 @@
     var raw = span / n, p = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / p;
     return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p;
   }
-  function chartPng(w, h, t, series, yLabel, sym) {
+  function chartPng(w, h, t, series, yLabel, sym, mark) {
     var cv = document.createElement('canvas'); cv.width = w; cv.height = h;
     var g = cv.getContext('2d');
     g.fillStyle = '#ffffff'; g.fillRect(0, 0, w, h);
@@ -685,6 +1009,12 @@
       }
       g.stroke();
     });
+    if (mark && mark.t != null && isFinite(mark.t)) {        // the marked slip: a dashed red line with its label
+      g.strokeStyle = '#c00000'; g.lineWidth = 3; g.setLineDash([12, 8]);
+      g.beginPath(); g.moveTo(X(mark.t), T); g.lineTo(X(mark.t), T + ph); g.stroke(); g.setLineDash([]);
+      g.fillStyle = '#c00000'; g.textAlign = X(mark.t) > L + pw * 0.7 ? 'right' : 'left'; g.textBaseline = 'top';
+      g.fillText(mark.label, X(mark.t) + (g.textAlign === 'right' ? -10 : 10), T + 8); g.fillStyle = '#000';
+    }
     g.restore();
     var lx = L; g.textAlign = 'left'; g.textBaseline = 'middle';
     series.forEach(function (s) {
@@ -706,18 +1036,49 @@
   function buildPdf(rec) {
     var J = window.jspdf && window.jspdf.jsPDF;
     if (!J) throw new Error('PDF library failed to load');
-    var m = rec.meta || {}, sm = m.summary || {};
+    var m = rec.meta || {}, sm = m.summary || {}, lab = m.lab && typeof m.lab === 'object' ? m.lab : null, vid = rec.video || null;
     var doc = new J({ unit: 'pt', format: 'letter', compress: true });
     var W = 612, H = 792, M = 40, y = M;
-    doc.setProperties({ title: 'Froggy Turntable motor trial ' + m.id, subject: 'Motor trial report', creator: 'froggy motor HMI' });
+    var title = lab ? 'Froggy Turntable frog trial' : 'Froggy Turntable motor trial';
+    doc.setProperties({ title: title + ' ' + (lab && lab.name ? lab.name : m.id), subject: lab ? 'Frog trial report' : 'Motor trial report', creator: 'froggy motor HMI' });
     doc.setFont('helvetica', 'bold'); doc.setFontSize(16);
-    doc.text('Froggy Turntable motor trial', M, y + 8); y += 22;
+    doc.text(title, M, y + 8); y += 22;
     doc.setFont('courier', 'normal'); doc.setFontSize(9);
-    doc.text(ascii(m.id) + (m.dry_run ? '   (DRY RUN, fake pigpio)' : ''), M, y + 6); y += 16;
+    doc.text(ascii(lab && lab.name ? lab.name + '   ' + m.id : m.id) + (m.dry_run ? '   (DRY RUN, fake pigpio)' : ''), M, y + 6); y += 16;
     doc.setDrawColor(0); doc.setLineWidth(0.8); doc.line(M, y, W - M, y); y += 12;
+    var voff = vid && vid.video_offset_s != null ? +vid.video_offset_s : null;
+    if (lab) {
+      // the frog trial block: subject, conditions, the slip and what it means, and where it is in the video
+      var force = lab.mass_g != null && lab.slip_g != null ? lab.mass_g * lab.slip_g * 9.80665 : null;
+      var L1 = [['Species', lab.species], ['Frog ID', lab.frog_id], ['Trial number', lab.trial_number],
+                ['Mass', lab.mass_g == null ? '' : fmt(lab.mass_g, 2) + ' g'], ['Snout-vent length', lab.svl_mm == null ? '' : fmt(lab.svl_mm, 1) + ' mm'],
+                ['Sex', lab.sex], ['Operator', lab.operator], ['Surface', lab.surface],
+                ['Temperature', lab.temp_c == null ? '' : fmt(lab.temp_c, 1) + ' C'], ['Humidity', lab.humidity_pct == null ? '' : fmt(lab.humidity_pct, 0) + ' %'],
+                ['Radius from axis', lab.radius_mm == null ? '' : fmt(lab.radius_mm, 1) + ' mm']];
+      var L2 = [['Date and time', new Date((m.start_epoch || 0) * 1000).toLocaleString()],
+                ['Target / ramp', fmt(m.rpm, 0) + ' rpm ' + ascii(m.dir).toUpperCase() + ', ramp ' + fmt(m.accel_s, 1) + ' s'],
+                ['Outcome', lab.outcome || (lab.saved === false ? 'not saved yet' : '')],
+                ['Slip speed', lab.slip_rpm == null ? 'not marked' : fmt(lab.slip_rpm, 1) + ' rpm (' + ascii(lab.slip_source) + ')'],
+                ['Slip time', lab.slip_t_s == null ? '' : fmt(lab.slip_t_s, 2) + ' s after START'],
+                ['Slip acceleration', lab.slip_g == null ? '' : fmt(lab.slip_g, 2) + ' g (body weights)'],
+                ['Slip force F = m w^2 r', force == null ? '' : fmt(force, 1) + ' mN'],
+                ['Video', vid ? ascii(fileStem(m.id)) + '.mp4' : 'no video for this trial'],
+                ['Slip in the video', vid && voff != null && lab.slip_t_s != null ? fmt(lab.slip_t_s - voff, 2) + ' s into the video file' : ''],
+                ['Stop cause', ascii(m.stop_cause || '')]];
+      var yA = y, yB = y;
+      doc.setFontSize(9);
+      L1.forEach(function (r) { doc.setFont('helvetica', 'bold'); doc.text(r[0], M, yA); doc.setFont('helvetica', 'normal'); doc.text(doc.splitTextToSize(ascii(r[1] == null ? '' : r[1]), 150), M + 100, yA); yA += 12; });
+      L2.forEach(function (r) { doc.setFont('helvetica', 'bold'); doc.text(r[0], M + 270, yB); doc.setFont('helvetica', 'normal'); var ls = doc.splitTextToSize(ascii(r[1] == null ? '' : r[1]), W - M - (M + 380)); doc.text(ls, M + 380, yB); yB += 12 * Math.max(1, ls.length); });
+      y = Math.max(yA, yB) + 2;
+      doc.setFont('helvetica', 'bold'); doc.text('Notes', M, y); doc.setFont('helvetica', 'normal');
+      var nl = doc.splitTextToSize(ascii(lab.notes || 'none'), W - 2 * M - 100); doc.text(nl, M + 100, y); y += 12 * nl.length + 4;
+      doc.setLineWidth(0.5); doc.line(M, y, W - M, y); y += 12;
+    }
 
+    if (lab) { doc.setFont('helvetica', 'bold'); doc.setFontSize(10); doc.text('Motor run', M, y); doc.setFontSize(9); y += 14; }
     var info = [
       ['Start', ascii(m.start) + '  (' + new Date((m.start_epoch || 0) * 1000).toLocaleString() + ')'],
+      ['Video', vid ? 'first frame at ' + fmt(voff, 2) + ' s, ' + fmt(vid.fps, 2) + ' fps (video time = trial time ' + (voff < 0 ? '+ ' + fmt(-voff, 2) : '- ' + fmt(voff, 2)) + ' s)' : 'none'],
       ['End', ascii(m.end)],
       ['Duration', fmt(m.duration_s, 2) + ' s'],
       ['Mode', ascii(m.mode)],
@@ -760,19 +1121,22 @@
     var dl = doc.splitTextToSize(ascii(m.driver_settings), W - 2 * M - 100); doc.text(dl, M + 100, y); y += 12 * dl.length + 6;
 
     var t = column(rec, 't_s');
-    var img1 = chartPng(1600, 700, t, [{ y: column(rec, 'rpm_cmd'), color: '#111111', label: 'Commanded rpm' },
-                                       { y: column(rec, 'rpm_encoder'), color: '#004fc0', label: 'Encoder rpm' }], 'rpm', false);
-    var cw = W - 2 * M, ch1 = cw * 700 / 1600;
+    var slipMark = lab && lab.slip_t_s != null ? { t: lab.slip_t_s, label: 'slip ' + fmt(lab.slip_rpm, 0) + ' rpm, ' + fmt(lab.slip_t_s, 2) + ' s' +
+      (voff != null ? ' (video ' + fmt(lab.slip_t_s - voff, 2) + ' s)' : '') } : null;
+    var h1 = lab ? 480 : 700, h2 = lab ? 340 : 420;     // frog trials: shorter charts so the report stays 2 pages
+    var img1 = chartPng(1600, h1, t, [{ y: column(rec, 'rpm_cmd'), color: '#111111', label: 'Commanded rpm' },
+                                       { y: column(rec, 'rpm_encoder'), color: '#004fc0', label: 'Encoder rpm' }], 'rpm', false, slipMark);
+    var cw = W - 2 * M, ch1 = cw * h1 / 1600;
     doc.setFont('helvetica', 'bold'); doc.setFontSize(10); doc.text('Speed: commanded and encoder', M, y + 4); y += 8;
     doc.addImage(img1, 'PNG', M, y, cw, ch1); y += ch1 + 10;
-    var img2 = chartPng(1600, 420, t, [{ y: column(rec, 'follow_err_rev'), color: '#a3007a', label: 'Following error, rev' }], 'rev', true);
-    var ch2 = cw * 420 / 1600;
-    if (y + ch2 + 14 > H - M) { doc.addPage(); y = M; }
+    var img2 = chartPng(1600, h2, t, [{ y: column(rec, 'follow_err_rev'), color: '#a3007a', label: 'Following error, rev' }], 'rev', true);
+    var ch2 = cw * h2 / 1600, broke = false;
+    if (y + ch2 + 14 > H - M) { doc.addPage(); y = M; broke = true; }
     doc.text('Following error', M, y + 4); y += 8;
     doc.addImage(img2, 'PNG', M, y, cw, ch2); y += ch2 + 10;
 
-    // page two: events table and the config snapshot
-    doc.addPage(); y = M;
+    // page two: events table and the config snapshot (under the following error chart if that already moved there)
+    if (broke) y += 6; else { doc.addPage(); y = M; }
     function need(h) { if (y + h > H - M) { doc.addPage(); y = M; } }
     doc.setFont('helvetica', 'bold'); doc.setFontSize(11); doc.text('Events', M, y + 4); y += 12;
     doc.setFontSize(8); doc.setLineWidth(0.5);
@@ -811,20 +1175,458 @@
     return doc;
   }
 
-  el.tPdf.addEventListener('click', async function () {
-    var id = selectedSaved(); if (!id) return;
-    trials.loading = true; renderTrialButtons(); tmsg('Building PDF for ' + id + '...');
+  async function exportPdf(id, say) {
+    say('Building PDF for ' + fileStem(id) + '...');
     try {
       var rec = await fetchTrial(id);
-      var doc = buildPdf(rec), name = 'froggy-trial-' + id + '.pdf';
+      var doc = buildPdf(rec), name = (rec.meta.lab && rec.meta.lab.name ? rec.meta.lab.name : 'froggy-trial-' + id) + '.pdf';
       var bytes = new Uint8Array(doc.output('arraybuffer'));
       window.__lastPdf = bytes;          // the ui test reads this
       window.__lastPdfName = name;
       doc.save(name);
-      tmsg('PDF saved: ' + name + ' (' + doc.getNumberOfPages() + ' pages, ' + Math.round(bytes.length / 1024) + ' KB)');
-    } catch (err) { tmsg('PDF export failed: ' + err.message); }
-    finally { trials.loading = false; renderTrialButtons(); }
+      say('PDF saved: ' + name + ' (' + doc.getNumberOfPages() + ' pages, ' + Math.round(bytes.length / 1024) + ' KB)');
+    } catch (err) { say('PDF export failed: ' + err.message); }
+  }
+  el.tPdf.addEventListener('click', async function () {
+    var tg = exportTarget(); if (!tg) return;
+    trials.loading = true; el.tMsg.dataset.busy = '1'; renderTrialButtons();
+    try { await exportPdf(tg.id, tmsg); }
+    finally { trials.loading = false; delete el.tMsg.dataset.busy; renderTrialButtons(); }
   });
+
+  // ---------- view switch: Motor (tuning) and Lab (frog trials) share the Trend, Camera and E-STOP ----------
+  // The shared groups are moved, not copied, so there is one E-STOP, one chart and one camera stream.
+  var VIEW_KEY = 'froggy-view', LAB_KEY = 'froggy-lab-fields';
+  var shared = [document.querySelector('.estopwrap'), document.querySelector('section.trend'), el.camGrp].map(function (n) {
+    var mark = document.createComment('home of ' + n.className); n.parentNode.insertBefore(mark, n); return { n: n, home: mark };
+  });
+  var ui = { view: 'motor' };
+  function setView(v, save) {
+    ui.view = v === 'lab' ? 'lab' : 'motor';
+    var lab = ui.view === 'lab';
+    el.motorPanel.hidden = lab; el.labPanel.hidden = !lab;
+    document.body.setAttribute('data-view', ui.view);
+    setSeg(el.viewSeg, 'view', ui.view);
+    if (lab) {
+      el.labSide.insertBefore(shared[0].n, el.labSide.firstChild);      // E-STOP: top of the right column, always
+      el.labPanel.insertBefore(shared[1].n, el.labSide);
+      el.labPanel.insertBefore(shared[2].n, el.labSide);                 // Camera: the big bottom-middle group
+    } else {
+      shared.forEach(function (x) { x.home.parentNode.insertBefore(x.n, x.home.nextSibling); });
+    }
+    if (save) { try { localStorage.setItem(VIEW_KEY, ui.view); } catch (e) { /* storage blocked: still switches */ } }
+    resized();
+  }
+  el.viewSeg.addEventListener('click', function (e) {
+    var b = e.target.closest('button'); if (!b) return;
+    setView(b.dataset.view, true);
+  });
+
+  // ---------- Lab view: a one-way guided flow ----------
+  // Steps: 1 Subject, 2 Conditions, 3 Trial, 4 Outcome. The phase comes from /api/status, so a reload lands on
+  // the right step: a trial id means running, lab_pending means the finished trial waits for SAVE TRIAL.
+  var REQ = [['species', 'Species'], ['frog_id', 'Frog ID'], ['mass_g', 'Mass'], ['operator', 'Operator'],
+             ['surface', 'Surface'], ['temp_c', 'Temperature'], ['humidity_pct', 'Humidity'], ['radius_mm', 'Radius from axis']];
+  var SUBJECT_KEYS = ['species', 'frog_id', 'mass_g', 'operator'];
+  var labState = { dir: 'cw', lastId: undefined, sel: null, phase: 'setup', outFor: null, outPick: null, draft: null };
+  var labLog = { rows: [] };
+  var labFieldEls = Array.prototype.slice.call(document.querySelectorAll('[data-lab]'));
+  function fieldEl(k) { return labFieldEls.filter(function (f) { return f.dataset.lab === k; })[0]; }
+  function labFields() {
+    var o = {};
+    labFieldEls.forEach(function (f) { o[f.dataset.lab] = f.value; });
+    o.notes = el.labNotes.value;
+    return o;
+  }
+  function labSay(t) { el.labMsg.textContent = t; }
+  function outSay(t) { el.labOutMsg.textContent = t; }
+  function labTMsg(t) { el.labTMsg.textContent = t; }
+
+  // the same slug and name rules as lab_name() in froggy_motor.py (the server name is the one stored)
+  function slug(t, lower) {
+    var a = String(t || '').normalize('NFKD').replace(/[^\x00-\x7f]/g, '').replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    return lower ? a.toLowerCase() : a;
+  }
+  function stamp(d) { return d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + '-' + pad2(d.getHours()) + pad2(d.getMinutes()); }
+  function labNameFor(d, species, frog, n) {
+    var p = [stamp(d), slug(species, true) || 'unknown'], f = slug(frog, false);
+    if (f) p.push(f);
+    p.push('t' + (n < 10 ? '0' : '') + n);
+    return p.join('_');
+  }
+  function nextNumber() {
+    var fid = (fieldEl('frog_id').value || '').trim();
+    return labLog.rows.filter(function (r) { return (r.frog_id || '') === fid; }).length + 1;
+  }
+  function radiusMm() { var r = num(el.radius.value); return isFinite(r) && r >= 0 ? r : 76.2; }
+  function gAt(rpm, mm) { if (rpm == null || !isFinite(rpm)) return null; var w = 2 * Math.PI * rpm / 60; return w * w * mm / 1000 / 9.80665; }
+
+  // validity: required text must be non-blank; numbers finite and 0 or more (humidity at most 100), as the server checks
+  function numOk(v, max) {
+    if (!/^\s*[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?\s*$/.test(v)) return false;
+    var x = parseFloat(v); return isFinite(x) && x >= 0 && (max == null || x <= max);
+  }
+  function fieldOk(k, v) {
+    if (k === 'mass_g' || k === 'temp_c' || k === 'radius_mm') return numOk(v);
+    if (k === 'humidity_pct') return numOk(v, 100);
+    if (k === 'svl_mm') return !String(v).trim() || numOk(v);
+    return !!String(v || '').trim();
+  }
+  function rpmOk() { var v = el.labRpm.value; return numOk(v, state.maxRpm) && parseFloat(v) > 0; }
+  function rampOk() { return numOk(el.labRamp.value); }
+  function missing() {
+    var f = labFields(), out = [];
+    REQ.forEach(function (r) { if (!fieldOk(r[0], f[r[0]])) out.push(r[1]); });
+    if (!rpmOk()) out.push('Target RPM');
+    if (!rampOk()) out.push('Ramp time');
+    if (!fieldOk('svl_mm', f.svl_mm)) out.push('Snout-vent length (not a number)');
+    return out;
+  }
+  function renderReq() {
+    var f = labFields();
+    REQ.forEach(function (r) {
+      var star = document.querySelector('.frow[data-row="' + r[0] + '"] .req');
+      if (star) star.hidden = fieldOk(r[0], f[r[0]]);
+    });
+    document.querySelector('.frow[data-row="rpm"] .req').hidden = rpmOk();
+    document.querySelector('.frow[data-row="ramp"] .req').hidden = rampOk();
+  }
+
+  // subject and conditions are remembered in this browser between page loads (a convenience; the record is on the server)
+  try {
+    var saved = JSON.parse(localStorage.getItem(LAB_KEY) || 'null');
+    if (saved) labFieldEls.forEach(function (f) { if (saved[f.dataset.lab] != null) f.value = saved[f.dataset.lab]; });
+  } catch (e) { /* no storage: defaults */ }
+  function keepFields() {
+    var o = {}; labFieldEls.forEach(function (f) { o[f.dataset.lab] = f.value; });
+    try { localStorage.setItem(LAB_KEY, JSON.stringify(o)); } catch (e) { /* ignore */ }
+  }
+  labFieldEls.concat([el.labRpm, el.labRamp]).forEach(function (f) {
+    f.addEventListener('input', function () { keepFields(); hideConfirm(); renderLab(); });
+  });
+  // the one Notes field belongs to the trial: typed before or during the run, edited at Outcome, cleared after SAVE TRIAL
+  el.labNotes.addEventListener('change', function () {
+    if (labState.phase !== 'running' || !(state.st && state.st.trial_lab)) return;
+    api('/api/lab/current', { notes: el.labNotes.value }).then(function (j) {
+      labSay(j.ok ? 'Notes saved on the running trial.' : (j.error || 'The server refused the notes.'));
+    }).catch(function () { labSay('Server not reachable. Check that the machine is on and this device is on the same Wi-Fi.'); });
+  });
+  el.labNewFrog.addEventListener('click', function () {
+    ['frog_id', 'mass_g', 'svl_mm'].forEach(function (k) { fieldEl(k).value = ''; });
+    fieldEl('sex').value = 'unknown';
+    keepFields(); renderLab(); fieldEl('frog_id').focus();
+  });
+  el.labDirSeg.addEventListener('click', function (e) {
+    var b = e.target.closest('button'); if (!b || b.disabled) return;
+    labState.dir = b.dataset.dir; setSeg(el.labDirSeg, 'dir', labState.dir); hideConfirm();
+  });
+
+  function summary(o) {
+    var p = [];
+    function add(v, unit) { if (v != null && String(v).trim() !== '') p.push(String(v).trim() + (unit || '')); }
+    add(o.species); add(o.frog_id); add(o.mass_g, ' g'); add(o.svl_mm, ' mm SVL');
+    if (o.sex && o.sex !== 'unknown') p.push(o.sex);
+    add(o.surface); add(o.temp_c, ' C'); add(o.humidity_pct, ' %'); add(o.radius_mm, ' mm radius'); add(o.operator);
+    return p.length ? p.join(', ') : 'nothing yet';
+  }
+
+  function phaseOf(s) { return !s ? 'setup' : s.trial_id ? 'running' : s.lab_pending ? 'outcome' : 'setup'; }
+  function setStep(sec, cls) { sec.classList.remove('step-now', 'step-done', 'step-next'); sec.classList.add(cls); }
+  function moveNotes(toOutcome) {
+    var inOut = el.labNotesRow.parentNode === el.labOut;
+    if (toOutcome && !inOut) el.labOut.insertBefore(el.labNotesRow, el.labSave.parentNode);
+    if (!toOutcome && inOut) el.labTrial.insertBefore(el.labNotesRow, el.labStart.parentNode);
+  }
+
+  function renderLab() {
+    var s = state.st, ph = phaseOf(s), tl = s && s.trial_lab, pend = s && s.lab_pending;
+    labState.phase = ph;
+    var locked = ph !== 'setup';
+    labFieldEls.concat([el.labRpm, el.labRamp, el.labNewFrog]).forEach(function (f) { f.disabled = locked; });
+    el.labDirSeg.querySelectorAll('button').forEach(function (b) { b.disabled = locked; });
+    renderReq();
+
+    // steps
+    var miss = missing(), subjMiss = REQ.some(function (r) { return SUBJECT_KEYS.indexOf(r[0]) >= 0 && !fieldOk(r[0], labFields()[r[0]]); });
+    var condMiss = REQ.some(function (r) { return SUBJECT_KEYS.indexOf(r[0]) < 0 && !fieldOk(r[0], labFields()[r[0]]); });
+    var now = ph === 'outcome' ? 4 : ph === 'running' ? 3 : subjMiss ? 1 : condMiss ? 2 : 3;
+    [$('labsubject'), $('labcond'), el.labTrial, el.labOut].forEach(function (sec, i) {
+      setStep(sec, i + 1 < now ? 'step-done' : i + 1 === now ? 'step-now' : 'step-next');
+    });
+
+    // name, attached summary, the line next to START
+    if (ph === 'running' && tl) { el.labNameLbl.textContent = 'Name'; el.labName.textContent = tl.name; el.labSum.textContent = summary(tl); }
+    else if (ph === 'outcome') { el.labNameLbl.textContent = 'Name'; el.labName.textContent = pend.name || pend.id; el.labSum.textContent = summary(labFields()); }
+    else {
+      var f = labFields();
+      el.labNameLbl.textContent = 'Next name';
+      el.labName.textContent = labNameFor(new Date(), f.species, f.frog_id, nextNumber());
+      el.labSum.textContent = summary(f);
+    }
+    el.labName.title = el.labName.textContent;
+    var line, cls;
+    if (ph === 'outcome') { line = 'Save the outcome of ' + (pend.name || pend.id) + ' first'; cls = ''; }
+    else if (ph === 'running') { line = tl ? 'Running: press MARK SLIP the moment the frog slips' : 'The motor is running from the Motor view'; cls = 'run'; }
+    else if (miss.length) { line = 'Missing: ' + miss.join(', '); cls = ''; }
+    else { line = 'Ready'; cls = 'ok'; }
+    el.labMissing.textContent = line;
+    el.labMissing.className = 'labmissing' + (cls ? ' ' + cls : '');
+
+    labButtons();
+    renderOutcome();
+    renderLive();
+  }
+
+  function labButtons() {
+    var s = state.st, tl = s && s.trial_lab, ph = phaseOf(s);
+    el.labStart.disabled = state.busy || link.mode === 'down' || ph !== 'setup' || missing().length > 0;
+    // MARK SLIP works in every detector mode: after an automatic slip the press is still stored as the manual time
+    var marked = !!(tl && (tl.manual_slip_rpm != null || (tl.slip_rpm != null && tl.slip_source !== 'auto')));
+    el.labSlip.disabled = state.busy || link.mode === 'down' || ph !== 'running' || !(s.rpm_cmd > 0.01) || marked;
+  }
+
+  // ---------- slip detector app (runs on a laptop; the motor never depends on it) ----------
+  function detectorText(s) {
+    var d = s.detector || {}, running = !!s.trial_id, a = d.auto_slip;
+    var t, cls = '';
+    if (d.connected) {
+      t = 'connected, ' + (d.mode || '?') + (d.mode === 'active' ? ' (stops on a slip)' : d.mode === 'shadow' ? ' (records only)' : ' (detection off)');
+      if (d.video === false) { t += ', no camera picture'; cls = 'amber'; } else cls = d.mode === 'off' ? '' : 'ok';
+    } else if (running && d.lost_in_trial) {
+      t = 'DISCONNECTED (motor runs on: MARK SLIP)'; cls = 'amber';
+    } else t = 'not connected (MARK SLIP by hand)';
+    if (running && a) t += '; auto slip ' + fmt(a.rpm, 0) + ' rpm at ' + fmt(a.t_s, 2) + ' s' + (a.acted ? ', stopping' : '');
+    return { t: t, cls: cls };
+  }
+  function renderDetector(s) {
+    var x = detectorText(s);
+    el.labDet.textContent = x.t; el.labDet.className = 'pv' + (x.cls ? ' ' + x.cls : ''); el.labDet.title = x.t;
+    el.hdrDet.textContent = 'Detector: ' + (s.detector && s.detector.connected ? s.detector.mode : (s.trial_id && s.detector && s.detector.lost_in_trial ? 'DISCONNECTED' : 'not connected'));
+    el.hdrDet.className = 'sbp' + (x.cls ? ' ' + x.cls : '');
+  }
+
+  function labRow(id) { return labLog.rows.filter(function (r) { return r.trial_id === id; })[0]; }
+  // Outcome step: the finished trial waiting for SAVE TRIAL, or (at rest, nothing waiting) a Trial log row being corrected
+  function renderOutcome() {
+    var s = state.st, ph = labState.phase, pend = s && s.lab_pending;
+    var target = null, mode = 'idle';
+    if (ph === 'outcome' && pend) { target = pend; mode = 'save'; }
+    else if (ph === 'setup' && labState.sel) { var r = labRow(labState.sel); if (r) { target = { id: r.trial_id, name: r.name, outcome: r.outcome, notes: r.notes }; mode = 'fix'; } }
+    if (target && labState.outFor !== target.id) {        // a new target: preset from the server, notes into the one Notes field
+      if (mode === 'fix' && labState.draft === null) labState.draft = el.labNotes.value;    // keep the next trial's notes aside
+      labState.outFor = target.id; labState.outPick = target.outcome || null;
+      if (mode === 'fix' || !el.labNotes.value) el.labNotes.value = target.notes || '';
+      outSay('');
+    }
+    if (!target && labState.outFor) {                       // leaving a correction: the next trial's notes come back
+      labState.outFor = null; labState.outPick = null;
+      if (labState.draft !== null) { el.labNotes.value = labState.draft; labState.draft = null; }
+    }
+    moveNotes(!!target);
+    el.labNotes.disabled = false;
+    el.labOutSeg.querySelectorAll('button').forEach(function (b) {
+      b.disabled = !target; b.setAttribute('aria-checked', String(!!target && b.dataset.out === labState.outPick));
+    });
+    el.labSave.hidden = !target; el.labCancel.hidden = mode !== 'fix';
+    el.labSaveLbl.textContent = mode === 'fix' ? 'SAVE CORRECTION' : 'SAVE TRIAL';
+    el.labSave.disabled = !target || !labState.outPick || state.busy;
+    el.labOutTxt.textContent = mode === 'save' ? 'Outcome of ' + (target.name || target.id) + (labState.outPick ? '' : ': choose one, then SAVE TRIAL.')
+      : mode === 'fix' ? 'Correcting ' + (target.name || target.id) + ' from the Trial log.'
+      : 'Shown after the motor comes to rest.';
+  }
+  el.labOutSeg.addEventListener('click', function (e) {
+    var b = e.target.closest('button'); if (!b || b.disabled) return;
+    labState.outPick = b.dataset.out; renderOutcome();
+  });
+  el.labSave.addEventListener('click', async function () {
+    var id = labState.outFor, fix = labState.phase !== 'outcome'; if (!id || !labState.outPick) return;
+    var body = { id: id, outcome: labState.outPick, notes: el.labNotes.value };
+    if (!fix) body.save = true;
+    state.busy = true; renderLab();
+    try {
+      var j = await api('/api/lab/trial', body);
+      if (!j.ok) { outSay(j.error || 'The server refused the change.'); return; }
+      var name = (j.lab && j.lab.name) || id;
+      if (fix) { labState.sel = null; markSel(); }
+      else { el.labNotes.value = ''; labSay(''); }
+      labState.outFor = null; labState.outPick = null;
+      if (fix && labState.draft !== null) { el.labNotes.value = labState.draft; labState.draft = null; }
+      outSay(fix ? 'Correction saved for ' + name + '.' : '');
+      labTMsg((fix ? 'Corrected ' : 'Saved ') + name + ': ' + body.outcome + '.');
+      if (j.status) render(j.status);
+      await loadLabLog();
+    } catch (err) { outSay('Server not reachable. Check that the machine is on and this device is on the same Wi-Fi.'); }
+    finally { state.busy = false; renderLab(); }
+  });
+  el.labCancel.addEventListener('click', function () { labState.sel = null; markSel(); renderLab(); });
+
+  el.labStart.addEventListener('click', function (e) {
+    if (!e.isTrusted || el.labStart.disabled) return;
+    var p = { rpm: parseFloat(el.labRpm.value), dir: labState.dir, accel_s: parseFloat(el.labRamp.value), lab: labFields() };
+    if (!state.confirmed) {
+      el.confirmTxt.textContent = (state.st && state.st.dry_run ? 'Dry run: ' : 'This spins the REAL motor: ') + 'lab trial ' +
+        el.labName.textContent + ', ramp to ' + p.rpm + ' RPM ' + p.dir.toUpperCase() + ' over ' + p.accel_s + ' s, hold until MARK SLIP or STOP. Area clear?';
+      el.confirm.hidden = false; el.yes.focus();
+      labSay('Confirm in the dialog to start the trial.');
+      el.yes.onclick = function (ev) { if (!ev.isTrusted) return; state.confirmed = true; hideConfirm(); labRun(p); };
+      return;
+    }
+    labRun(p);
+  });
+  async function labRun(p) {
+    state.busy = true; renderButtons();
+    try {
+      var a = await api('/api/arm', { intent: 'speed' });
+      if (!a.token) { labSay(a.error || 'No start token from the server.'); return; }
+      p.token = a.token;
+      var j = await api('/api/speed', p);
+      if (j.ok) {
+        labState.sel = null; markSel();
+        var tl = j.status && j.status.trial_lab;
+        msg('Trial ' + (tl ? tl.name : '') + ' started: ramping to ' + p.rpm + ' RPM. Press MARK SLIP when the frog slips.');
+      } else labSay(j.error || 'The server refused the trial.');
+      if (j.status) render(j.status);
+    } catch (err) { labSay('Server not reachable. Check that the machine is on and this device is on the same Wi-Fi.'); }
+    finally { state.busy = false; renderButtons(); }
+  }
+  el.labStop.addEventListener('click', function () { hideConfirm(); simple('/api/stop', {}, 'Stopping with normal deceleration.'); });
+  el.labSlip.addEventListener('click', async function () {
+    try {
+      var j = await api('/api/lab/slip', {});
+      if (j.ok && j.slip) msg('Slip marked at ' + fmt(j.slip.slip_rpm, 0) + ' rpm (' + j.slip.slip_source + '), ' + fmt(j.slip.slip_g, 2) +
+        ' g, ' + fmt(j.slip.slip_t_s, 1) + ' s into the trial. ' + (j.slip.after_auto ? 'Stored beside the automatic slip; the motor is already stopping.' : 'Stopping with normal deceleration.'));
+      else labSay(j.error || 'The server refused the slip mark.');
+      if (j.status) render(j.status);
+    } catch (err) { labSay('Server not reachable. Check that the machine is on and this device is on the same Wi-Fi.'); }
+  });
+
+  async function loadLabLog() {
+    try {
+      var l = await api('/api/lab/trials');
+      if (Array.isArray(l)) labLog.rows = l;
+    } catch (e) { /* link loss: the status poll reports it */ }
+    renderLabLog();
+  }
+  function fillList(dl, key) {
+    var seen = {}, vals = [];
+    labLog.rows.forEach(function (r) { var v = (r[key] || '').trim(); if (v && !seen[v.toLowerCase()]) { seen[v.toLowerCase()] = 1; vals.push(v); } });
+    while (dl.firstChild) dl.removeChild(dl.firstChild);
+    vals.sort().forEach(function (v) { var o = document.createElement('option'); o.value = v; dl.appendChild(o); });
+  }
+  // the long automatic name may wrap after each underscore (<wbr>, so a copied name has no extra characters)
+  function nameCell(tr, name) {
+    var td = document.createElement('td'); td.className = 'name';
+    String(name).split('_').forEach(function (part, i, all) {
+      td.appendChild(document.createTextNode(part + (i < all.length - 1 ? '_' : '')));
+      if (i < all.length - 1) td.appendChild(document.createElement('wbr'));
+    });
+    tr.appendChild(td);
+  }
+  // Lab exports: the selected row, else the newest lab trial (selecting a row also opens its correction, so the
+  // default never selects one by itself)
+  function labTarget() {
+    if (labState.sel) return labState.sel;
+    return labLog.rows.length ? labLog.rows[0].trial_id : null;
+  }
+  function markSel() {
+    el.labBody.querySelectorAll('tr[data-id]').forEach(function (r) { r.setAttribute('aria-selected', String(r.dataset.id === labState.sel)); });
+    var id = labTarget();
+    el.labTCsv.disabled = el.labTPdf.disabled = !id;
+    el.labTVid.disabled = !id || !hasVideo(id);
+    el.labTVid.title = id && !hasVideo(id) ? 'No video for this trial' : '';
+    if (id && !labState.sel && !el.labTMsg.dataset.busy) labTMsg('Trial CSV, PDF and Video use the newest trial. Select a row to pick another or correct its outcome.');
+  }
+  function renderLabLog() {
+    var body = el.labBody;
+    while (body.firstChild) body.removeChild(body.firstChild);
+    if (labState.sel && !labRow(labState.sel)) labState.sel = null;
+    if (!labLog.rows.length) {
+      var e = document.createElement('tr'); e.className = 'empty';
+      var td = document.createElement('td'); td.colSpan = 9; td.textContent = 'No lab trials recorded yet'; e.appendChild(td);
+      body.appendChild(e);
+    }
+    labLog.rows.forEach(function (r) {
+      var tr = document.createElement('tr');
+      tr.dataset.id = r.trial_id; tr.title = r.trial_id;
+      nameCell(tr, r.name || '--');
+      cell(tr, hhmmss(r.start_epoch));
+      cell(tr, r.species || '--');
+      cell(tr, r.frog_id || '--');
+      cell(tr, r.trial_number == null ? '--' : String(r.trial_number), 'n');
+      cell(tr, r.slip_rpm == null ? '--' : fmt(r.slip_rpm, 0), 'n');
+      cell(tr, r.slip_g == null ? '--' : fmt(r.slip_g, 2), 'n');
+      cell(tr, r.outcome || (r.saved === false ? 'not saved' : '--'));
+      cell(tr, (r.notes || '').length > 60 ? r.notes.slice(0, 57) + '...' : (r.notes || ''), 'notes');
+      tr.lastChild.title = r.notes || '';
+      body.appendChild(tr);
+    });
+    markSel();
+    el.labCsv.disabled = !labLog.rows.length;
+    fillList(el.labSpecies, 'species'); fillList(el.labSurfaces, 'surface');
+    renderLab();
+  }
+  el.labBody.addEventListener('click', async function (e) {
+    var tr = e.target.closest('tr'); if (!tr || !tr.dataset.id) return;
+    if (labState.phase !== 'setup') { labTMsg(labState.phase === 'running' ? 'A trial is running: the log opens again at rest.'
+      : 'Save the outcome of the finished trial first.'); return; }
+    var id = tr.dataset.id;
+    labState.sel = id; markSel(); renderLab();
+    try { await showTrial(id, labTMsg); } catch (err) { labTMsg('Could not load trial ' + id + ': ' + err.message); }
+  });
+  el.labCsv.addEventListener('click', function () {
+    download('/api/lab/trials.csv', stamp(new Date()) + '_lab-trials.csv', labTMsg);
+  });
+  el.labTCsv.addEventListener('click', function () {
+    var id = labTarget(); if (!id) return;
+    download('/api/trials/' + id + '.csv', fileStem(id) + '.csv', labTMsg);
+  });
+  el.labTVid.addEventListener('click', function () {
+    var id = labTarget(); if (!id || !hasVideo(id)) return;
+    download('/api/trials/' + id + '.mp4', fileStem(id) + '.mp4', labTMsg);
+  });
+  el.labTPdf.addEventListener('click', async function () {
+    var id = labTarget(); if (!id) return;
+    el.labTPdf.disabled = true; el.labTMsg.dataset.busy = '1';
+    try { await exportPdf(id, labTMsg); }
+    finally { delete el.labTMsg.dataset.busy; markSel(); }
+  });
+
+  // Live cluster: at rest it describes the NEXT trial (blank slip, 0.0 s); running or awaiting its outcome, the current one
+  function renderLive() {
+    var s = state.st; if (!s) return;
+    var ph = labState.phase, tl = s.trial_lab, pend = s.lab_pending, enc = encRpm(s);
+    el.lvRpm.textContent = enc == null ? '---' : fmt(enc, 0);
+    var rad = ph === 'running' && tl && tl.radius_mm != null ? tl.radius_mm : radiusMm();
+    el.lvG.textContent = fmt(gAt(enc != null ? enc : s.rpm_cmd, rad), 2);
+    el.lvState.textContent = el.rState.textContent;
+    el.lvState.className = el.rState.className;
+    if (ph === 'running') {
+      el.lvElapsed.textContent = fmt(state.elapsed, 1);
+      el.lvSlip.textContent = tl && tl.slip_rpm != null ? fmt(tl.slip_rpm, 0) : '';
+      el.lvNum.textContent = tl && tl.trial_number != null ? String(tl.trial_number) : '--';
+    } else if (ph === 'outcome') {
+      el.lvElapsed.textContent = fmt(pend.duration_s != null ? pend.duration_s : state.elapsed, 1);
+      el.lvSlip.textContent = pend.slip_rpm != null ? fmt(pend.slip_rpm, 0) : '';
+      el.lvNum.textContent = pend.trial_number != null ? String(pend.trial_number) : '--';
+    } else {
+      el.lvElapsed.textContent = '0.0';
+      el.lvSlip.textContent = '';
+      el.lvNum.textContent = String(nextNumber());
+    }
+  }
+
+  function labRender(s) {
+    if (s.last_trial_id !== labState.lastId) { labState.lastId = s.last_trial_id; loadLabLog(); }
+    renderLab();
+  }
+
+  (function () {
+    var v = null;
+    try { v = new URLSearchParams(location.search).get('view'); } catch (e) { /* old browser */ }
+    if (v !== 'lab' && v !== 'motor') { try { v = localStorage.getItem(VIEW_KEY); } catch (e) { v = null; } }
+    setView(v === 'lab' ? 'lab' : 'motor', false);
+  })();
+  renderLab();
 
   applyTheme();
   renderButtons();
