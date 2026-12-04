@@ -27,7 +27,7 @@ jobs:
           - os: windows-latest
             exe: FroggyDetector.exe
             asset: FroggyDetector-windows.exe
-          - os: macos-14            # Apple silicon
+          - os: macos-latest        # Apple silicon (the macos-14 image is no longer offered)
             exe: FroggyDetector
             asset: FroggyDetector-macos.zip
     runs-on: ${{ matrix.os }}

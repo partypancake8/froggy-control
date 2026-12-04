@@ -254,7 +254,7 @@ h1{margin:0;font:700 var(--fs)/1.25 var(--sans);color:var(--titlefg);min-width:0
 .clidle{margin:0;font-size:calc(var(--fs) * .88);color:var(--fg2)}
 .tblwrap{flex:1 1 auto;min-height:5.5em;overflow:auto;background:var(--field);border:1px solid var(--fieldline)}
 .ttbl{width:100%;border-collapse:collapse;font:600 12px/1.3 var(--sans);color:var(--fieldfg);font-variant-numeric:tabular-nums}
-.ttbl th{position:sticky;top:0;background:var(--face);color:var(--fg2);font:700 12px/1.3 var(--sans);text-align:left;padding:3px 5px;border-bottom:1px solid var(--fieldline);white-space:nowrap}
+.ttbl th{position:sticky;top:0;background:var(--face);color:var(--fg2);font:700 12px/1.3 var(--sans);text-align:left;padding:3px 5px;border-bottom:1px solid var(--fieldline);white-space:normal;vertical-align:bottom}
 .ttbl td{padding:2px 5px;white-space:nowrap;border-bottom:1px solid var(--fieldline)}
 .ttbl td.n,.ttbl th.n{text-align:right}
 .ttbl tbody tr{cursor:pointer}

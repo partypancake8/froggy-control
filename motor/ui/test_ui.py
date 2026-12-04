@@ -394,7 +394,8 @@ def test_drum_camera_url_fills_camera_group(browser, site, api):
         msrv.shutdown()
 
 
-APPLIANCE_OUT = "/private/tmp/claude-501/froggy-appliance"
+# screenshots and exports for review: FROGGY_UI_OUT, else a folder in the system temp directory (any machine, CI too)
+APPLIANCE_OUT = os.environ.get("FROGGY_UI_OUT") or os.path.join(tempfile.gettempdir(), "froggy-appliance")
 
 
 def _lum(rgb):
