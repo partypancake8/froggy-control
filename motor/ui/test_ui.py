@@ -465,7 +465,7 @@ def test_camera_fps_readout_in_picture_corner(browser, site, api):
     threading.Thread(target=msrv.serve_forever, daemon=True).start()
     url = "http://127.0.0.1:%d/stream.mjpg" % msrv.server_address[1]
 
-    TOK = {"--m-lit": None, "--m-amber": None, "--m-red": None}
+    TOK = {"--c-lit": None, "--c-amber": None, "--c-red": None}
 
     def chip():
         """(class, token name whose colour the chip shows); also checks text contrast >= 4.5 and the 1.2x size."""
@@ -498,27 +498,27 @@ def test_camera_fps_readout_in_picture_corner(browser, site, api):
         assert p.page.locator("#camfps").is_visible()
         assert p.page.evaluate("document.getElementById('camfps').closest('#camwrap') !== null")
         corner_ok()
-        assert chip() == ("lvl-ok", "--m-lit")
+        assert chip() == ("lvl-ok", "--c-lit")
         fps[0] = 0.0
         p.page.wait_for_function("document.getElementById('camfps').textContent === '0 fps'", timeout=5000)
-        assert chip() == ("lvl-bad", "--m-red")
+        assert chip() == ("lvl-bad", "--c-red")
         fps[0] = 28.2
         p.page.wait_for_function("document.getElementById('camfps').textContent === '28 fps'", timeout=5000)
-        assert chip() == ("lvl-ok", "--m-lit")
+        assert chip() == ("lvl-ok", "--c-lit")
         fps[0] = 26.4                                   # just under 27: hysteresis keeps it green (no flicker)
         p.page.wait_for_function("document.getElementById('camfps').textContent === '26 fps'", timeout=5000)
-        assert chip() == ("lvl-ok", "--m-lit")
+        assert chip() == ("lvl-ok", "--c-lit")
         fps[0] = 20.0
         p.page.wait_for_function("document.getElementById('camfps').textContent === '20 fps'", timeout=5000)
-        assert chip() == ("lvl-warn", "--m-amber")
+        assert chip() == ("lvl-warn", "--c-amber")
         _crop(p.page, "fps-chip-amber.png")
         fps[0] = 9.6
         p.page.wait_for_function("document.getElementById('camfps').textContent === '10 fps'", timeout=5000)
-        assert chip() == ("lvl-bad", "--m-red")
+        assert chip() == ("lvl-bad", "--c-red")
         _crop(p.page, "fps-chip-red.png")
         fps[0] = 31.0
         p.page.wait_for_function("document.getElementById('camfps').textContent === '31 fps'", timeout=5000)
-        assert chip() == ("lvl-ok", "--m-lit")
+        assert chip() == ("lvl-ok", "--c-lit")
         _crop(p.page, "fps-chip-green.png")
         p.page.click("#viewseg button[data-view=lab]")
         assert p.page.locator("#viewseg button[data-view=lab]").get_attribute("aria-checked") == "true"
@@ -526,7 +526,7 @@ def test_camera_fps_readout_in_picture_corner(browser, site, api):
         assert p.page.locator("#camfps").is_visible()
         corner_ok()
         p.page.evaluate("document.documentElement.setAttribute('data-theme', 'light')")      # day theme: same chip
-        assert chip() == ("lvl-ok", "--m-lit")
+        assert chip() == ("lvl-ok", "--c-lit")
         fps[0] = None                                  # relay unreachable: no number at all, never a stale one
         p.page.wait_for_function("document.getElementById('camfps').hidden === true", timeout=5000)
         assert p.posts == [] and not p.errors
