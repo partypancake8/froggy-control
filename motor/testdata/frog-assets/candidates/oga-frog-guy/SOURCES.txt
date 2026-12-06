@@ -1,0 +1,8 @@
+Page: https://opengameart.org/content/frog-guy
+File: https://opengameart.org/sites/default/files/3d_frog.zip (frog.blend, frog.obj, frog.png)
+Author: see OGA page
+Licence: CC0 1.0 http://creativecommons.org/publicdomain/zero/1.0/
+Format: .blend (Blender 2.90), .obj (unrigged), PNG texture
+Rig: YES in .blend; bones seen: rootbone, spine_bottom, head, arm_up/arm_bottom/hand .L/.R, leg_up/leg_bottom/foot .L/.R (about 13+ bones). Has actions.
+Textures: yes (frog.png)
+Tree frog: no, upright cartoon "frog guy" with arms and hands

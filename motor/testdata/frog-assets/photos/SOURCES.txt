@@ -1,0 +1,36 @@
+Tree_frog_underside.jpg
+  page: https://commons.wikimedia.org/wiki/File:Tree_frog_underside.jpg
+  file: https://thumb.wikimedia.org/wikipedia/commons/thumb/7/72/Tree_frog_underside.jpg/1920px-Tree_frog_underside.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail
+  author: Bubba73
+  licence: CC BY-SA 3.0 https://creativecommons.org/licenses/by-sa/3.0
+
+Coqui_frog_on_glass_in_the_CalAcademy_rainforest.jpg
+  page: https://commons.wikimedia.org/wiki/File:Coqui_frog_on_glass_in_the_CalAcademy_rainforest.jpg
+  file: https://thumb.wikimedia.org/wikipedia/commons/thumb/2/21/Coqui_frog_on_glass_in_the_CalAcademy_rainforest.jpg/1920px-Coqui_frog_on_glass_in_the_CalAcademy_rainforest.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail
+  author: Rhododendrites
+  licence: CC BY-SA 4.0 https://creativecommons.org/licenses/by-sa/4.0
+
+Coqui_frog_on_glass_in_the_CalAcademy_rainforest_2.jpg
+  page: https://commons.wikimedia.org/wiki/File:Coqui_frog_on_glass_in_the_CalAcademy_rainforest_2.jpg
+  file: https://upload.wikimedia.org/wikipedia/commons/f/fa/Coqui_frog_on_glass_in_the_CalAcademy_rainforest_2.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail_unscaled
+  author: Rhododendrites
+  licence: CC BY-SA 4.0 https://creativecommons.org/licenses/by-sa/4.0
+
+Rufous_Foam-nest_Tree_Frog_Chiromantis_rufescens_ventral_view.jpg
+  page: https://commons.wikimedia.org/wiki/File:Rufous_Foam-nest_Tree_Frog_(Chiromantis_rufescens)_ventral_view.jpg
+  file: https://thumb.wikimedia.org/wikipedia/commons/thumb/4/4b/Rufous_Foam-nest_Tree_Frog_%28Chiromantis_rufescens%29_ventral_view.jpg/1920px-Rufous_Foam-nest_Tree_Frog_%28Chiromantis_rufescens%29_ventral_view.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail
+  author: Brian Gratwicke
+  licence: CC BY 2.0 https://creativecommons.org/licenses/by/2.0
+
+Gray_treefrog_Hyla_versicolor_4006_LUM.jpg
+  page: https://commons.wikimedia.org/wiki/File:Gray_treefrog_Hyla_versicolor_4006_LUM.jpg
+  file: https://thumb.wikimedia.org/wikipedia/commons/thumb/f/ff/Gray_treefrog_Hyla_versicolor_4006_LUM.jpg/1920px-Gray_treefrog_Hyla_versicolor_4006_LUM.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail
+  author: Paul Harrison
+  licence: CC BY-SA 4.0 https://creativecommons.org/licenses/by-sa/4.0
+
+Gray_Treefrog_Hyla_versicolor_-_Flickr_-_2ndPeter.jpg
+  page: https://commons.wikimedia.org/wiki/File:Gray_Treefrog_(Hyla_versicolor)_-_Flickr_-_2ndPeter.jpg
+  file: https://thumb.wikimedia.org/wikipedia/commons/thumb/a/ad/Gray_Treefrog_%28Hyla_versicolor%29_-_Flickr_-_2ndPeter.jpg/1920px-Gray_Treefrog_%28Hyla_versicolor%29_-_Flickr_-_2ndPeter.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail
+  author: Peter Paplanus from St. Louis, Missouri
+  licence: CC BY 2.0 https://creativecommons.org/licenses/by/2.0
+

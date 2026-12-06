@@ -53,3 +53,19 @@ The V12.5 CAD build in `model/cad/` imports the manufacturer and community model
 | `opensource/3square-tree-frog/agalychnis-*-decimated-*.stl` | Red-eyed tree frog (Agalychnis callidryas) mesh, decimated | 3square | https://www.printables.com/model/1484159-red-eyed-tree-frog-agalychnis-callidryas | CC BY-SA; the decimated meshes are derived from 3square's model and shared under the same licence |
 
 The other `source.json` folders (Olimex belt and pulley, RAF spacer, magnets, standoff, panel parts, stock tube, netting) carry metadata only; those parts are modelled in code from published dimensions and no vendor file is included. The rebuilt exports in `model/exports/` contain geometry from all of the models above and carry the same terms.
+
+## Frog simulator assets in `motor/testdata/frog-assets/`
+
+Every folder keeps the `SOURCES.txt` written when its files were downloaded (page, file URL, author, licence, why it was or was not used). Only the files the simulator and the slip detector use are committed; the other candidate models and the reference photos listed in those `SOURCES.txt` files were left out to keep the repository small.
+
+| File(s) | What | Author | Source | Licence |
+| --- | --- | --- | --- | --- |
+| `candidates/quaternius-frog-a/frog.glb` | Rigged "Frog" model used by the simulator | Quaternius | https://poly.pizza/m/9Z2V8fpazF | CC0 1.0 (public domain dedication) |
+| `photos/Tree_frog_underside.jpg` | Photo of a tree frog's underside on glass | Bubba73 | https://commons.wikimedia.org/wiki/File:Tree_frog_underside.jpg | CC BY-SA 3.0 |
+| `skin_belly.png`, `skin_limb.png` | Crops of that photo, used as the model's skin | derived from Bubba73's photo | as above | CC BY-SA 3.0 (derived, same licence) |
+| `camera/drum_static.png`, `camera/lab_stator_pano.png`, `camera/drum_mask.npy` | Drum and cage parts seen through the camera, rendered from this project's V12.8 CAD model | this project | `camera/SOURCES.txt` | project work |
+| `camera/room_pano.png` | The room around the machine, from a real drum camera frame (`motor/testdata/zero-sample.h264`) | this project | `camera/SOURCES.txt` | project work |
+
+Candidates recorded in `candidates/*/SOURCES.txt` but not included: Quaternius "Frog" character (CC0), Poly by Google "Tree frog" (CC BY 3.0), three OpenGameArt frogs (two CC0, one CC BY-SA 4.0 by Pablo Lopez). Reference photos recorded in `photos/SOURCES.txt` but not included: coqui frogs on glass by Rhododendrites (CC BY-SA 4.0), Chiromantis ventral view by Brian Gratwicke (CC BY 2.0), grey tree frogs by Paul Harrison (CC BY-SA 4.0) and Peter Paplanus (CC BY 2.0).
+
+The simulated clips in `motor/testdata/slip2/` are rendered from the assets above and carry the same terms (the frog's skin is CC BY-SA 3.0).

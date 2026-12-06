@@ -1,0 +1,11 @@
+Page: https://poly.pizza/m/9Z2V8fpazF  ("Frog", Quaternius, from his CC0 animated animal packs)
+File: https://static.poly.pizza/08416495-b056-4ed7-b23b-5a10e82277a0.glb  -> frog.glb
+Author: Quaternius (https://quaternius.com)
+Licence: CC0 1.0 (public domain dedication) https://creativecommons.org/publicdomain/zero/1.0/
+Format: glTF binary, 9840 vertices, 4 flat materials (Green, Yellow, Red, Black), no UVs, no image textures
+Rig: YES. FrogArmature, 28 bones: root, Body, Torso, Hips, Back, Shoulders, Neck, Head, per side FrontLeg/FrontUpLeg/
+     FrontLowLeg, BackHip/BackLeg/BackUpLeg/BackLowLeg, and IK foot bones FrontFoot.L/R and BackFoot.L/R parented to root
+     plus PoleTarget.L/R. Actions: Frog_Idle, Frog_Jump, Frog_Attack, Frog_Death. (glTF drops the IK constraints and
+     bone lengths; frogsim's Blender script restores both.)
+Tree frog: a stylised quadruped frog with webbed feet in a crouched sitting pose; seen from below it reads as a frog
+     clinging to glass. CHOSEN for frogsim (textured with real photo crops of a tree frog's underside, see ../../SOURCES.txt).

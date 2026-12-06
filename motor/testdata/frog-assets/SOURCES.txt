@@ -1,0 +1,31 @@
+frogsim frog assets: what each file is, where it came from, and its licence
+=========================================================================
+
+THE FROG MODEL (rig)
+  candidates/quaternius-frog-a/frog.glb
+    "Frog" by Quaternius, https://poly.pizza/m/9Z2V8fpazF , CC0 1.0 (public domain), rigged (28 bones, IK foot bones).
+    Used by tools/frogsim_blender.py, rendered headless in Blender (Cycles on the CPU) seen from below the glass.
+    Why this one: the only openly licensed frog found that is BOTH a quadruped frog in a clinging crouch AND rigged
+    with separate foot bones, so the physics can place each foot where its pad is. See candidates/*/SOURCES.txt for
+    every candidate and why the others were not used:
+      quaternius-frog-b      CC0, rigged, but a humanoid frog character (stands upright)
+      polygoogle-tree-frog   CC-BY 3.0 tree frog, nicer shape, but NOT rigged (no bones to drive)
+      oga-frog-lowpoly-anim  CC0, 14 bones, 330 vertices, cartoon frog, too coarse seen at 100+ pixels
+      oga-frog-guy           CC0, upright humanoid frog
+      oga-frog-blend         CC-BY-SA 4.0, rig unclear in the .blend, no clear benefit
+    Checked and not usable: Sketchfab rigged tree frogs (download needs an account token; the best one, "Red Eyed Tree
+    Frog", is CC-BY-NC-ND), Quaternius' own site (pack download behind Patreon; the same model is on poly.pizza).
+
+THE SKIN (real photos, never hand drawn)
+  photos/Tree_frog_underside.jpg   Bubba73, CC BY-SA 3.0, https://commons.wikimedia.org/wiki/File:Tree_frog_underside.jpg
+    skin_belly.png = crop (620, 960, 1080, 1340) of the 1400 px wide download: the belly skin of a tree frog on glass.
+    skin_limb.png  = crop (1340, 1150, 1520, 1450): its thigh and foot skin.
+    Both are made by frogsim.build_assets() and mapped onto the model's belly (Yellow) and body/limb (Green)
+    materials with planar UVs seen from below. The crops are derived works under CC BY-SA 3.0, same author.
+  The other photos in photos/ (coqui on glass, Chiromantis ventral view, grey tree frogs) are reference for size,
+  pad layout and the look of a frog pressed against glass; their author and licence are in photos/SOURCES.txt.
+
+THE ROOM behind the drum
+  The room, the cage and mesh, and the drum's own parts come from the real camera frame and the froggy-cad V12.8
+  model through the true camera pose: see camera/SOURCES.txt. (Until 2026-12-06 they were the drawn shapes of
+  tools/make_slip_clips.py static_scene(); those are no longer used.)

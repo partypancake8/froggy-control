@@ -1,0 +1,8 @@
+Page: https://opengameart.org/content/low-poly-frog-blender
+File: https://opengameart.org/sites/default/files/frog_PabloLopez_kednar.blend
+Author: Pablo Lopez (kednar)
+Licence: CC-BY-SA 4.0 https://creativecommons.org/licenses/by-sa/4.0/ (attribution + share-alike)
+Format: .blend (Blender 2.67), 9.4 MB
+Rig: UNCLEAR. Only generic armature DNA strings found, no bone names; treat as unrigged until opened in Blender.
+Textures: probably (large file, preview jpg shows textured), not confirmed
+Tree frog: preview named rana (frog), likely not tree frog

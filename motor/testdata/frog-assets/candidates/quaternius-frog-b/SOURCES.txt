@@ -1,0 +1,7 @@
+Page: https://poly.pizza/m/37wofOCOzG  ("Frog", Quaternius)
+File: https://static.poly.pizza/9018566d-c4e9-4f20-9c99-964622a6e674.glb  -> frog.glb
+Author: Quaternius
+Licence: CC0 1.0 https://creativecommons.org/publicdomain/zero/1.0/
+Format: glTF binary, 2734 vertices, UVs, 4 materials, no image textures
+Rig: YES, 43 bones, but a humanoid character rig (UpperArm/LowerArm with finger bones, UpperLeg/LowerLeg): a
+     standing cartoon frog character. Not chosen: wrong body plan for a frog clinging flat to acrylic.

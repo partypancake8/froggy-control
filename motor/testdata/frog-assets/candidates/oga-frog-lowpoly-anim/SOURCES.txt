@@ -1,0 +1,8 @@
+Page: https://opengameart.org/content/frog-low-poly-animated-3d-model
+File: https://opengameart.org/sites/default/files/frog.tar_0.gz (extracted to frog/frog.blend, frog/frog.png, frog/gimp/frog.xcf)
+Author: see OGA page (uploader of frog.tar_0.gz, May 2025)
+Licence: CC0 1.0 http://creativecommons.org/publicdomain/zero/1.0/
+Format: .blend (saved by Blender 4.0.4), PNG texture
+Rig: YES, object frog_armature; bones seen in file strings: rootbone, body, leg_top/leg_bottom/foot x front/rear x l/r (about 14+ bones). Page title says animated (several bActions in file).
+Textures: yes (frog.png)
+Tree frog: no, generic cartoon low-poly frog

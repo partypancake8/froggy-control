@@ -1,0 +1,6 @@
+Page: https://poly.pizza/m/cwyNyIba6WE  ("Tree frog", Poly by Google)
+File: https://static.poly.pizza/e230bddb-8124-48e6-83fb-0f21adaff8a3.glb  -> tree_frog.glb
+Author: Poly by Google
+Licence: CC-BY 3.0 https://creativecommons.org/licenses/by/3.0/
+Format: glTF binary, 1556 vertices, UVs, one 32 x 32 palette texture
+Rig: NO (static mesh). Not chosen: no skeleton, so limbs cannot follow the physics.
