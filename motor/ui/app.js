@@ -731,7 +731,9 @@
   var plot = null;
   var view = null;     // a saved trial shown in the Trend chart instead of the live window: {id, t, c, e}
   function chartSize() {
-    return { width: Math.max(200, Math.floor(el.chart.clientWidth || 600)), height: Math.max(140, Math.floor(el.chart.clientHeight || 240)) };
+    // exactly the box's size (a floor of 40 px only keeps uPlot sane): a taller floor spilled the canvas out of the
+    // Trend group on short windows where the box is smaller (1280 x 860 Lab view with the SIMULATION band, Linux fonts)
+    return { width: Math.max(200, Math.floor(el.chart.clientWidth || 600)), height: Math.max(40, Math.floor(el.chart.clientHeight || 240)) };
   }
   function makeChart() {
     if (typeof uPlot === 'undefined') { el.chart.textContent = 'Chart library failed to load.'; return; }
