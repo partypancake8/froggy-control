@@ -86,6 +86,12 @@ h1{margin:0;font:700 var(--fs)/1.25 var(--sans);color:var(--titlefg);min-width:0
 .led.g{background:var(--led-run)}.led.r{background:var(--led-fault)}.led.a{background:var(--led-warn)}.led.e{background:var(--led-estop)}
 .led.dg,.led.dr{background:var(--led-off)}
 
+/* dry run only: SIMULATION band under the title bar, with "Simulation: skip required fields" */
+.simband{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:2px 14px;padding:0 10px;font-size:14px;line-height:1.2;font-weight:700;
+  background:var(--warnbg);color:var(--warnfg);border-bottom:2px solid var(--warnfg)}
+.simtxt{min-width:0}
+.simskip{margin-left:auto;display:inline-flex;align-items:center;gap:7px;padding:1px 8px;outline:1px solid var(--warnfg);outline-offset:-1px;cursor:pointer;white-space:nowrap}
+.simskip input{width:14px;height:14px;margin:0;accent-color:var(--sel);cursor:pointer}
 .strip{flex:none;display:flex;align-items:center;gap:8px;padding:6px 10px;font-weight:700;background:var(--warnbg);color:var(--warnfg);border-bottom:1px solid var(--line)}
 
 /* ---------- panel grid ---------- */
@@ -251,6 +257,19 @@ h1{margin:0;font:700 var(--fs)/1.25 var(--sans);color:var(--titlefg);min-width:0
 .camfps.lvl-bad{background:var(--c-red);color:var(--c-face);border-color:var(--c-face)}
 .camrec{display:inline-flex;align-items:center;gap:6px}
 .camrec::before{content:"";width:10px;height:10px;border-radius:50%;background:var(--led-fault);flex:none}
+/* slip detector box drawn over the picture (scaled to the shown picture, letterbox included, in app.js). Tracking: solid
+   green; operator box not yet tracking: dashed white; slip: thicker red. Each has a text tag, colour is never alone. */
+.detbox{position:absolute;z-index:1;box-sizing:border-box;border:3px solid var(--c-lit);pointer-events:none}
+.detbox[data-kind="frog"]{border:2px dashed var(--c-fg)}
+.detbox[data-kind="slip"]{border:4px solid var(--c-red)}
+.detboxtag{position:absolute;left:-3px;bottom:100%;padding:1px 6px;background:var(--c-lit);color:var(--c-face);font:700 13px/1.3 var(--sans);white-space:nowrap}
+.detbox[data-kind="frog"] .detboxtag{background:var(--c-fg)}
+.detbox[data-kind="slip"] .detboxtag{background:var(--c-red)}
+.detbox.tagin .detboxtag{bottom:auto;top:0;left:0}
+/* Download video, bottom left inside the picture: the server's recorded trial video */
+.camvid{position:absolute;left:6px;bottom:6px;z-index:2;display:inline-flex;align-items:center;gap:6px;padding:2px 8px;min-height:26px;
+  background:var(--c-face);color:var(--c-fg);border:1px solid var(--c-fg);border-radius:0;font:700 13px/1.2 var(--sans)}
+.camvid:disabled{border-style:dashed;cursor:not-allowed}
 .cam:not([data-cam="live"]) .camfps,.cam:not([data-cam="live"]) .camrec{display:none}
 
 .trials{flex:1 1 auto;display:flex;flex-direction:column;gap:6px;min-height:150px}
@@ -369,6 +388,13 @@ body[data-link="down"] .lamp,body[data-link="down"] .rtband{opacity:.45}
   .colcmd .labform,.colside .labout{flex:none}
 }
 
+/* the SIMULATION band takes one line of height: on the shortest desktop windows the closed-loop hint in Last run
+   keeps to one line so the Last run group still holds its rows */
+@media (min-width:1100px) and (min-height:840px) and (max-height:969px){
+  body[data-sim] .clidle{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  body[data-sim] .panel:not(.labpanel) .colcmd{gap:11px}
+}
+
 /* Lab view under 970 px of height: the Trend strip (200 px, the chart's smallest size) cannot sit above the trial
    log, so the bottom row holds the log, the Trend strip and the drum camera side by side */
 @media (min-width:1100px) and (min-height:840px) and (max-height:969px){
@@ -405,5 +431,14 @@ body[data-link="down"] .lamp,body[data-link="down"] .rtband{opacity:.45}
   .rtband{grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:repeat(3,96px)}
 }
 /* slip detector app indicator (Lab view line and status bar) */
+/* Lab view: automatic slip detection shown as a mode next to START. Three states told apart by text, icon and
+   colour together: OFF dashed on the plain face, SHADOW white on the selection blue, ACTIVE white on the START green */
+.detmode{display:flex;align-items:center;gap:10px;margin:0 0 8px;padding:5px 10px;border:2px dashed var(--btnline);background:var(--btn);color:var(--btnfg)}
+.detmode[data-mode="shadow"]{border:2px solid var(--selfg);background:var(--sel);color:var(--selfg)}
+.detmode[data-mode="active"]{border:2px solid var(--goline);background:var(--go);color:var(--gofg)}
+.detmodetx{display:flex;flex-direction:column;min-width:0}
+.detmodeh{font:800 calc(var(--fs) * 1.05)/1.2 var(--sans)}
+.detmoded{font:600 13px/1.3 var(--sans);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.detmode[data-mode="off"] .detmoded.amber{color:var(--amber)}
 #labdet{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pv.ok{color:var(--ok);font-weight:700}.pv.amber,.sbp.amber{color:var(--amber);font-weight:700}

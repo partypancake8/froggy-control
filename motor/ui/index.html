@@ -29,6 +29,8 @@
   </div>
 </header>
 
+<div class="simband" id="simband" role="note" aria-label="Simulation" hidden><svg class="ic s18" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-flask"></use></svg><span class="simtxt" id="simtxt"><b>SIMULATION:</b> no motor is connected, nothing moves</span><label class="simskip" for="simskip"><input type="checkbox" id="simskip" checked>Simulation: skip required fields</label></div>
+
 <div class="strip warn" id="nopulses" hidden><svg class="ic s18" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-alert-triangle"></use></svg><span>Encoder sees no pulses while the motor is commanded to turn. Check the encoder cable before trusting the speed.</span></div>
 
 <main class="panel">
@@ -123,6 +125,8 @@
     <div class="cam" id="camwrap" data-cam="none">
       <img id="cam" alt="" hidden>
       <span class="camlbl" id="camlbl"></span>
+      <div class="detbox" id="detbox" data-kind="frog" hidden><span class="detboxtag" id="detboxtag"></span></div>
+      <button type="button" class="camvid" id="camvid" disabled><svg class="ic s18" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-movie"></use></svg><span id="camvidtxt">Download video</span></button>
       <div class="camchips"><span class="camrec" id="camrec" hidden></span><span class="camfps" id="camfps" hidden></span></div>
     </div>
   </section>
@@ -204,7 +208,6 @@
     <h2 class="cap">3 Trial</h2>
     <div class="lbox"><span class="flbl" id="labnamelbl">Next name</span><span class="pv" id="labname">--</span></div>
     <div class="lbox"><span class="flbl">Attached</span><span class="pv" id="labsum">--</span></div>
-    <div class="lbox"><span class="flbl">Slip detector</span><span class="pv" id="labdet">not connected</span></div>
       <div class="frow" data-row="rpm"><label class="flbl" for="labrpm">Target RPM<span class="req" aria-hidden="true">*</span></label><div class="numf"><input id="labrpm" type="text" inputmode="decimal" value="300" aria-required="true"><span class="unit">rpm</span></div></div>
       <div class="frow" data-row="ramp"><label class="flbl" for="labramp">Ramp time<span class="req" aria-hidden="true">*</span></label><div class="numf"><input id="labramp" type="text" inputmode="decimal" value="30" aria-required="true"><span class="unit">s</span></div></div>
     <div class="frow">
@@ -215,6 +218,7 @@
       </div>
     </div>
     <div class="frow" id="labnotesrow"><label class="flbl" for="lab_notes">Notes</label><div class="txtf"><input id="lab_notes" type="text" autocomplete="off"></div></div>
+    <div class="detmode" id="detmode" data-mode="off" role="status" aria-live="polite"><svg class="ic s30" id="detmodeic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-circle-x"></use></svg><div class="detmodetx"><span class="detmodeh" id="detmodetxt">AUTO SLIP DETECTION: OFF, mark slips by hand</span><span class="detmoded" id="labdet">Slip detector: not connected</span></div></div>
     <div class="actions">
       <button type="button" class="pb go" id="labstart" disabled><svg class="ic s18" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-player-play"></use></svg>START</button>
       <button type="button" class="pb stop" id="labstop"><svg class="ic s18" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-player-stop"></use></svg>STOP</button>

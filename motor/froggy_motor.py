@@ -1385,6 +1385,7 @@ class DetectorLink:
             v = body.get(k)
             hb[k] = round(float(v), 3) if isinstance(v, (int, float)) and not isinstance(v, bool) and \
                 math.isfinite(float(v)) else None
+        hb["box"] = detector_box(body.get("box"))   # [x, y, w, h] 0..1 on the upright picture, or None
         with self.lock:
             self.last, self.t = hb, self.clock()
 
@@ -1395,7 +1396,21 @@ class DetectorLink:
             d = dict(self.last)
             age = self.clock() - self.t
         d.update(connected=age < self.TIMEOUT_S, seen=True, age_s=round(age, 1))
+        if not d["connected"]:
+            d["box"] = None                              # a stale detector's box is not shown
         return d
+
+
+def detector_box(box):
+    """The detector app's frog box if valid (same rule as froggy_slip.valid_box), else None."""
+    if not isinstance(box, (list, tuple)) or len(box) != 4 or \
+            any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in box):
+        return None
+    x, y, w, h = [float(v) for v in box]
+    if not all(math.isfinite(v) for v in (x, y, w, h)) or not (0 <= x < 1 and 0 <= y < 1 and 0.01 <= w <= 1 and
+                                                                0.01 <= h <= 1 and x + w <= 1.0001 and y + h <= 1.0001):
+        return None
+    return [round(x, 4), round(y, 4), round(w, 4), round(h, 4)]
 
 
 def _num_or_none(v):

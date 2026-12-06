@@ -448,7 +448,8 @@ class Core:
             h = self.health()
             body = {"mode": self.mode, "app": APP, "state": h["state"], "note": h["note"][:160],
                     "video": self.video["state"] == "live", "fps": self.video.get("fps"),
-                    "proc_ms": h.get("proc_ms_mean"), "box_source": h.get("box_source"), "trial_id": self.trial_id}
+                    "proc_ms": h.get("proc_ms_mean"), "box_source": h.get("box_source"), "trial_id": self.trial_id,
+                    "box": [float(v) for v in h["box"]] if fs.valid_box(h.get("box")) else None}
             last = self.hist[-1] if self.hist else None
             if last:
                 body.update(disp_px=last[1], thr_px=last[2])
@@ -794,6 +795,17 @@ def self_test(log):
     ok &= n_slip == 1
     lines.append("%s: %d heartbeats received" % ("PASS" if len(fake.beats) >= 2 else "FAIL", len(fake.beats)))
     ok &= len(fake.beats) >= 2
+    boxes = [b.get("box") for b in fake.beats if b.get("box") is not None]
+    good = bool(boxes) and all(fs.valid_box(b) for b in boxes)
+    lines.append("%s: heartbeats carry the frog box (%d of %d, last %s)" % (
+        "PASS" if good else "FAIL", len(boxes), len(fake.beats), boxes[-1] if boxes else None))
+    ok &= good
+    dm = fs.drum_mask(dict(fs.DEFAULTS), (240, 320))
+    good = dm is not None and dm.shape == (240, 320) and 0 < int(dm.sum()) < dm.size and \
+        (not getattr(sys, "frozen", False) or os.path.abspath(fs.DRUM_MASK_AUTO).startswith(os.path.abspath(BUNDLE)))
+    lines.append("%s: drum mask loaded (%s, %s drum pixels at 320 x 240)" % (
+        "PASS" if good else "FAIL", fs.DRUM_MASK_AUTO, None if dm is None else int(dm.sum())))
+    ok &= good
     if fake.traces:
         tr = fake.traces[0]["detector"]
         rows = len(tr.get("trace", {}).get("rows", []))

@@ -794,12 +794,21 @@ def _outcome_buttons_ok(page):
     assert all(b[2] < 40 and b[3] for b in boxes), boxes                                             # one line, no overflow
 
 
+def _sim_off(page):
+    """Dry-run pages start with "Simulation: skip required fields" on; the real required-field flow needs it off."""
+    page.wait_for_function("!document.getElementById('simband').hidden", timeout=5000)
+    assert page.locator("#simskip").is_checked()
+    page.uncheck("#simskip")
+    assert not page.locator("#simskip").is_checked()
+
+
 def test_lab_required_fields_and_step_flow(browser, site, api):
     get_json(api + "/api/stop", {})
     wait_for(lambda: get_json(api + "/api/status")["rpm_cmd"] == 0, what="rest")
     p = _fresh(browser, site, 1920, 1080, "dark", "/index.html?view=lab")
     page = p.page
     page.wait_for_timeout(500)
+    _sim_off(page)
 
     # 1. empty: red asterisks on every required field, START locked, the missing list next to it, step 1 is current
     assert _stars(page) == ["Species", "Frog ID", "Mass", "Operator", "Surface", "Temperature", "Humidity"]
@@ -887,6 +896,7 @@ def test_lab_required_fields_and_step_flow(browser, site, api):
     # a reload lands on the same step: the step comes from server status (the browser only remembers field values)
     page.reload()
     page.wait_for_function("document.getElementById('labout').classList.contains('step-now')", timeout=5000)
+    _sim_off(page)
     assert page.locator("#lab_notes").input_value() == "first note"
     assert p.text("#labmissing") == "Save the outcome of %s first" % name
     page.locator("#labbody tr[data-id='%s']" % tid).click()                  # the log is closed while an outcome waits
@@ -982,6 +992,7 @@ def test_lab_view_1440_screenshot(browser, site, api):
     p = _fresh(browser, site, 1440, 900, "dark", "/index.html?view=lab")
     page = p.page
     page.wait_for_function("document.querySelectorAll('#labbody tr[data-id]').length > 0", timeout=5000)
+    _sim_off(page)
     assert len(_stars(page)) == 7 and page.locator("#labstart").is_disabled()
     over = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
     assert over <= 0, over
@@ -1098,6 +1109,394 @@ def test_estop_and_trend_clear_of_other_groups(browser, site, api, w, h):
             page.wait_for_selector(win_id, state="hidden")
         page.screenshot(path=os.path.join(SHOTS, "layout-%s-%dx%d.png" % (view, w, h)))
         p.close()
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-06: simulation band and "skip required fields" (dry run only), the automatic slip detection mode, and the
+# detector's box over the picture
+# ---------------------------------------------------------------------------
+def _patch_status(page, over):
+    """The real /api/status with fields replaced: over is a dict or a function returning one (read on every poll)."""
+    def h(route):
+        try:
+            r = route.fetch()
+            j = r.json()
+            j.update(over() if callable(over) else over)
+            route.fulfill(response=r, json=j)
+        except Exception:          # the page closed mid-poll
+            pass
+    page.route("**/api/status", h)
+
+
+def _close_routed(p):
+    """Close a page whose /api/status is routed: drop the routes first so no handler outlives the context."""
+    try:
+        p.page.unroute_all(behavior="ignoreErrors")
+    except Exception:
+        pass
+    p.close()
+
+
+def _ctx_page(browser, w=1440, h=900):
+    p = Page.__new__(Page)
+    p.ctx = browser.new_context(viewport={"width": w, "height": h}, device_scale_factor=1)
+    p.page = p.ctx.new_page()
+    p.posts, p.errors = [], []
+    p.page.on("request", p._req)
+    p.page.on("pageerror", lambda e: p.errors.append(str(e)))
+    PUMP.append(p.page)
+    return p
+
+
+def _open(p, site, url, theme="dark"):
+    p.page.goto(site + "/index.html")
+    p.page.evaluate("localStorage.setItem('froggy-theme', %r); localStorage.removeItem('froggy-view');"
+                    "localStorage.removeItem('froggy-lab-fields')" % theme)
+    p.page.goto(site + url)
+    p.page.wait_for_function("document.getElementById('hdrdriver').textContent.indexOf('...') < 0")
+
+
+def test_simulation_band_and_skip_required_fields(browser, site, api):
+    """Dry run: a SIMULATION band under the title bar in both views and themes; with "Simulation: skip required fields"
+    on (the default) START goes with every required field empty, the server gets SIM placeholders, the name and notes
+    carry the sim marker, typed values are kept; unticked, the normal required-field check is back."""
+    get_json(api + "/api/stop", {})
+    wait_for(lambda: get_json(api + "/api/status")["rpm_cmd"] == 0, what="rest")
+    assert get_json(api + "/api/status")["lab_pending"] is None
+    for theme in ("dark", "light"):
+        for view in ("motor", "lab"):
+            p = _fresh(browser, site, 1440, 900, theme, "/index.html?view=" + view)
+            page = p.page
+            page.wait_for_function("!document.getElementById('simband').hidden", timeout=5000)
+            band, hdr = _box(page, "#simband"), _box(page, "header.titlebar")
+            assert abs(band["t"] - hdr["b"]) <= 1 and band["l"] <= 0.5 and band["r"] >= 1440 - 0.5, (band, hdr)
+            assert p.text("#simtxt") == "SIMULATION: no motor is connected, nothing moves"
+            assert page.locator("#drybadge").is_visible() and page.locator("#simskip").is_checked()
+            assert page.locator("label[for=simskip]").inner_text().strip() == "Simulation: skip required fields"
+            fg, bg = page.evaluate("[getComputedStyle(simband).color, getComputedStyle(simband).backgroundColor]")
+            assert _contrast(fg, bg) >= 7, (theme, fg, bg)
+            assert page.locator("#simband use").get_attribute("href").endswith("#ti-flask")
+            if view == "motor" and theme == "dark":
+                page.screenshot(path=os.path.join(SHOTS, "sim-motor-1440.png"))
+            p.close()
+
+    p = _fresh(browser, site, 1440, 900, "dark", "/index.html?view=lab")
+    page = p.page
+    page.wait_for_function("!document.getElementById('simband').hidden", timeout=5000)
+    page.wait_for_timeout(300)
+    for sel, _ in FILL:
+        assert page.locator(sel).input_value() == ""
+    # every required field empty, yet START is open; no red asterisks; the line next to START says simulation
+    assert not page.locator("#labstart").is_disabled()
+    assert _stars(page) == []
+    assert p.text("#labmissing") == "Ready (simulation, SIM placeholders)"
+    assert re.match(r"^\d{8}-\d{4}_simulated_SIM_t\d\d$", p.text("#labname")), p.text("#labname")
+    assert p.text("#labsum").startswith("SIMULATED, SIM, 5 g")
+    page.screenshot(path=os.path.join(SHOTS, "sim-lab-1440.png"))
+    # typed values are kept; the frog ID gains the SIM marker, so the trial name carries it too
+    page.fill("#lab_species", "Hyla cinerea")
+    page.fill("#lab_frog_id", "F07")
+    page.fill("#lab_mass_g", "abc")                    # unusable: replaced by the placeholder, never sent as typed
+    page.fill("#lab_notes", "drum check")
+    assert re.match(r"^\d{8}-\d{4}_hyla-cinerea_F07-SIM_t01$", p.text("#labname")), p.text("#labname")
+    p.posts.clear()
+    page.click("#labstart")
+    page.click("#confirmyes")
+    wait_for(lambda: [x for x in p.posts if x[0] == "/api/speed"], what="lab start post")
+    body = [x for x in p.posts if x[0] == "/api/speed"][0][1]
+    lab = body["lab"]
+    assert body["rpm"] == 300 and body["accel_s"] == 30
+    assert lab["species"] == "Hyla cinerea" and lab["frog_id"] == "F07-SIM" and lab["mass_g"] == "5"
+    assert lab["operator"] == "simulation" and lab["surface"] == "SIMULATED surface"
+    assert lab["temp_c"] == "22" and lab["humidity_pct"] == "50" and lab["radius_mm"] == "76.2"
+    assert lab["notes"] == "[sim] simulated trial, not real data: drum check"
+    wait_for(lambda: get_json(api + "/api/status")["trial_id"], what="trial running")
+    st = get_json(api + "/api/status")
+    tid, name = st["trial_id"], st["trial_lab"]["name"]
+    assert "_F07-SIM_" in name and st["trial_lab"]["notes"].startswith("[sim]")
+    get_json(api + "/api/stop", {})
+    page.wait_for_function("document.getElementById('labout').classList.contains('step-now')", timeout=20000)
+    # the outcome note is edited without the marker: the page keeps [sim] in front
+    page.click("#laboutseg button[data-out=invalid]")
+    page.fill("#lab_notes", "edited after the run")
+    p.posts.clear()
+    page.click("#labsave")
+    wait_for(lambda: p.posts, what="save post")
+    assert p.posts[0] == ("/api/lab/trial", {"id": tid, "outcome": "invalid", "notes": "[sim] edited after the run", "save": True})
+    wait_for(lambda: get_json(api + "/api/status")["lab_pending"] is None, what="saved")
+    row = [r for r in get_json(api + "/api/lab/trials") if r["trial_id"] == tid][0]
+    assert row["frog_id"] == "F07-SIM" and row["operator"] == "simulation" and row["notes"].startswith("[sim]")
+    # unticked: the normal check is back at once
+    page.wait_for_function("!document.getElementById('labout').classList.contains('step-now')", timeout=5000)
+    page.fill("#lab_mass_g", "")
+    page.uncheck("#simskip")
+    assert page.locator("#labstart").is_disabled()
+    assert p.text("#labmissing") == "Missing: Mass, Operator, Surface, Temperature, Humidity"
+    page.check("#simskip")
+    assert not page.locator("#labstart").is_disabled()
+    p.close()
+
+
+def test_real_machine_page_has_no_simulation(browser, site, api):
+    """A status without dry_run (the real machine): no band, no checkbox, required fields block START exactly as before,
+    even if the hidden checkbox element is ticked by script."""
+    p = _ctx_page(browser, 1440, 900)
+    page = p.page
+    try:
+        _patch_status(page, {"dry_run": False})
+        _open(p, site, "/index.html?view=lab")
+        page.wait_for_timeout(600)
+        assert page.locator("#simband").is_hidden() and page.locator("#drybadge").is_hidden()
+        assert not page.locator("#simskip").is_visible()
+        assert page.evaluate("document.body.hasAttribute('data-sim')") is False
+        assert page.locator("#labstart").is_disabled()
+        assert p.text("#labmissing") == "Missing: " + ", ".join(REQUIRED)
+        assert _stars(page) == list(REQUIRED)
+        page.screenshot(path=os.path.join(SHOTS, "real-lab-no-sim-1440.png"))
+        page.evaluate("simskip.checked = true; simskip.dispatchEvent(new Event('change'))")
+        page.wait_for_timeout(300)
+        assert page.locator("#labstart").is_disabled() and p.text("#labmissing") == "Missing: " + ", ".join(REQUIRED)
+        page.fill("#lab_species", "Hyla cinerea")
+        assert p.text("#labmissing").startswith("Missing: Frog ID")
+        for sel, val in FILL:
+            page.fill(sel, val)
+        assert p.text("#labmissing") == "Ready" and not page.locator("#labstart").is_disabled()
+        assert "SIM" not in p.text("#labname") and p.text("#labsum").startswith("Hyla cinerea, F07, 7.2 g")
+        page.click("#viewseg button[data-view=motor]")
+        assert page.locator("#simband").is_hidden()
+        assert [x for x, _ in p.posts] == []
+    finally:
+        _close_routed(p)
+
+
+DET_TXT = {"off": "AUTO SLIP DETECTION: OFF, mark slips by hand",
+           "shadow": "AUTO SLIP DETECTION: SHADOW, records the slip, does not stop the drum",
+           "active": "AUTO SLIP DETECTION: ACTIVE, will stop the drum on a slip"}
+DET_IC = {"off": "#ti-camera-off", "shadow": "#ti-movie", "active": "#ti-alert-octagon"}
+
+
+def test_slip_detection_mode_indicator(browser, site, api):
+    """The Lab view shows auto slip detection as a mode: OFF, SHADOW or ACTIVE in text, icon and colour, live from
+    status.detector, OFF whenever the detector's report is older than 3 s, and the status bar agrees."""
+    det = {"detector": {"connected": False, "seen": False}}
+    p = _ctx_page(browser, 1440, 900)
+    page = p.page
+    try:
+        _patch_status(page, lambda: det)
+        _open(p, site, "/index.html?view=lab")
+
+        def shows(mode):
+            page.wait_for_function("document.getElementById('detmode').getAttribute('data-mode') === %r" % mode, timeout=5000)
+            assert p.text("#detmodetxt") == DET_TXT[mode]
+            assert page.locator("#detmodeic use").get_attribute("href").endswith(DET_IC[mode])
+            assert page.locator("#detmode").is_visible()
+            return page.evaluate("getComputedStyle(detmode).backgroundColor + '|' + getComputedStyle(detmode).borderTopStyle")
+
+        looks = {"off": shows("off")}
+        assert p.text("#hdrdet") == "Detector: auto slip OFF, not connected"
+        assert p.text("#labdet") == "Slip detector: not connected"
+        b, s = _box(page, "#detmode"), _box(page, "#labstart")
+        assert 0 <= s["t"] - b["b"] <= 12 and b["l"] <= s["l"] + 1                     # right above START
+        assert b["b"] - b["t"] >= 40                                                       # large
+        det["detector"] = {"connected": True, "seen": True, "mode": "shadow", "age_s": 0.4, "video": True, "state": "ready"}
+        looks["shadow"] = shows("shadow")
+        assert p.text("#hdrdet") == "Detector: SHADOW (records only)"
+        det["detector"] = dict(det["detector"], mode="active")
+        looks["active"] = shows("active")
+        assert p.text("#hdrdet") == "Detector: ACTIVE (stops on a slip)"
+        page.screenshot(path=os.path.join(SHOTS, "detector-active-lab-1440.png"))
+        assert len(set(looks.values())) == 3, looks                                         # three distinct looks
+        for mode in ("shadow", "active"):
+            fg, bg = page.evaluate("[getComputedStyle(detmode).color, getComputedStyle(detmode).backgroundColor]") \
+                if mode == "active" else (None, None)
+            if fg:
+                assert _contrast(fg, bg) >= 4.5, (fg, bg)
+        # an old heartbeat on the server: never Active
+        det["detector"] = dict(det["detector"], age_s=3.4)
+        shows("off")
+        assert "too old" in p.text("#labdet")
+        det["detector"] = dict(det["detector"], age_s=0.2)
+        shows("active")
+        det["detector"] = {"connected": True, "seen": True, "mode": "off", "age_s": 0.3, "video": True}
+        shows("off")
+        assert p.text("#hdrdet") == "Detector: auto slip OFF, app set to off"
+        det["detector"] = {"connected": False, "seen": True, "age_s": 9.0}
+        shows("off")
+        # the page itself stops getting status: the last Active report ages out to OFF on its own
+        det["detector"] = {"connected": True, "seen": True, "mode": "active", "age_s": 0.1, "video": True}
+        shows("active")
+        page.unroute("**/api/status")
+        page.route("**/api/status", lambda r: r.abort())
+        t0 = time.time()
+        shows("off")
+        assert time.time() - t0 < 4.5
+        assert [x for x, _ in p.posts] == []
+    finally:
+        _close_routed(p)
+
+
+def _mjpeg_server(browser, w, h, color="#3a7"):
+    """A tiny MJPEG relay with a known picture size (jpeg made by the headless browser), plus its /info."""
+    ctx = browser.new_context(viewport={"width": w, "height": h}, device_scale_factor=1)
+    pg = ctx.new_page()
+    pg.set_content("<body style='margin:0;background:%s'></body>" % color)
+    jpg = pg.screenshot(type="jpeg")
+    ctx.close()
+
+    class M(SimpleHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith("/info"):
+                bb = json.dumps({"boot": "relay-1", "seq": 1}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Content-Length", str(len(bb)))
+                self.end_headers()
+                self.wfile.write(bb)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.end_headers()
+            try:
+                for _ in range(600):
+                    self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg))
+                    self.wfile.write(jpg + b"\r\n")
+                    time.sleep(0.1)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), M)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, "http://127.0.0.1:%d/stream.mjpg" % srv.server_address[1]
+
+
+def test_detector_box_overlay_on_the_picture(browser, site, api):
+    """status.detector.box ([x, y, w, h], 0..1 on the upright picture) is drawn over the shown picture, letterbox
+    included: tracking in green with "FROG, tracking", SLIP in red after the detector fired, cleared when stale."""
+    msrv, url = _mjpeg_server(browser, 320, 180)                 # 16:9 picture in the 4:3 box: bars above and below
+    box = [0.25, 0.5, 0.5, 0.25]
+    det = {"camera": False, "camera_url": url,
+           "detector": {"connected": True, "seen": True, "mode": "active", "age_s": 0.2, "video": True,
+                        "state": "tracking", "box": box}}
+    p = _ctx_page(browser, 1440, 900)
+    page = p.page
+    try:
+        _patch_status(page, lambda: det)
+        _open(p, site, "/index.html?view=lab")
+        page.wait_for_function("document.getElementById('camwrap').getAttribute('data-cam') === 'live'", timeout=8000)
+        page.wait_for_function("!document.getElementById('detbox').hidden", timeout=5000)
+
+        def expected():
+            return page.evaluate("""b => { const w = camwrap, r = w.getBoundingClientRect(), cl = w.clientLeft, ct = w.clientTop;
+                const W = w.clientWidth, H = w.clientHeight, nw = cam.naturalWidth, nh = cam.naturalHeight;
+                const k = Math.min(W / nw, H / nh), dw = nw * k, dh = nh * k, ox = (W - dw) / 2, oy = (H - dh) / 2;
+                return {nw: nw, nh: nh, l: r.left + cl + ox + b[0] * dw, t: r.top + ct + oy + b[1] * dh,
+                        r: r.left + cl + ox + (b[0] + b[2]) * dw, b: r.top + ct + oy + (b[1] + b[3]) * dh, oy: oy}; }""", box)
+
+        def check():
+            e, d = expected(), _box(page, "#detbox")
+            assert e["nw"] == 320 and e["nh"] == 180 and e["oy"] > 10, e          # really letterboxed
+            for k in ("l", "t", "r", "b"):
+                assert abs(e[k] - d[k]) <= 1, (k, e, d)
+            # independent of the page's maths: the box's centre sits at the picture's (0.5, 0.625)
+            c = page.locator("#camwrap").bounding_box()
+            W, H = c["width"] - 2, c["height"] - 2
+            dh = W * 180 / 320
+            assert abs((d["l"] + d["r"]) / 2 - (c["x"] + 1 + W / 2)) <= 1
+            assert abs((d["t"] + d["b"]) / 2 - (c["y"] + 1 + (H - dh) / 2 + 0.625 * dh)) <= 1
+
+        check()
+        assert page.locator("#detbox").get_attribute("data-kind") == "track"
+        assert p.text("#detboxtag") == "FROG, tracking, Active"
+        page.locator("#camgrp").screenshot(path=os.path.join(SHOTS, "detector-box-tracking.png"))
+        # the Motor view's smaller picture: the box follows it
+        page.click("#viewseg button[data-view=motor]")
+        page.wait_for_timeout(300)
+        check()
+        page.click("#viewseg button[data-view=lab]")
+        page.wait_for_timeout(300)
+        check()
+        det["detector"] = dict(det["detector"], state="fired")
+        page.wait_for_function("document.getElementById('detbox').getAttribute('data-kind') === 'slip'", timeout=5000)
+        assert p.text("#detboxtag") == "SLIP, Active"
+        check()
+        assert page.evaluate("getComputedStyle(detbox).borderTopColor") != page.evaluate(
+            "getComputedStyle(document.documentElement).getPropertyValue('--c-lit')")
+        page.locator("#camgrp").screenshot(path=os.path.join(SHOTS, "detector-box-slip.png"))
+        det["detector"] = dict(det["detector"], age_s=3.5)                     # stale: gone
+        page.wait_for_function("document.getElementById('detbox').hidden", timeout=5000)
+        det["detector"] = dict(det["detector"], age_s=0.1, state="tracking")
+        page.wait_for_function("!document.getElementById('detbox').hidden", timeout=5000)
+        det["detector"] = {"connected": False, "seen": True, "age_s": 6.0, "box": box, "state": "tracking"}   # dropped out
+        page.wait_for_function("document.getElementById('detbox').hidden", timeout=5000)
+        det["detector"] = {"connected": True, "seen": True, "mode": "shadow", "age_s": 0.1, "state": "tracking",
+                           "box": [0.9, 0.9, 0.5, 0.5]}                         # not a valid box: nothing drawn
+        page.wait_for_timeout(600)
+        assert page.locator("#detbox").is_hidden()
+        assert [x for x, _ in p.posts] == []
+    finally:
+        _close_routed(p)
+        msrv.shutdown()
+
+
+def test_detector_heartbeat_box_reaches_the_page(browser, site, api):
+    """End to end through the real dry-run server: the detector app's heartbeat (POST /api/detector/heartbeat with
+    its box, as app/froggy_detector_app.py sends it once a second) makes /api/status carry status.detector.box, and
+    the page draws that box over the picture. Only the camera picture is stood in (no camera on a laptop); the
+    detector fields come from the server untouched. When the heartbeats stop, the server drops the box."""
+    msrv, url = _mjpeg_server(browser, 640, 480)
+    box = [0.3125, 0.4, 0.25, 0.2]
+    beat = {"mode": "shadow", "app": "froggy-detector test", "state": "tracking", "note": "test", "video": True,
+            "fps": 15.0, "box_source": "auto", "trial_id": None, "box": box}
+    stop = threading.Event()
+
+    def beats():
+        while not stop.is_set():
+            try:
+                get_json(api + "/api/detector/heartbeat", beat)
+            except Exception:
+                pass
+            stop.wait(0.5)
+
+    th = threading.Thread(target=beats, daemon=True)
+    th.start()
+    p = _ctx_page(browser, 1440, 900)
+    page = p.page
+    try:
+        wait_for(lambda: get_json(api + "/api/status")["detector"].get("box") == box, what="box in /api/status")
+        _patch_status(page, {"camera": False, "camera_url": url})     # the picture only
+        _open(p, site, "/index.html?view=lab")
+        page.wait_for_function("document.getElementById('camwrap').getAttribute('data-cam') === 'live'", timeout=8000)
+        page.wait_for_function("!document.getElementById('detbox').hidden", timeout=5000)
+        assert p.text("#detboxtag") == "FROG, tracking, Shadow"
+        d, c = _box(page, "#detbox"), page.locator("#camwrap").bounding_box()
+        W, H = c["width"] - 2, c["height"] - 2
+        k = min(W / 640, H / 480)
+        ox, oy = c["x"] + 1 + (W - 640 * k) / 2, c["y"] + 1 + (H - 480 * k) / 2
+        for got, want in ((d["l"], ox + box[0] * 640 * k), (d["t"], oy + box[1] * 480 * k),
+                          (d["r"], ox + (box[0] + box[2]) * 640 * k), (d["b"], oy + (box[1] + box[3]) * 480 * k)):
+            assert abs(got - want) <= 1.5, (d, c)
+        page.locator("#camgrp").screenshot(path=os.path.join(SHOTS, "detector-box-from-heartbeat.png"))
+        beat["box"] = [0.9, 0.9, 0.5, 0.5]                                     # an invalid box: the server drops it
+        wait_for(lambda: get_json(api + "/api/status")["detector"].get("box") is None, what="invalid box dropped")
+        page.wait_for_function("document.getElementById('detbox').hidden", timeout=5000)
+        beat["box"] = box
+        page.wait_for_function("!document.getElementById('detbox').hidden", timeout=5000)
+        stop.set()
+        th.join(3)
+        wait_for(lambda: get_json(api + "/api/status")["detector"].get("connected") is False, timeout=6,
+                 what="detector stale")
+        assert get_json(api + "/api/status")["detector"].get("box") is None
+        page.wait_for_function("document.getElementById('detbox').hidden", timeout=5000)
+        assert [x for x, _ in p.posts] == []
+    finally:
+        stop.set()
+        _close_routed(p)
+        msrv.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -1259,6 +1658,20 @@ def test_exports_from_both_views_served_by_the_motor_program(browser, pin_api):
         assert n == name + ".pdf" and b[:5] == b"%PDF-" and b.count(b"/Type /Page") - b.count(b"/Type /Pages") >= 1
         n, b = dl("#lab_tvid", "lab-video")
         assert n == name + ".mp4" and b[4:8] == b"ftyp"
+        # 2026-12-06: Download video on the picture itself gives the same server-recorded file, playable
+        assert page.locator("#camvid").is_visible() and not page.locator("#camvid").is_disabled()
+        assert p.text("#camvid") == "Download video"
+        page.locator("#camgrp").screenshot(path=os.path.join(SHOTS, "camera-download-video.png"))
+        n, b = dl("#camvid", "camera-video")
+        assert n == name + ".mp4" and b[4:8] == b"ftyp" and b == open(vp["mp4"], "rb").read()
+        import shutil as _sh
+        probe = subprocess.run([_sh.which("ffprobe") or "true", "-v", "error", "-show_entries", "format=duration:stream=codec_name,width,height",
+                                "-of", "json", got["camera-video"][1]], capture_output=True, text=True, timeout=30)
+        if probe.returncode == 0:
+            info = json.loads(probe.stdout)
+            assert float(info["format"]["duration"]) > 1 and info["streams"][0]["codec_name"] == "h264", info
+            got["camera-video-probe"] = [len(b), float(info["format"]["duration"]),
+                                         info["streams"][0]["width"], info["streams"][0]["height"]]
         n, b = dl("#lab_csv", "lab-all")
         assert re.match(r"^\d{8}-\d{4}_lab-trials\.csv$", n) and b.decode().splitlines()[0].startswith("name,trial_id")
         page.click("#viewseg button[data-view=motor]")

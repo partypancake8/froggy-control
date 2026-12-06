@@ -55,7 +55,9 @@
     pinCancel: $('pincancel'),
     askDlg: $('askdlg'), askTtl: $('askttl'), askTxt: $('asktxt'), askYes: $('askyes'), askNo: $('askno'),
     offDlg: $('offdlg'), offTxt: $('offtxt'), offBig: $('offbig'),
-    labDet: $('labdet'), hdrDet: $('hdrdet')
+    labDet: $('labdet'), hdrDet: $('hdrdet'),
+    simBand: $('simband'), simSkip: $('simskip'), detMode: $('detmode'), detModeIc: $('detmodeic'), detModeTxt: $('detmodetxt'),
+    detBox: $('detbox'), detBoxTag: $('detboxtag'), camVid: $('camvid'), camVidTxt: $('camvidtxt')
   };
   var NOLINK = 'Server not reachable. Check that the machine is on and this device is on the same Wi-Fi.';
 
@@ -285,6 +287,7 @@
       : mode === 'retry' ? 'Link unsteady: ' + txt + '.' : '';
     document.body.setAttribute('data-link', mode);
     if (mode !== link.mode) { link.mode = mode; renderButtons(); }
+    if (state.st) renderDetector(state.st);      // the detector mode and box age out even when no status arrives
   }
   setInterval(renderLink, 250);
 
@@ -353,6 +356,7 @@
       state.rampDefaultSet = true;
     }
     el.dry.hidden = !s.dry_run;
+    renderSim(s);
     el.ttlDrv.textContent = s.driver || 'driver unknown';
     el.ttlLoop.textContent = s.closed_loop ? 'closed loop' : 'open loop';
     el.hdrDriver.textContent = 'Driver: ' + (s.driver || 'unknown');
@@ -419,6 +423,7 @@
     trialsOnStatus(s);
     renderDetector(s);
     labRender(s);
+    renderCamVid();
 
     if (!el.diagBody.hidden) {
       el.limits.textContent = 'Limits: ' + (s.limits || 'n/a');
@@ -898,6 +903,7 @@
     el.tVid.title = ok && !hasVideo(tg.id) ? 'No video for this trial' : '';
     el.tShow.disabled = !selectedSaved() || trials.loading;
     el.tAll.disabled = !trials.list.length;
+    renderCamVid();
     if (ok && !selectedSaved() && !el.tMsg.dataset.busy) tmsg('Exports: newest trial. Click a row for another.');
   }
   function download(href, name, say) {
@@ -1216,6 +1222,7 @@
     }
     if (save) { try { localStorage.setItem(VIEW_KEY, ui.view); } catch (e) { /* storage blocked: still switches */ } }
     resized();
+    renderCamVid();
   }
   el.viewSeg.addEventListener('click', function (e) {
     var b = e.target.closest('button'); if (!b) return;
@@ -1255,7 +1262,7 @@
     return p.join('_');
   }
   function nextNumber() {
-    var fid = (fieldEl('frog_id').value || '').trim();
+    var fid = String(effFields().frog_id || '').trim();
     return labLog.rows.filter(function (r) { return (r.frog_id || '') === fid; }).length + 1;
   }
   function radiusMm() { var r = num(el.radius.value); return isFinite(r) && r >= 0 ? r : 76.2; }
@@ -1274,7 +1281,41 @@
   }
   function rpmOk() { var v = el.labRpm.value; return numOk(v, state.maxRpm) && parseFloat(v) > 0; }
   function rampOk() { return numOk(el.labRamp.value); }
-  function missing() {
+  // ---------- simulation (dry run only) ----------
+  // A page whose status says dry_run === true shows the SIMULATION band, and its checkbox "Simulation: skip required
+  // fields" (on by default) lets START go with empty fields: the empty or unusable required fields are sent as SIM
+  // placeholders (the server checks the same list, so it gets complete values), the frog ID and so the trial name
+  // carry SIM, and the notes start with [sim]. Anything typed and valid is kept. On the real machine (dry_run false or
+  // missing) none of this applies, whatever the checkbox element says: simSkip() is false.
+  var SIM_FILL = { species: 'SIMULATED', frog_id: 'SIM', mass_g: '5', operator: 'simulation', surface: 'SIMULATED surface',
+                   temp_c: '22', humidity_pct: '50', radius_mm: '76.2' };
+  var SIM_NOTE = '[sim] simulated trial, not real data';
+  function isDry() { return !!(state.st && state.st.dry_run === true); }
+  function simSkip() { return isDry() && el.simSkip.checked; }
+  function renderSim(s) {
+    var on = !!(s && s.dry_run === true);
+    el.simBand.hidden = !on;
+    if (on) document.body.setAttribute('data-sim', ''); else document.body.removeAttribute('data-sim');
+  }
+  function simNoted(v) { return /^\s*\[sim\]/i.test(String(v || '')); }
+  // a simulated trial keeps its [sim] marker when its notes are edited later (running, SAVE TRIAL, a correction)
+  function keepSim(v, old) { return simNoted(old) && !simNoted(v) ? ('[sim] ' + String(v || '')).trim().slice(0, 2000) : v; }
+  // the subject and conditions sent with START: the typed values, or with SIM placeholders while simSkip()
+  function effFields() {
+    var f = labFields();
+    if (!simSkip()) return f;
+    Object.keys(SIM_FILL).forEach(function (k) { if (!fieldOk(k, f[k])) f[k] = SIM_FILL[k]; });
+    if (!fieldOk('svl_mm', f.svl_mm)) f.svl_mm = '';
+    var fid = String(f.frog_id).trim();
+    if (!/sim/i.test(fid)) f.frog_id = (fid + '-SIM').slice(-60);
+    var n = String(f.notes || '').trim();
+    if (!simNoted(n)) f.notes = (SIM_NOTE + (n ? ': ' + n : '')).slice(0, 2000);
+    return f;
+  }
+  function labRpmVal() { return rpmOk() ? parseFloat(el.labRpm.value) : simSkip() ? Math.min(300, state.maxRpm) : NaN; }
+  function labRampVal() { return rampOk() ? parseFloat(el.labRamp.value) : simSkip() ? 30 : NaN; }
+  el.simSkip.addEventListener('change', function () { hideConfirm(); renderLab(); });
+  function rawMissing() {
     var f = labFields(), out = [];
     REQ.forEach(function (r) { if (!fieldOk(r[0], f[r[0]])) out.push(r[1]); });
     if (!rpmOk()) out.push('Target RPM');
@@ -1282,14 +1323,15 @@
     if (!fieldOk('svl_mm', f.svl_mm)) out.push('Snout-vent length (not a number)');
     return out;
   }
+  function missing() { return simSkip() ? [] : rawMissing(); }
   function renderReq() {
-    var f = labFields();
+    var f = effFields();
     REQ.forEach(function (r) {
       var star = document.querySelector('.frow[data-row="' + r[0] + '"] .req');
       if (star) star.hidden = fieldOk(r[0], f[r[0]]);
     });
-    document.querySelector('.frow[data-row="rpm"] .req').hidden = rpmOk();
-    document.querySelector('.frow[data-row="ramp"] .req').hidden = rampOk();
+    document.querySelector('.frow[data-row="rpm"] .req').hidden = rpmOk() || simSkip();
+    document.querySelector('.frow[data-row="ramp"] .req').hidden = rampOk() || simSkip();
   }
 
   // subject and conditions are remembered in this browser between page loads (a convenience; the record is on the server)
@@ -1307,7 +1349,7 @@
   // the one Notes field belongs to the trial: typed before or during the run, edited at Outcome, cleared after SAVE TRIAL
   el.labNotes.addEventListener('change', function () {
     if (labState.phase !== 'running' || !(state.st && state.st.trial_lab)) return;
-    api('/api/lab/current', { notes: el.labNotes.value }).then(function (j) {
+    api('/api/lab/current', { notes: keepSim(el.labNotes.value, state.st.trial_lab.notes) }).then(function (j) {
       labSay(j.ok ? 'Notes saved on the running trial.' : (j.error || 'The server refused the notes.'));
     }).catch(function () { labSay('Server not reachable. Check that the machine is on and this device is on the same Wi-Fi.'); });
   });
@@ -1347,8 +1389,8 @@
     renderReq();
 
     // steps
-    var miss = missing(), subjMiss = REQ.some(function (r) { return SUBJECT_KEYS.indexOf(r[0]) >= 0 && !fieldOk(r[0], labFields()[r[0]]); });
-    var condMiss = REQ.some(function (r) { return SUBJECT_KEYS.indexOf(r[0]) < 0 && !fieldOk(r[0], labFields()[r[0]]); });
+    var ef = effFields(), miss = missing(), subjMiss = REQ.some(function (r) { return SUBJECT_KEYS.indexOf(r[0]) >= 0 && !fieldOk(r[0], ef[r[0]]); });
+    var condMiss = REQ.some(function (r) { return SUBJECT_KEYS.indexOf(r[0]) < 0 && !fieldOk(r[0], ef[r[0]]); });
     var now = ph === 'outcome' ? 4 : ph === 'running' ? 3 : subjMiss ? 1 : condMiss ? 2 : 3;
     [$('labsubject'), $('labcond'), el.labTrial, el.labOut].forEach(function (sec, i) {
       setStep(sec, i + 1 < now ? 'step-done' : i + 1 === now ? 'step-now' : 'step-next');
@@ -1358,7 +1400,7 @@
     if (ph === 'running' && tl) { el.labNameLbl.textContent = 'Name'; el.labName.textContent = tl.name; el.labSum.textContent = summary(tl); }
     else if (ph === 'outcome') { el.labNameLbl.textContent = 'Name'; el.labName.textContent = pend.name || pend.id; el.labSum.textContent = summary(labFields()); }
     else {
-      var f = labFields();
+      var f = ef;
       el.labNameLbl.textContent = 'Next name';
       el.labName.textContent = labNameFor(new Date(), f.species, f.frog_id, nextNumber());
       el.labSum.textContent = summary(f);
@@ -1368,6 +1410,7 @@
     if (ph === 'outcome') { line = 'Save the outcome of ' + (pend.name || pend.id) + ' first'; cls = ''; }
     else if (ph === 'running') { line = tl ? 'Running: press MARK SLIP the moment the frog slips' : 'The motor is running from the Motor view'; cls = 'run'; }
     else if (miss.length) { line = 'Missing: ' + miss.join(', '); cls = ''; }
+    else if (simSkip()) { line = rawMissing().length ? 'Ready (simulation, SIM placeholders)' : 'Ready (simulation, marked SIM)'; cls = 'ok'; }
     else { line = 'Ready'; cls = 'ok'; }
     el.labMissing.textContent = line;
     el.labMissing.className = 'labmissing' + (cls ? ' ' + cls : '');
@@ -1386,24 +1429,79 @@
   }
 
   // ---------- slip detector app (runs on a laptop; the motor never depends on it) ----------
+  // Its mode reaches the page as status.detector {connected, mode: off | shadow | active, age_s, video, state,
+  // lost_in_trial, auto_slip}. DET_FRESH_S is the server's DetectorLink.TIMEOUT_S: a heartbeat older than that (its
+  // age on the server plus the age of this page's last status) is never shown as Shadow or Active.
+  var DET_FRESH_S = 3;
+  function detLive(s) {
+    var d = s && s.detector;
+    if (!d || !d.connected || !link.lastOk || link.mode === 'down') return null;
+    var age = (Date.now() - link.lastOk) / 1000 + (typeof d.age_s === 'number' && isFinite(d.age_s) ? d.age_s : 0);
+    return age < DET_FRESH_S ? d : null;
+  }
+  function detMode(s) { var d = detLive(s); return d && (d.mode === 'shadow' || d.mode === 'active') ? d.mode : 'off'; }
+  var DET_MODES = {
+    off: { t: 'AUTO SLIP DETECTION: OFF, mark slips by hand', ic: 'camera-off', w: 'OFF' },
+    shadow: { t: 'AUTO SLIP DETECTION: SHADOW, records the slip, does not stop the drum', ic: 'movie', w: 'SHADOW' },
+    active: { t: 'AUTO SLIP DETECTION: ACTIVE, will stop the drum on a slip', ic: 'alert-octagon', w: 'ACTIVE' }
+  };
   function detectorText(s) {
-    var d = s.detector || {}, running = !!s.trial_id, a = d.auto_slip;
+    var d = s.detector || {}, live = detLive(s), running = !!s.trial_id, a = d.auto_slip;
     var t, cls = '';
-    if (d.connected) {
+    if (live) {
       t = 'connected, ' + (d.mode || '?') + (d.mode === 'active' ? ' (stops on a slip)' : d.mode === 'shadow' ? ' (records only)' : ' (detection off)');
-      if (d.video === false) { t += ', no camera picture'; cls = 'amber'; } else cls = d.mode === 'off' ? '' : 'ok';
+      if (d.video === false) { t += ', no picture'; cls = 'amber'; } else cls = d.mode === 'off' ? '' : 'ok';
+    } else if (d.connected) {
+      t = 'last report too old, treated as not connected'; cls = 'amber';
     } else if (running && d.lost_in_trial) {
       t = 'DISCONNECTED (motor runs on: MARK SLIP)'; cls = 'amber';
-    } else t = 'not connected (MARK SLIP by hand)';
+    } else t = 'not connected';
     if (running && a) t += '; auto slip ' + fmt(a.rpm, 0) + ' rpm at ' + fmt(a.t_s, 2) + ' s' + (a.acted ? ', stopping' : '');
     return { t: t, cls: cls };
   }
   function renderDetector(s) {
-    var x = detectorText(s);
-    el.labDet.textContent = x.t; el.labDet.className = 'pv' + (x.cls ? ' ' + x.cls : ''); el.labDet.title = x.t;
-    el.hdrDet.textContent = 'Detector: ' + (s.detector && s.detector.connected ? s.detector.mode : (s.trial_id && s.detector && s.detector.lost_in_trial ? 'DISCONNECTED' : 'not connected'));
+    var x = detectorText(s), m = detMode(s), M = DET_MODES[m], d = s.detector || {}, live = detLive(s);
+    el.labDet.textContent = 'Slip detector: ' + x.t; el.labDet.className = 'detmoded' + (x.cls ? ' ' + x.cls : ''); el.labDet.title = x.t;
+    if (el.detModeTxt.textContent !== M.t) el.detModeTxt.textContent = M.t;
+    el.detMode.setAttribute('data-mode', m);
+    setIc(el.detModeIc, M.ic);
+    el.hdrDet.textContent = 'Detector: ' + (m !== 'off' ? M.w + (m === 'active' ? ' (stops on a slip)' : ' (records only)')
+      : 'auto slip OFF, ' + (live ? 'app set to off' : s.trial_id && d.lost_in_trial ? 'DISCONNECTED' : 'not connected'));
     el.hdrDet.className = 'sbp' + (x.cls ? ' ' + x.cls : '');
+    renderDetBox(s);
   }
+
+  // Detector box over the drum picture. Data shape: status.detector.box = [x, y, w, h], normalised 0..1 on the
+  // UPRIGHT picture (froggy_slip.box_norm and the detector app's operator box; the camera hangs upside down and the
+  // hub turns its picture 180 degrees, so this page's picture is upright too), status.detector.state = 'tracking' or
+  // 'fired' (froggy_slip.SlipDetector.state). Drawn over the img, scaled to the shown picture inside its letterbox;
+  // hidden when the detector is not fresh (detLive), there is no picture, or the box is not valid.
+  function validBox(b) {
+    if (!Array.isArray(b) || b.length !== 4) return false;
+    for (var i = 0; i < 4; i++) if (typeof b[i] !== 'number' || !isFinite(b[i])) return false;
+    return b[0] >= 0 && b[1] >= 0 && b[2] > 0 && b[3] > 0 && b[0] + b[2] <= 1.0001 && b[1] + b[3] <= 1.0001;
+  }
+  function renderDetBox(s) {
+    var d = detLive(s), b = d && d.box;
+    var pic = el.camWrap.getAttribute('data-cam') === 'live' && !el.cam.hidden;
+    if (!d || !validBox(b) || !pic) { el.detBox.hidden = true; return; }
+    var nw = el.cam.naturalWidth || 640, nh = el.cam.naturalHeight || 480;
+    var W = el.camWrap.clientWidth, H = el.camWrap.clientHeight, k = Math.min(W / nw, H / nh), dw = nw * k, dh = nh * k;
+    var ox = (W - dw) / 2, oy = (H - dh) / 2;
+    var st = el.detBox.style;
+    st.left = (ox + b[0] * dw) + 'px'; st.top = (oy + b[1] * dh) + 'px'; st.width = (b[2] * dw) + 'px'; st.height = (b[3] * dh) + 'px';
+    var slip = d.state === 'fired' || !!(s.trial_id && d.auto_slip), m = detMode(s);
+    var kind = slip ? 'slip' : d.state === 'tracking' ? 'track' : 'frog';
+    var tag = (slip ? 'SLIP' : d.state === 'tracking' ? 'FROG, tracking' : 'FROG box') +
+      (m === 'off' ? ', detection off' : ', ' + (m === 'active' ? 'Active' : 'Shadow'));
+    el.detBox.setAttribute('data-kind', kind);
+    el.detBox.classList.toggle('tagin', oy + b[1] * dh < 22);       // no room above the box: the tag goes inside it
+    if (el.detBoxTag.textContent !== tag) el.detBoxTag.textContent = tag;
+    el.detBox.hidden = false;
+  }
+  el.cam.addEventListener('load', function () { if (state.st) renderDetBox(state.st); });
+  window.addEventListener('resize', function () { if (state.st) renderDetBox(state.st); });
+  if (window.ResizeObserver) new ResizeObserver(function () { if (state.st) renderDetBox(state.st); }).observe(el.camWrap);
 
   function labRow(id) { return labLog.rows.filter(function (r) { return r.trial_id === id; })[0]; }
   // Outcome step: the finished trial waiting for SAVE TRIAL, or (at rest, nothing waiting) a Trial log row being corrected
@@ -1414,7 +1512,7 @@
     else if (ph === 'setup' && labState.sel) { var r = labRow(labState.sel); if (r) { target = { id: r.trial_id, name: r.name, outcome: r.outcome, notes: r.notes }; mode = 'fix'; } }
     if (target && labState.outFor !== target.id) {        // a new target: preset from the server, notes into the one Notes field
       if (mode === 'fix' && labState.draft === null) labState.draft = el.labNotes.value;    // keep the next trial's notes aside
-      labState.outFor = target.id; labState.outPick = target.outcome || null;
+      labState.outFor = target.id; labState.outPick = target.outcome || null; labState.outNotes = target.notes || '';
       if (mode === 'fix' || !el.labNotes.value) el.labNotes.value = target.notes || '';
       outSay('');
     }
@@ -1440,7 +1538,7 @@
   });
   el.labSave.addEventListener('click', async function () {
     var id = labState.outFor, fix = labState.phase !== 'outcome'; if (!id || !labState.outPick) return;
-    var body = { id: id, outcome: labState.outPick, notes: el.labNotes.value };
+    var body = { id: id, outcome: labState.outPick, notes: keepSim(el.labNotes.value, labState.outNotes) };
     if (!fix) body.save = true;
     state.busy = true; renderLab();
     try {
@@ -1462,9 +1560,10 @@
 
   el.labStart.addEventListener('click', function (e) {
     if (!e.isTrusted || el.labStart.disabled) return;
-    var p = { rpm: parseFloat(el.labRpm.value), dir: labState.dir, accel_s: parseFloat(el.labRamp.value), lab: labFields() };
+    var sim = simSkip();
+    var p = { rpm: labRpmVal(), dir: labState.dir, accel_s: labRampVal(), lab: effFields() };
     if (!state.confirmed) {
-      el.confirmTxt.textContent = (state.st && state.st.dry_run ? 'Dry run: ' : 'This spins the REAL motor: ') + 'lab trial ' +
+      el.confirmTxt.textContent = (sim ? 'Simulation (dry run): ' : state.st && state.st.dry_run ? 'Dry run: ' : 'This spins the REAL motor: ') + 'lab trial ' +
         el.labName.textContent + ', ramp to ' + p.rpm + ' RPM ' + p.dir.toUpperCase() + ' over ' + p.accel_s + ' s, hold until MARK SLIP or STOP. Area clear?';
       el.confirm.hidden = false; el.yes.focus();
       labSay('Confirm in the dialog to start the trial.');
@@ -1482,6 +1581,7 @@
       var j = await api('/api/speed', p);
       if (j.ok) {
         labState.sel = null; markSel();
+        if (p.lab && simNoted(p.lab.notes)) el.labNotes.value = p.lab.notes;     // the trial's notes, [sim] marker included
         var tl = j.status && j.status.trial_lab;
         msg('Trial ' + (tl ? tl.name : '') + ' started: ramping to ' + p.rpm + ' RPM. Press MARK SLIP when the frog slips.');
       } else labSay(j.error || 'The server refused the trial.');
@@ -1524,6 +1624,24 @@
   }
   // Lab exports: the selected row, else the newest lab trial (selecting a row also opens its correction, so the
   // default never selects one by itself)
+  // Download video on the picture: the trial video the server already records and serves (/api/trials/<id>.mp4),
+  // for the trial the view's exports use (the selected row, else the newest trial)
+  function camVidTarget() {
+    if (ui.view === 'lab') return labTarget();
+    var tg = exportTarget(); return tg ? tg.id : null;
+  }
+  function renderCamVid() {
+    var id = camVidTarget(), ok = !!id && hasVideo(id);
+    el.camVid.disabled = !ok;
+    el.camVid.hidden = !ok && el.camWrap.getAttribute('data-cam') !== 'live';   // nothing to offer over the empty placeholder
+    var t = ok ? 'Download video' : 'No trial video yet';
+    if (el.camVidTxt.textContent !== t) el.camVidTxt.textContent = t;
+    el.camVid.title = ok ? 'Download the video of ' + fileStem(id) : id ? 'No video for this trial' : 'No trial recorded yet';
+  }
+  el.camVid.addEventListener('click', function () {
+    var id = camVidTarget(); if (!id || !hasVideo(id)) return;
+    download('/api/trials/' + id + '.mp4', fileStem(id) + '.mp4', ui.view === 'lab' ? labTMsg : tmsg);
+  });
   function labTarget() {
     if (labState.sel) return labState.sel;
     return labLog.rows.length ? labLog.rows[0].trial_id : null;
@@ -1534,6 +1652,7 @@
     el.labTCsv.disabled = el.labTPdf.disabled = !id;
     el.labTVid.disabled = !id || !hasVideo(id);
     el.labTVid.title = id && !hasVideo(id) ? 'No video for this trial' : '';
+    renderCamVid();
     if (id && !labState.sel && !el.labTMsg.dataset.busy) labTMsg('Trial CSV, PDF and Video use the newest trial. Select a row to pick another or correct its outcome.');
   }
   function renderLabLog() {

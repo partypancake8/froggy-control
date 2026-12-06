@@ -2216,6 +2216,42 @@ def test_detector_link_defaults_and_new_columns_only_at_the_end(_trials_in_tmp):
     ctl.shutdown()
 
 
+def test_detector_heartbeat_box_round_trip():
+    """2026-12-06: the detector app's frog box ([x, y, w, h], 0..1 on the upright picture) rides on its heartbeat
+    into status.detector.box. A valid box is kept, anything else is dropped, a stale detector's box is cleared, and an
+    old app that sends no box still works (box None)."""
+    now = [100.0]
+    link = fm.DetectorLink(clock=lambda: now[0])
+    base = {"mode": "shadow", "state": "tracking", "app": "test"}
+    link.beat(dict(base, box=[0.25, 0.5, 0.5, 0.25]))
+    d = link.snapshot()
+    assert d["connected"] is True and d["box"] == [0.25, 0.5, 0.5, 0.25] and d["state"] == "tracking"
+    json.dumps(d)                                                    # status stays plain JSON
+    link.beat(dict(base, box=(0.1, 0.2, 0.3, 0.4)))
+    assert link.snapshot()["box"] == [0.1, 0.2, 0.3, 0.4]
+    for bad in ([0.9, 0.9, 0.5, 0.5], [0.1, 0.1, 0.0, 0.2], [-0.1, 0.1, 0.2, 0.2], [0.1, 0.1, 0.2], [0.1, 0.1, 0.2, 0.2, 0.1],
+                [0.1, float("nan"), 0.2, 0.2], [0.1, 0.1, float("inf"), 0.2], ["0.1", 0.1, 0.2, 0.2], [True, 0.1, 0.2, 0.2],
+                "0.1,0.1,0.2,0.2", {"x": 0.1}, 7, None):
+        link.beat(dict(base, box=bad))
+        assert link.snapshot()["box"] is None, bad
+    link.beat(dict(base))                                            # an old app: no box at all
+    d = link.snapshot()
+    assert d["box"] is None and d["connected"] is True and d["mode"] == "shadow"
+    link.beat(dict(base, box=[0.2, 0.2, 0.3, 0.3]))
+    now[0] += fm.DetectorLink.TIMEOUT_S + 0.1                        # no heartbeat for too long: stale
+    d = link.snapshot()
+    assert d["connected"] is False and d["box"] is None
+    link.beat(dict(base, box=[0.2, 0.2, 0.3, 0.3]))                  # back again
+    assert link.snapshot()["box"] == [0.2, 0.2, 0.3, 0.3]
+    # through the controller's status, as the page reads it
+    cfg, pi, ctl = make()
+    try:
+        ctl.detector.beat(dict(base, mode="active", box=[0.3, 0.4, 0.2, 0.2]))
+        assert ctl.status()["detector"]["box"] == [0.3, 0.4, 0.2, 0.2]
+    finally:
+        ctl.shutdown()
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # 2026-12-04 appliance items: shipped defaults, the owner's local override, captive checks, Setup panel facts,
 # camera Pi host key, and the startup state of the step pulses and the driver.
