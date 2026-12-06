@@ -2,18 +2,57 @@
 
 Software for the Froggy Turntable, a motor-driven drum that spins a tree frog until it slips, to measure how well its toe pads stick. The machine has two small computers inside (a motor box and a camera on the drum) and its own Wi-Fi. You control it from a web page on any laptop or phone. A free laptop app watches the camera and marks the moment the frog slips.
 
-**Download the slip detector app:** https://github.com/partypancake8/froggy-control/releases/latest
-(Windows: `FroggyDetector-windows.exe`. Mac with Apple silicon: `FroggyDetector-macos.zip`.)
+**Download the slip detector app (Windows):** https://github.com/partypancake8/froggy-control/releases/latest/download/FroggyDetector-windows.exe
+(Mac with Apple silicon: https://github.com/partypancake8/froggy-control/releases/latest/download/FroggyDetector-macos.zip . All files: https://github.com/partypancake8/froggy-control/releases/latest .)
 
-## Using the machine
+## Using the machine (first time, on a Windows laptop)
 
-1. **Power on.** Plug in the motor box and switch on the camera battery on the drum. Wait about two minutes.
-2. **Join its Wi-Fi.** On your laptop, join the Wi-Fi network `froggy` with the password on the machine's label. Your laptop may say "no internet": that is normal.
-3. **Open the control page.** In a browser go to http://10.42.0.1/ . Open "Setup and help": every line should be green. The first START asks for the control PIN on the label.
-4. **Start the slip detector.** Download the app from the link above and double-click it. The first time only: on Windows click "More info", then "Run anyway"; on a Mac unzip it, double-click FroggyDetector, then open System Settings, Privacy and Security, and click "Open Anyway". Its page opens in your browser and finds the machine by itself.
-5. **Run trials.** Use the Lab view on the control page: enter the frog, press START, and watch. The detector reports a slip on both pages. In "Shadow" mode it only records the slip; in "Active" mode it also stops the drum. MARK SLIP on the control page always works by hand, and STOP and EMERGENCY STOP always work.
+You need: the machine, its label (it lists the Wi-Fi password and the 4-digit control PIN), a Windows 10 or 11 laptop with a browser, and about 15 minutes. Nothing gets installed on the machine and you never need a terminal. Do steps 1 and 2 while the laptop still has normal internet, because the machine's own Wi-Fi has none.
 
-If the page does not open, check that your laptop is on the `froggy` Wi-Fi and wait another minute. Trial results download from the Lab view as CSV or PDF. Shut the machine down from "Setup and help" before unplugging it.
+1. **Download the slip detector app.** Click the Windows link above. Edge may say the file "isn't commonly downloaded": click the three dots next to it, then Keep, then "Show more", then "Keep anyway". Chrome may ask the same; choose Keep. The file is `FroggyDetector-windows.exe` in your Downloads folder (about 50 MB).
+2. **Read the label.** Find the Wi-Fi password and the control PIN on the machine's label. If there is no label, ask whoever set up the machine; the control page only shows the Wi-Fi password once the PIN has been entered.
+3. **Power on.** Plug in the motor box. Switch on the camera battery on the drum (it must be charged). Wait two minutes: the machine's Wi-Fi appears about a minute after power-on, and the camera joins it shortly after.
+4. **Join the Wi-Fi `froggy`.** Click the Wi-Fi icon at the bottom right of the screen, pick `froggy`, click Connect and type the password from the label. If Windows asks whether this PC should be discoverable, click No (either answer works). Windows may say "Connected" or "No internet, secured": both are fine, stay connected. While you are on `froggy`, normal websites will not load.
+   - If the laptop keeps jumping back to another Wi-Fi (campus, home), open the Wi-Fi list, click that other network, click Disconnect, then click `froggy` again. If Windows offers to "connect automatically" to the other one, untick that for today.
+5. **Open the control page.** In Edge or Chrome, type `http://10.42.0.1/` into the address bar (type the `http://` part) and press Enter. The browser may call the page "Not secure": that is normal for a local machine. The top right first says "CONNECTING to the motor server", then changes to a green link.
+   - If it does not load: check the Wi-Fi icon still says `froggy`, wait one more minute, then try `http://froggy/`, then `http://10.42.0.1:7895/`.
+6. **Check "Setup and help".** Click "Setup and help" at the top. Every line should be green: Motor box running, Motor alarm clear, Emergency stop ready, Camera Pi found, Camera speed, Network "own Wi-Fi froggy". A red or amber line says what to do. Close the panel with the X.
+7. **Start the slip detector.** Double-click `FroggyDetector-windows.exe` in Downloads.
+   - The first time, Windows shows a blue box "Windows protected your PC". Click "More info", then "Run anyway". This happens because the app is not signed by a company.
+   - A black window opens and stays open. That window is the app: leave it open (minimise it if you like). Closing it quits the detector.
+   - Its own page opens in your browser at `http://127.0.0.1:7896/`. You should not get a Windows Firewall question, because the app only talks to the machine and to your own browser; if one appears anyway, either answer is fine.
+   - When it has found the machine, the top right says "Machine: 10.42.0.1", the camera picture is live, and the Camera reading shows a frame rate. If it says "Cannot find the Froggy machine", check you are still on `froggy`, then press Try again (or type `10.42.0.1` in the Address box and press Connect).
+8. **Set the frog box and the mode** (on the detector page). With the frog sitting in the drum, drag on the camera picture to draw a box around the frog; you can drag inside the box to move it, or drag its corner to resize. If you skip this, "Use automatic box" finds the frog by itself once the drum turns. Then pick the mode:
+   - **Shadow** (the default): the app detects and records the slip but never stops the motor. Start here.
+   - **Active**: when it detects the slip, the machine starts its normal STOP slow-down.
+   - **Off**: no detection; you mark the slip by hand.
+9. **Run one trial** (on the control page). Click "Lab" at the top.
+   1. Fill in **1 Subject** (Species, Frog ID, Mass, Operator) and **2 Conditions** (Surface, Temperature, Humidity, Radius from axis, which starts at 76.2 mm). Fields with a star are required; the line under START says what is still missing.
+   2. In **3 Trial**, check Target RPM (300 to start) and Ramp time (30 s), and that "Slip detector" says "connected, shadow" (or "active").
+   3. Press **START**. The first time, confirm "Yes, spin the motor", then type the control PIN from the label and press Unlock. The PIN is asked once per browser.
+   4. The drum ramps up to the target speed and holds it. When the frog slips, the detector shows "SLIP DETECTED" on both pages; press **MARK SLIP** on the control page too if you saw it yourself (it always works, in every mode, and starts the normal slow-down). If the frog never slips, press **STOP**. STOP and the red EMERGENCY STOP button always work, with no PIN.
+   5. When the drum is at rest, **4 Outcome** appears: pick slipped, held to max, aborted or invalid, then press **SAVE TRIAL**. The next START waits until this is saved.
+   6. In the **Trial log**, use **Trial CSV**, **Trial PDF** and **Video** to download the newest trial (click a row first to pick another one). Files land in your Downloads folder. "All trials CSV" gets everything.
+10. **Shut down.** When the motor is at rest and the trial is saved, open "Setup and help" and press **Shut down**, then confirm. Wait until the page says "Safe to unplug now". Then unplug the motor box and switch off the camera battery. On the detector page press Quit (or close its black window). Rejoin your normal Wi-Fi.
+
+### If something is wrong
+
+| What you see | What to do |
+| --- | --- |
+| No `froggy` in the Wi-Fi list | Wait two minutes after plugging in. Still nothing: unplug the motor box for 10 s and plug it back in. |
+| "Can't reach this page" at 10.42.0.1 | The laptop left `froggy` (step 4). Rejoin it, then try `http://froggy/` or `http://10.42.0.1:7895/`. |
+| Page stuck on "CONNECTING to the motor server" | Wait 30 s and reload the page. The motor program restarts by itself after a crash. |
+| Setup and help: "Camera Pi not found" | Check the drum battery is charged and switched on, then wait a minute. |
+| Setup and help: "Motor alarm ALARM" or "Emergency stop PRESSED" | Do what the line says (twist the red button to release it, then press STOP). |
+| START stays grey | Read the line under START: it lists the missing fields, or asks you to save the last trial's outcome first. |
+| "Wrong PIN" | Use the PIN on the label. "Forget PIN on this device" in Setup and help makes it ask again. |
+| Blue "Windows protected your PC" box | Click "More info", then "Run anyway" (step 7). |
+| Detector page: "Cannot find the Froggy machine" | Rejoin `froggy`, press Try again, or type `10.42.0.1` and press Connect. |
+| Detector page: "No camera picture" | Check "Camera Pi" in Setup and help on the control page. The motor still runs; use MARK SLIP by hand. |
+| Control page "Slip detector: not connected" | The detector app is closed or lost the Wi-Fi. Double-click it again; meanwhile MARK SLIP works by hand. |
+| Detector page says "The detector program is not running" | Its black window was closed. Double-click the app again. |
+
+If the detector app or the Wi-Fi stops during a trial, the motor simply keeps its programmed run: press MARK SLIP or STOP on the control page.
 
 ## For developers
 
@@ -101,7 +140,7 @@ The committed `motor.toml` is the November 9 **CL57T-V41 bare-motor** configurat
 
 The original Zero W uses the flash script's `--zero` armhf path and hostname `froggy-zero`. The main Pi uses the arm64 path. Do not install `motor/debs/` on the Zero: the bundled binaries are arm64. Since December the camera Pi relays its H.264 stream on TCP 8554 to a camera hub on the motor Pi (picture for the page, one video per trial) over the machine's own `froggy` Wi-Fi; see `motor/pi/README.txt`. This path has not yet been verified end to end on the machine.
 
-The Mac camera tools need FFmpeg (`ffplay` included); the latency tool also needs `requirements-camera.txt`. Select the camera Pi with `FROGGY_PI` or the latency tool's `--host`. Existing streaming goes between a Pi and the Mac. Connecting it to the main Pi is Jun's remaining task.
+The Mac camera tools need FFmpeg (`ffplay` included); the latency tool also needs `requirements-camera.txt`. Select the camera Pi with `FROGGY_PI` or the latency tool's `--host`. Since December the camera stream also goes to the motor Pi's camera hub, which the control page and the slip detector read.
 
 Provisioning scripts write or erase SD cards and may install services. They are retained for deliberate setup, not executed by tests. `froggy-pi-flash` now requires an explicit target disk. It reads your public SSH key from `~/.ssh/id_ed25519.pub` or `FROGGY_SSH_PUBLIC_KEY`; new accounts have password login locked unless `FROGGY_PASSWORD_HASH` is supplied. Wi-Fi credentials are prompted for or supplied at runtime. Generated profiles, keys, images and staging folders do not belong in Git.
 

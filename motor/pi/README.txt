@@ -70,8 +70,11 @@ BUILD A FRESH PAIR OF SD CARDS (from this motor/ folder plus stock Raspberry Pi 
        scp -r pi froggy@froggy-zero.local:            (or use the camera Pi's 10.42.0.x address)
        ssh froggy@froggy-zero.local 'bash pi/install-zero.sh --hotspot-psk-file pi/hotspot-psk.txt'
      It installs the camera relay, sets the fixed address 10.42.0.2 (used from the next time it joins), and
-     prints a line "froggy-zero ssh-ed25519 ...". Then ssh froggy@froggy-zero.local 'sudo reboot'.
-  6. Optional (Shut down button reaches the camera Pi): on the motor Pi,
+     prints a line "froggy-zero ssh-ed25519 ...". Put that one line into pi/zero-hostkey.txt on your computer
+     (replace the old line: every later deploy.sh installs this file on the motor Pi, so a stale line there
+     breaks the Shut down button's reach to the camera Pi again). Then ssh froggy@froggy-zero.local 'sudo reboot'.
+  6. Optional (Shut down button reaches the camera Pi): run bash deploy.sh again from this motor/ folder (it installs
+     the new pi/zero-hostkey.txt), or on the motor Pi:
        bash ~/froggy-motor/pi/install.sh --zero-hostkey-scan 10.42.0.2
      and, if you did NOT pre-make pi/keys/ in step 0, copy ~/.ssh/froggy_zero_ed25519.pub from the motor
      Pi to the camera Pi and run install-zero.sh again with --motor-pubkey-file <that file>.
