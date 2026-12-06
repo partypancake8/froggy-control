@@ -28,11 +28,11 @@ You need: the machine, its label (it lists the Wi-Fi password and the 4-digit co
    - **Off**: no detection; you mark the slip by hand.
 9. **Run one trial** (on the control page). Click "Lab" at the top.
    1. Fill in **1 Subject** (Species, Frog ID, Mass, Operator) and **2 Conditions** (Surface, Temperature, Humidity, Radius from axis, which starts at 76.2 mm). Fields with a star are required; the line under START says what is still missing.
-   2. In **3 Trial**, check Target RPM (300 to start) and Ramp time (30 s), and that "Slip detector" says "connected, shadow" (or "active").
+   2. In **3 Trial**, check Target RPM (300 to start) and Ramp time (30 s), and that "Slip detector" says "connected, shadow" (or "active"). The big band right above START shows the auto slip detection mode in words, icon and colour: **OFF** (mark slips by hand), **SHADOW** (records the slip, does not stop the drum) or **ACTIVE** (stops the drum on a slip). It drops back to OFF by itself if the detector app stops reporting for 3 seconds.
    3. Press **START**. The first time, confirm "Yes, spin the motor", then type the control PIN from the label and press Unlock. The PIN is asked once per browser.
-   4. The drum ramps up to the target speed and holds it. When the frog slips, the detector shows "SLIP DETECTED" on both pages; press **MARK SLIP** on the control page too if you saw it yourself (it always works, in every mode, and starts the normal slow-down). If the frog never slips, press **STOP**. STOP and the red EMERGENCY STOP button always work, with no PIN.
+   4. The drum ramps up to the target speed and holds it. While the detector follows the frog, the Camera picture on the control page shows its box around the frog in green ("FROG, tracking"); the box turns red and says SLIP when the detector fires. When the frog slips, the detector shows "SLIP DETECTED" on both pages; press **MARK SLIP** on the control page too if you saw it yourself (it always works, in every mode, and starts the normal slow-down). If the frog never slips, press **STOP**. STOP and the red EMERGENCY STOP button always work, with no PIN.
    5. When the drum is at rest, **4 Outcome** appears: pick slipped, held to max, aborted or invalid, then press **SAVE TRIAL**. The next START waits until this is saved.
-   6. In the **Trial log**, use **Trial CSV**, **Trial PDF** and **Video** to download the newest trial (click a row first to pick another one). Files land in your Downloads folder. "All trials CSV" gets everything.
+   6. In the **Trial log**, use **Trial CSV**, **Trial PDF** and **Video** to download the newest trial (click a row first to pick another one). The **Download video** button on the Camera picture gets the latest trial's video straight away. Files land in your Downloads folder. "All trials CSV" gets everything.
 10. **Shut down.** When the motor is at rest and the trial is saved, open "Setup and help" and press **Shut down**, then confirm. Wait until the page says "Safe to unplug now". Then unplug the motor box and switch off the camera battery. On the detector page press Quit (or close its black window). Rejoin your normal Wi-Fi.
 
 ### If something is wrong
@@ -67,10 +67,11 @@ Control and bench-test software for the ROB450 Froggy Turntable: the motor progr
 | `motor/TEST-PLAN-CL57T.md` | Closed-loop bench procedure and dated observations |
 | `motor/schematic-cl57t.html`, `.png` | CL57T wiring drawing and its render; image sources in `schematic-img/sources.txt` |
 | `motor/test_motor.py`, `motor/ui/test_ui.py` | Hardware-free controller and API tests using fake pigpio, and headless browser tests of the page (need Playwright) |
-| `motor/froggy_slip.py`, `motor/test_slip.py` | Slip detector core (frog finding, tracking, slip decision, H.264 helpers) and its tests |
+| `motor/froggy_slip.py`, `motor/test_slip.py` | Slip detector core (frog finding, tracking, slip decision, H.264 helpers) and its tests; version 1.2.0 also ignores the drum's own parts using `testdata/frog-assets/camera/drum_mask.npy` |
+| `motor/frogsim.py`, `motor/test_frogsim.py` | Frog simulator: slip physics and a rendered camera picture of a frog on the drum (see Frog simulator below) |
 | `motor/app/` | Froggy Detector laptop app, its page, the PyInstaller build (`build_app.py`) and the bundled self-test clip |
-| `motor/tools/` | `make_slip_clips.py` (synthetic slip test clips) and `slip_replay.py` (offline replay with a pass table) |
-| `motor/testdata/` | A short real camera capture and the synthetic slip clips with their truth files (about 10 MB) |
+| `motor/tools/` | `make_slip_clips.py` (synthetic slip test clips), `slip_replay.py` (offline replay with a pass table), and the simulator tools `frogsim_camera.py` (simulated drum camera), `frogsim_score.py` (detector scorer), `frogsim_blender.py` and `frogsim_cadview.py` (headless Blender renders) |
+| `motor/testdata/` | A short real camera capture, the synthetic slip clips (`slip/`), simulator example clips with their truth files (`slip2/`), and the simulator's frog model, skin and camera assets (`frog-assets/`, every source and licence in its `SOURCES.txt` files) |
 | `motor/pi/` | Appliance setup: `install.sh` (motor Pi), `install-zero.sh` (camera Pi), systemd units, the camera relay, Wi-Fi helpers and `test_appliance.sh`; fresh-card steps in `pi/README.txt` |
 | `motor/deploy.sh` | Copies the code to the motor Pi and runs `pi/install.sh` (never restarts a running motor) |
 | `.github/workflows/build-app.yml` | On a `v*` tag: builds the Windows and macOS apps, runs their self-tests and attaches them to the release |
@@ -95,15 +96,41 @@ Python 3.11 or later is sufficient for controller simulation. No Pi or GPIO depe
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements-dev.txt
-python -m pip install -r motor/app/requirements.txt playwright
+python -m pip install -r motor/app/requirements.txt playwright Pillow
 python -m playwright install chromium
-python -m pytest -q motor/test_motor.py motor/ui/test_ui.py motor/test_slip.py tests
+python -m pytest -q motor/test_motor.py motor/ui/test_ui.py motor/test_slip.py motor/test_frogsim.py tests
 bash motor/pi/test_appliance.sh
 python motor/froggy_motor.py --dry-run --sim-fast ramp --rpm 60 --accel-s 3 --hold-s 2 --decel-s 3
 python motor/froggy_motor.py --dry-run ui --no-open
 ```
 
-The simulated UI is at http://127.0.0.1:7895. Simulation validates software behavior, not the wiring or loaded machine. CI runs the same commands on every push.
+The simulated UI is at http://127.0.0.1:7895. Simulation validates software behavior, not the wiring or loaded machine. CI runs the same commands on every push (the frog simulator's Blender rendering tests skip there because the runner has no Blender).
+
+In a dry run the page shows a **SIMULATION** band under the title bar, so nobody mistakes it for the real machine. The band has a checkbox, "Simulation: skip required fields" (on by default), which fills any empty required lab field with a SIM placeholder (and starts the notes with `[sim]`) so you can press START without typing a whole subject. The real machine never shows the band or the checkbox, and its required fields always apply.
+
+### Frog simulator
+
+`motor/frogsim.py` simulates a tree frog on the drum so the slip detector can be tested without a frog. The physics follows the commanded drum speed (centripetal force, gravity on the tube wall, Coriolis, toe pad adhesion and friction from literature ranges) and picks a failure: partial slip, creep, stick-slip, clean slide or fly-off, or a frog that never slips but breathes, repositions a foot, walks a step or turns. The picture is rendered headless in Blender through the camera pose and fisheye lens of the V12.8 CAD model, with the drum's own parts and the room behind them, then encoded as H.264 like the camera Pi. `tools/frogsim_camera.py` serves that picture on a TCP port exactly like the camera Pi, so the dry-run page, the camera hub and the detector app all see the simulated frog.
+
+To score the detector (needs Blender, numpy, PyAV and Pillow; at most 4 worker processes):
+
+```sh
+python motor/tools/frogsim_score.py --trials 200 --seed 1
+python motor/tools/frogsim_score.py --trials 200 --seed 1 --detector path/to/other/froggy_slip.py
+```
+
+Results on 200 random trials per row, with the corrected camera view:
+
+| Detector | Seed | Slips detected | Missed | Early | False alarms | Latency median | Latency p95 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| old (1.0.0) | 1 | 7 of 137 | 127 | | 16.1 % | 87 ms | 213 ms |
+| 1.2.0 | 1 | 135 of 137 | 0 | 2 | 1.6 % | 100 ms | 467 ms |
+| old (1.0.0) | 2 | 6 of 140 | 130 | | 8.3 % | 104 ms | 199 ms |
+| 1.2.0 | 2 | 140 of 140 | 0 | 0 | 0 % | 92 ms | 438 ms |
+
+These are simulation numbers only. They have not been measured on the real machine with a real frog yet, and the 200 ms target for p95 latency is not met (1.2.0 is at 438 to 467 ms).
+
+The frog model is "Frog" by Quaternius (CC0), from poly.pizza. Its skin is cropped from the photo "Tree frog underside" by Bubba73 on Wikimedia Commons (CC BY-SA 3.0). The room behind the drum comes from a real frame of the drum camera, and the drum parts from the V12.8 CAD render. Details and every other candidate model are in `motor/testdata/frog-assets/SOURCES.txt` and [THIRD-PARTY.md](THIRD-PARTY.md).
 
 ### Settings that stay on one machine
 
@@ -117,7 +144,7 @@ control_pin = "1234"
 
 ### Releasing the app
 
-Push a version tag (for example `git tag v1.0.1 && git push origin v1.0.1`). The `build-app` workflow builds `FroggyDetector-windows.exe` and `FroggyDetector-macos.zip`, runs each one's `--self-test`, and attaches both to that release, so the releases/latest link above always has them.
+The app reports the slip detector's version (`VERSION` in `motor/froggy_slip.py`), so bump that first and tag the same number. Push a version tag (for example `git tag v1.2.0 && git push origin v1.2.0`). The `build-app` workflow builds `FroggyDetector-windows.exe` and `FroggyDetector-macos.zip`, runs each one's `--self-test` (which also checks that the heartbeats carry the frog box and that the drum mask loads from inside the bundle), and attaches both to that release, so the releases/latest link above always has them.
 
 ## Main Pi and motor
 
