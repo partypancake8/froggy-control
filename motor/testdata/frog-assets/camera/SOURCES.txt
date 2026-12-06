@@ -1,0 +1,38 @@
+frogsim camera assets: what the drum camera sees that is not the frog. All derived, all made by
+frogsim.build_camera_assets() (Blender headless, Cycles on the CPU, no window), never drawn by hand.
+
+Camera pose and lens (frogsim.py constants LENS_M, CAM_AXIS, CAM_LONG, FOV_H_DEG, CIRCLE_PX)
+  ~/cad/froggy-cad (read only), production V12.8 (master 0916b60), out/froggy_v12_8/froggy_v12_8.glb + sheet.json:
+  lib/camsim.lens_from_assembly() on v_camera_uc261 -> lens front (0, 0, 121) mm (on the drum axis), optical axis
+  (0.7094, -0.4096, 0.5736) = 55.0 degrees from the drum axis towards the tube wall, sensor long side (0.5, 0.866, 0)
+  horizontal. Lens: vendor/electronics/arducam-uc261/source.json, Arducam UC-261 (OV5647 + LS-40180), equidistant
+  fisheye, 194 degrees across the picture width (Arducam's published HFOV), image circle 206 degrees; at the 640 x 480
+  stream f = 320 / radians(97) = 189.0 px/rad. Lens circle fall-off 345 to 365 px, measured on the real frame
+  testdata/zero-sample.h264 (agrees with source.json's 690 to 720 px at 1296 x 972).
+
+drum_static.png  (640 x 480 RGBA, upright picture)
+  The parts that turn with the drum and so stand still in the picture: drum base, drum posts, slotted drum top
+  (its 56.4 mm clear window), electronics carrier, LED faceplate, screws, from froggy_v12_8.glb, rendered by
+  tools/frogsim_cadview.py mode "static" through the fisheye from the lens point (720 x 720 square render, the
+  centre 640 x 480 cut out), lit by a spot for the LED ring plus the lab light. Left out: the acrylic tube and top
+  disc (clear; frogsim draws its own smears, glints and drops), the camera board itself, the two placeholder CAD
+  frogs, the cage. Alpha = covered by a drum part. Colours from sheet.json. This replaces the invented ring, spokes,
+  bolt heads and drawn lens circle of tools/make_slip_clips.py static_scene().
+
+lab_stator_pano.png  (2048 x 1024 RGBA equirectangular: column = azimuth about the drum axis, row = polar angle)
+  The lab-fixed parts of froggy_v12_8.glb seen from the lens point: 2020 cage posts, rails, brackets, the five black
+  plastic canvas sheets (4.2 mm grid, 1.5 mm bars, see-through holes, as the poster's render_figs.py canvas_mat),
+  deck, panels. tools/frogsim_cadview.py mode "stator". Because the lens is on the drum axis this panorama is exact for
+  every drum angle; frogsim turns it about the axis and looks it up per pixel.
+
+room_pano.png  (2048 x 1024 grey equirectangular, same convention)
+  The room around the machine: the real camera frame (testdata/zero-sample.h264, frame 30, upright), back-projected
+  through the same fisheye. Assumed (not recorded with the frame): taken from the lens point in the CAD pose at drum
+  angle 0. Only its inner 85 degrees are used (the old camera holder's ring shows beyond); the half of the room behind
+  the camera is the front half mirrored, directions past 85 degrees are mirrored back inside. The frame predates the
+  final drum and shows a real cage and mesh of its own; in the picture the room is only seen through the CAD canvas.
+
+drum_mask.npy  (480 x 640 bool, upright picture)
+  drum_static.png alpha > 127: the pixels covered by a drum part. Read by froggy_slip.py (drum_mask = auto) so the
+  frog finder never takes a drum part for the frog; froggy_slip checks first that those pixels are in fact still in
+  the frames (on the real drum camera they are) and ignores the mask otherwise.

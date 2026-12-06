@@ -29,6 +29,9 @@ def main():
            "--add-data", sprite + SEP + os.path.join("web", "vendor"),
            "--add-data", lic + SEP + os.path.join("web", "vendor"),
            "--add-data", os.path.join(HERE, "selftest") + SEP + "selftest",
+           # the drum's own parts in the picture (froggy_slip drum_mask "auto"), next to froggy_slip in the bundle
+           "--add-data", os.path.join(MOTOR, "testdata", "frog-assets", "camera", "drum_mask.npy") + SEP +
+           os.path.join("testdata", "frog-assets", "camera"),
            "--hidden-import", "froggy_slip",
            # not used by the detector: keeps the file small
            "--exclude-module", "tkinter", "--exclude-module", "matplotlib", "--exclude-module", "PIL",

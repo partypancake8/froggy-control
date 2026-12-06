@@ -30,7 +30,7 @@ try:
 except ImportError:          # pragma: no cover - the app and the tools require numpy; importing still works
     np = None
 
-VERSION = "1.0.0"
+VERSION = "1.2.0"
 
 # Thresholds and settings. Pixel values are in "reference pixels": pixels of a 320 x 240 working picture (the camera's
 # 640 x 480 halved). A cheaper scale (4: 160 x 120) converts them automatically.
@@ -46,11 +46,27 @@ DEFAULTS = {
     "motion_min": 3.0,        # mean grey-level change per frame meaning the drum is turning (needed to find the frog)
     "find_frames": 24,        # frames of a turning drum used to find the frog and build its template
     "still_frac": 0.35,       # a pixel is "still" when its change over time is below this fraction of the moving ones
+    "still_frac_drum": 0.45,  # the same once the drum's own parts are recognised (see drum_mask): the room is then seen
+                              # through the cage's black canvas, motion-blurred, so it changes less from frame to frame
     "min_mask_frac": 0.20,    # at least this fraction of the box must be still frog pixels to lock on
     "search_px": 8.0,         # how far the frog may move between two analysed frames (reference pixels)
     "gap_s": 0.25,            # no frame for this long = the video dropped out (never a slip by itself)
     "template_alpha": 0.02,   # slow template update while the frog sits still (posture, lighting drift)
     "box_margin": 0.15,       # an automatic box is the still region plus this margin on each side
+    "slip_speed": 1.2,        # a slip moves faster than this many frog sizes per second (a step is slower)
+    "big_move": 3.0,          # a move this many thresholds away fires whatever its speed (creep, a long slide)
+    "settle_s": 0.4,          # a slow move that stops for this long was the frog's own step: follow it there
+    # where the drum axis lands in the upright picture (fractions of width and height). The room turns about this
+    # point, so background near it moves slowly. froggy-cad V12.8: lens on the axis, tilted 55 degrees towards the
+    # tube wall, 194 degree equidistant fisheye -> 55 degrees above the centre = (0.5, 0.122).
+    "axis_x": 0.5,
+    "axis_y": 0.122,
+    # the drum's own parts in the upright picture (they turn with the camera, so they are still like the frog and
+    # touch it where the frog sits next to the slotted top's window or a post): never frog. "auto" = the froggy-cad
+    # V12.8 render through the camera's pose, testdata/frog-assets/camera/drum_mask.npy, if it is there; "" = none;
+    # or the path of a .npy boolean picture (any size, upright), e.g. made from a spin of the empty drum.
+    "drum_mask": "auto",
+    "drum_mask_grow": 2.0,    # grow the drum mask by this many reference pixels (camera mounting tolerance)
 }
 
 PARAM_HELP = {
@@ -62,7 +78,73 @@ PARAM_HELP = {
     "motion_min": "background change per frame meaning the drum turns (grey levels)",
     "scale": "2 = 320 x 240 analysis, 4 = 160 x 120 (cheaper)",
     "every": "analyse every Nth frame",
+    "slip_speed": "slip speed, frog sizes per second (slower moves are steps, unless big)",
+    "big_move": "a move this many thresholds away always fires",
+    "settle_s": "seconds a slow move must stay put before the frog's new place is accepted",
+    "drum_mask": "the drum's own parts, never frog: auto, none (empty) or a .npy path",
+    "still_frac_drum": "still_frac once the drum's parts are recognised in the picture",
 }
+
+
+DRUM_MASK_AUTO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata", "frog-assets", "camera",
+                              "drum_mask.npy")
+_MASKS = {}
+
+
+def drum_mask(p, shape):
+    """Boolean (h, w) mask of the drum's own parts at a working picture size, or None."""
+    src = p.get("drum_mask", "")
+    path = DRUM_MASK_AUTO if src == "auto" else src
+    if not path or not os.path.exists(path):
+        return None
+    h, w = int(shape[0]), int(shape[1])
+    key = (path, h, w, float(p.get("drum_mask_grow", 0.0)))
+    if key not in _MASKS:
+        m = np.load(path).astype(bool)
+        H0, W0 = m.shape
+        ys = (np.arange(h) * H0) // h
+        xs = (np.arange(w) * W0) // w
+        fy, fx = max(1, H0 // h), max(1, W0 // w)
+        out = np.zeros((h, w), bool)
+        for dy in range(fy):                     # any drum pixel in the block counts
+            for dx in range(fx):
+                out |= m[np.minimum(ys + dy, H0 - 1)][:, np.minimum(xs + dx, W0 - 1)]
+        r = int(round(float(p.get("drum_mask_grow", 0.0)) * w / 320.0))
+        if r > 0:
+            pad = np.pad(out, r)
+            g = out.copy()
+            for dy in range(-r, r + 1):
+                for dx in range(-r, r + 1):
+                    g |= pad[r + dy:r + dy + h, r + dx:r + dx + w]
+            out = g
+        _MASKS[key] = out
+    return _MASKS[key]
+
+
+def _apply_drum_mask(p, std, thr):
+    """std with the drum's own parts marked as moving, when the mask fits this camera: the parts it marks must be
+    still in these frames (a different camera pose, or a picture without those parts, leaves them moving: then the
+    mask is not used)."""
+    dm = drum_mask(p, std.shape)
+    # (on the true camera nearly all of them are within twice the stillness threshold, on a picture without
+    # them about half are: a clear gap)
+    if dm is None or not dm.any() or float((std[dm] < 2.0 * thr).mean()) < 0.8:
+        return std, None
+    return np.where(dm, 100.0 * thr, std), dm
+
+
+def still_with_drum(p, stack):
+    """still_map with the drum's own parts taken out (they are never the frog) and, when they fit this camera, used
+    as the brightness reference (lit by the LED ring that turns with the camera, they change only with the
+    exposure and the lamps' flicker, which is what has to be divided out). Returns (std, thr, drum mask or None)."""
+    std, thr = still_map(stack, p["still_frac"])
+    std2, dm = _apply_drum_mask(p, std, thr)
+    if dm is None:
+        return std, thr, None
+    inner = dm.copy()                       # away from the mask's grown edge: only the parts themselves
+    inner[1:-1, 1:-1] = dm[1:-1, 1:-1] & dm[:-2, 1:-1] & dm[2:, 1:-1] & dm[1:-1, :-2] & dm[1:-1, 2:]
+    std, thr = still_map(stack, p["still_frac_drum"], inner if inner.sum() > 100 else dm)
+    return np.where(dm, 100.0 * thr, std), thr, dm
 
 
 def merge_params(over=None):
@@ -126,18 +208,31 @@ def valid_box(box):
 # ---------------------------------------------------------------------------------------------------------------
 # Frog finding
 # ---------------------------------------------------------------------------------------------------------------
-def _flicker_free(stack):
-    """Divide out each frame's overall brightness (flicker, auto exposure) before looking at change over time."""
-    m = stack.reshape(stack.shape[0], -1).mean(axis=1)
+def _flicker_free(stack, ref=None):
+    """Divide out each frame's overall brightness (flicker, auto exposure) before looking at change over time.
+    ref: pixels known to hold still (the drum's own parts) to measure it on; else the whole picture, whose mean also
+    moves a little as brighter and darker parts of the room sweep through it."""
+    if ref is not None and ref.any():
+        m = stack[:, ref].mean(axis=1)
+    else:
+        m = stack.reshape(stack.shape[0], -1).mean(axis=1)
     m = np.where(m < 1.0, 1.0, m)
     return stack * (m.mean() / m)[:, None, None]
 
 
-def still_map(stack, still_frac):
-    """(std over time, threshold): pixels with std below the threshold are still."""
-    s = _flicker_free(stack).std(axis=0)
-    ref = float(np.percentile(s, 75))
-    return s, max(3.0, still_frac * ref)
+def still_map(stack, still_frac, ref=None):
+    """(change map, threshold): pixels whose change is below the threshold are still. The change is the median of
+    the frame-to-frame differences (after the overall brightness is divided out): the light on the frog drifts as
+    the drum turns (the room's lamps and windows go round it), which is slow from one frame to the next, while the
+    background sweeps past and changes a lot every frame."""
+    ff = _flicker_free(stack, ref)
+    d = np.median(np.abs(np.diff(ff, axis=0)), axis=0)
+    sd = ff.std(axis=0)
+    # still by either measure: small frame-to-frame change, or small change over the whole window (a frog with
+    # little texture of its own is still by the second even where noise makes the first look busy)
+    d_thr = max(1.5, still_frac * float(np.percentile(d, 75)))
+    s_thr = max(3.0, still_frac * float(np.percentile(sd, 75)))
+    return np.minimum(d / d_thr, sd / s_thr), 1.0
 
 
 def _open(mask, r=1):
@@ -203,6 +298,26 @@ def frog_mask(still_box):
     return grown & still_box
 
 
+def _rotate_template(T, M, ang):
+    """Template and mask turned by ang (radians) about their centre (bilinear; pixels from outside are dropped)."""
+    h, w = T.shape
+    cy, cx = (h - 1) / 2.0, (w - 1) / 2.0
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    c, s = math.cos(ang), math.sin(ang)
+    sx = c * (xx - cx) + s * (yy - cy) + cx
+    sy = -s * (xx - cx) + c * (yy - cy) + cy
+    ok = (sx >= 0) & (sy >= 0) & (sx <= w - 1.001) & (sy <= h - 1.001)
+    x0 = np.clip(sx.astype(np.int32), 0, w - 2)
+    y0 = np.clip(sy.astype(np.int32), 0, h - 2)
+    fx, fy = np.clip(sx - x0, 0, 1), np.clip(sy - y0, 0, 1)
+    T2 = (T[y0, x0] * (1 - fx) * (1 - fy) + T[y0, x0 + 1] * fx * (1 - fy) + T[y0 + 1, x0] * (1 - fx) * fy +
+          T[y0 + 1, x0 + 1] * fx * fy).astype(np.float32)
+    Mf = M.astype(np.float32)
+    M2 = (Mf[y0, x0] * (1 - fx) * (1 - fy) + Mf[y0, x0 + 1] * fx * (1 - fy) + Mf[y0 + 1, x0] * (1 - fx) * fy +
+          Mf[y0 + 1, x0 + 1] * fx * fy) > 0.99
+    return T2, M2 & ok
+
+
 def find_frog(stack, params=None):
     """Propose the frog box from frames of a turning drum. stack: (N, H, W) float32 working pictures.
     Returns (box in working pixels or None, details dict)."""
@@ -210,12 +325,32 @@ def find_frog(stack, params=None):
     n, H, W = stack.shape
     f = 2 if W >= 200 else 1                      # find on a half-size picture: fast and smooths noise
     small = stack[:, :H // f * f, :W // f * f].reshape(n, H // f, f, W // f, f).mean(axis=(2, 4))
-    std, thr = still_map(small, p["still_frac"])
+    std, thr, dm = still_with_drum(p, small)        # the drum's own parts are never the frog
     mean = small.mean(axis=0)
     still = _open(std < thr, 1)
     h, w = still.shape
     cands = []
-    for area, ys, xs in _components(still):
+    comps = _components(still)
+    return _pick_frog(stack, small, std, thr, mean, still, comps, p, f, strict=False)
+
+
+def _pick_frog(stack, small, std, thr, mean, still, comps, p, f, strict):
+    n, H, W = stack.shape
+    h, w = still.shape
+    cands = []
+    extra = []
+    for area, ys, xs in comps:
+        # a big frog that touches a drum bar or the lens edge is joined to it: cut it off with a wider opening
+        if (ys.min() <= 1 or xs.min() <= 1 or ys.max() >= h - 2 or xs.max() >= w - 2) and area >= 0.004 * h * w:
+            sub = np.zeros_like(still)
+            sub[ys, xs] = True
+            for r in (2, 3, 4):
+                parts = [c for c in _components(_open(sub, r)) if not (c[1].min() <= 1 or c[2].min() <= 1 or
+                         c[1].max() >= h - 2 or c[2].max() >= w - 2) and c[0] >= 0.0025 * h * w]
+                if parts:
+                    extra += parts
+                    break
+    for area, ys, xs in comps + extra:
         y0, y1, x0, x1 = ys.min(), ys.max(), xs.min(), xs.max()
         bw, bh = x1 - x0 + 1, y1 - y0 + 1
         why = None
@@ -235,6 +370,7 @@ def find_frog(stack, params=None):
         texture = float(inside.std())
         if why is None and contrast < 6.0 and texture < 6.0:
             why = "plain patch with no contrast (background that happens to be uniform)"
+        sim = 1.0
         if why is None:
             # the frog looks the same at the start and the end of the window; background near the drum axis only
             # moves slowly, so it can pass the stillness test, but it has turned by the end of the window
@@ -243,18 +379,39 @@ def find_frog(stack, params=None):
             sim = min(_ncc(a0, small[n // 2 - q // 2:n // 2 - q // 2 + q, ys, xs].mean(axis=0)),
                       _ncc(a0, small[-q:, ys, xs].mean(axis=0)))
             med = float(np.median(std[ys, xs]))
-            if med > 0.5 * thr:
+            # slow background: round where the drum axis lands (the camera's setting), and round the picture centre
+            # (a camera looking straight along the axis, as the older test clips are drawn)
+            axes = ((p["axis_x"] * (w - 1), p["axis_y"] * (h - 1)), (0.5 * (w - 1), 0.5 * (h - 1)))
+            if med > 0.7 * thr:
                 why = "only partly still (slow background near the drum axis)"
-            elif sim < 0.6:
+            elif sim < 0.6 or (any(x0 <= ax <= x1 and y0 <= ay <= y1 for ax, ay in axes) and
+                               (sim < 0.8 or med > 0.45 * thr)):
                 why = "turns over time (background near the drum axis)"
         cands.append({"area": int(area), "box": [int(x0), int(y0), int(bw), int(bh)], "contrast": round(contrast, 1),
                       "texture": round(texture, 1),
-                      "median_change": round(float(np.median(std[ys, xs])), 2), "rejected": why})
+                      "median_change": round(float(np.median(std[ys, xs])), 2), "similar": round(sim, 3),
+                      "rejected": why})
     ok = [c for c in cands if c["rejected"] is None]
     details = {"candidates": sorted(cands, key=lambda c: -c["area"])[:8], "still_threshold": round(thr, 2)}
+    def on_axis(c):
+        x0_, y0_, bw_, bh_ = c["box"]
+        return any(x0_ <= ax <= x0_ + bw_ and y0_ <= ay <= y0_ + bh_ for ax, ay in
+                   ((p["axis_x"] * (w - 1), p["axis_y"] * (h - 1)), (0.5 * (w - 1), 0.5 * (h - 1))))
+    if not strict and (not ok or any(on_axis(c) and c["similar"] < 0.85 for c in ok)):
+        # a frog that sits over the drum axis joins the slow background there: look again at its own clearly
+        # still core, cut at a stricter level
+        core = [c for c in _components(_open(std < 0.6 * thr, 1)) if c[0] >= 0.0025 * h * w]
+        box2, det2 = _pick_frog(stack, small, std, thr, mean, still, core, p, f, strict=True)
+        if box2 is not None:
+            det2["candidates"] = details["candidates"] + det2["candidates"]
+            det2["strict"] = True
+            return box2, det2
     if not ok:
         return None, details
-    best = max(ok, key=lambda c: c["area"] * (1.0 + min(c["contrast"] + c["texture"], 60.0) / 30.0))
+    # the frog: big, with contrast or texture, and clearly still (low change, the same at the start and the end);
+    # slow background near the drum axis is only just still and has changed a little by the end of the window
+    best = max(ok, key=lambda c: c["area"] * (1.0 + min(c["contrast"] + c["texture"], 60.0) / 30.0) *
+               max(0.05, c["similar"] - 0.5) * max(0.05, 1.2 - c["median_change"] / max(thr, 1e-6)))
     x0, y0, bw, bh = best["box"]
     m = p["box_margin"]
     X0 = max(0, int(math.floor((x0 - m * bw) * f)))
@@ -303,6 +460,16 @@ class SlipDetector:
         self.proc_ms = collections.deque(maxlen=300)
         self.size = None
         self.last = {"disp": None, "score": None}
+        self.hist = collections.deque(maxlen=40)    # (t, x, y, score) of the last analysed frames
+        self.recent = collections.deque(maxlen=int(self.p["find_frames"]))   # last pictures, for a re-lock
+        self.vel = (0.0, 0.0)                        # working pixels per second
+        self.frog_px = None                          # frog size (working pixels) for the speed test
+        self.peak_speed = 0.0                        # fastest speed since the frog left its place (sizes / s)
+        self.settled_since = None
+        self.moves = []                              # accepted own moves of the frog: (t, dx, dy) reference pixels
+        self.turned = 0.0                            # how far the template has been turned with the frog (rad)
+        self.recent_speed = collections.deque([0.0], maxlen=5)
+        self.dim = 0                                 # frames in a row matching clearly worse than at lock time
 
     def set_box(self, box):
         """Operator box (normalised, upright picture) or None for automatic. Re-locks on the next frames."""
@@ -336,6 +503,8 @@ class SlipDetector:
             self.over = self.low = 0
             self.prev_small = None
             self.after_gap = True
+            self.hist.clear()
+            self.vel = (0.0, 0.0)
             if self.state in ("waiting", "no frog"):
                 self.buf.clear()
                 self.motion.clear()
@@ -357,6 +526,7 @@ class SlipDetector:
                     self.note = "waiting for the drum to turn"
         else:
             disp, score = self._track(frame)
+            self.recent.append(frame)
             fire = self._decide(disp, score, t, seq)
         self.trace.append([round(t, 3), seq, None if disp is None else round(disp, 2),
                            None if score is None else round(score, 3)])
@@ -383,7 +553,7 @@ class SlipDetector:
                 return
             src = "auto"
         x0, y0, bw, bh = box
-        std, thr = still_map(stack, self.p["still_frac"])
+        std, thr, dm = still_with_drum(self.p, stack)
         if src == "operator":
             # an operator's box is usually drawn loose: it only has to contain the frog. The tracked box is shrunk
             # to the frog's still body (the largest still region once thin drum parts are opened away) plus the
@@ -399,7 +569,18 @@ class SlipDetector:
             nx0, ny0 = max(x0, x0 + int(xs.min()) - mx), max(y0, y0 + int(ys.min()) - my)
             nx1, ny1 = min(x0 + bw, x0 + int(xs.max()) + 1 + mx), min(y0 + bh, y0 + int(ys.max()) + 1 + my)
             x0, y0, bw, bh = box = (int(nx0), int(ny0), int(nx1 - nx0), int(ny1 - ny0))
-        mask = frog_mask(std[y0:y0 + bh, x0:x0 + bw] < thr)
+        # the template: the frog's clearly still pixels (a stricter cut than finding uses, so the quiet background
+        # round the frog does not join it and hold the match at the frog's old place once it has gone)
+        sd = _flicker_free(stack[:, y0:y0 + bh, x0:x0 + bw]).std(axis=0)
+        sd_all = _flicker_free(stack, dm).std(axis=0)
+        if dm is not None:
+            sd = np.where(dm[y0:y0 + bh, x0:x0 + bw], 1e6, sd)
+        frac = self.p["still_frac"] if dm is None else self.p["still_frac_drum"]
+        mask = frog_mask(sd < max(3.0, frac * float(np.percentile(sd_all, 75))))
+        for cut in (0.6 * thr, thr):
+            if mask.mean() >= self.p["min_mask_frac"]:
+                break
+            mask = frog_mask(std[y0:y0 + bh, x0:x0 + bw] < cut)
         if mask.mean() < self.p["min_mask_frac"] or mask.sum() < 30:
             self.state, self.note = "no frog", "nothing still inside the box: is the frog in it?"
             self.buf.clear()
@@ -412,6 +593,7 @@ class SlipDetector:
         self.pos0 = self.pos = (float(x0), float(y0))
         k = self.k()
         self.thr = max(self.p["disp_min_px"] * k, self.p["disp_frac"] * min(bw, bh))
+        self.frog_px = max(4.0, 0.5 * (bw + bh) / (1.0 + 2.0 * self.p["box_margin"]))
         scores = [self._ncc_at(f, x0, y0) for f in self.buf]
         self.base_score = float(np.median(scores))
         self.lost_thr = min(self.p["lost_score"], 0.5 * self.base_score)
@@ -432,25 +614,54 @@ class SlipDetector:
         sd = p.std()
         return float(np.dot(p - p.mean(), self.tn) / (len(p) * sd)) if sd > 1e-6 else 0.0
 
-    def _track(self, frame):
+    def _ncc_map(self, frame, xa, xb, ya, yb, M, tn):
+        bh, bw = M.shape
+        win = frame[ya:yb + bh, xa:xb + bw]
+        views = np.lib.stride_tricks.sliding_window_view(win, (bh, bw))      # (ny, nx, bh, bw)
+        P = views[:, :, M]                                                   # (ny, nx, n)
+        n = P.shape[-1]
+        sd = P.std(axis=-1)
+        ncc = (P @ tn) / (n * np.maximum(sd, 1e-6))
+        ncc[sd < 1e-6] = 0.0
+        return ncc
+
+    def _track(self, frame, depth=0):
         bh, bw = self.T.shape
         H, W = frame.shape
-        r = int(math.ceil(self.p["search_px"] * self.k() * (3 if self.after_gap else 1)))
+        # a fast slide moves far between two frames: the search reaches further for a bigger frog (a sliding frog
+        # moves in frog sizes, not in pixels) and for a frog that is already moving
+        dt = (1.0 / 30.0) * self.p["every"]
+        base = max(self.p["search_px"] * self.k(), 0.25 * (self.frog_px or 0.0)) + math.hypot(*self.vel) * dt
+        r = int(math.ceil(min(base, 32.0 * self.k()) * (3 if self.after_gap else 1)))
         self.after_gap = False
         cx, cy = int(round(self.pos[0])), int(round(self.pos[1]))
         xa, xb = max(0, cx - r), min(W - bw, cx + r)
         ya, yb = max(0, cy - r), min(H - bh, cy + r)
         if xb < xa or yb < ya:
             return math.hypot(self.pos[0] - self.pos0[0], self.pos[1] - self.pos0[1]), 0.0
-        win = frame[ya:yb + bh, xa:xb + bw]
-        views = np.lib.stride_tricks.sliding_window_view(win, (bh, bw))      # (ny, nx, bh, bw)
-        P = views[:, :, self.M]                                              # (ny, nx, n)
-        n = P.shape[-1]
-        sd = P.std(axis=-1)
-        ncc = (P @ self.tn) / (n * np.maximum(sd, 1e-6))
-        ncc[sd < 1e-6] = 0.0
-        iy, ix = np.unravel_index(int(np.argmax(ncc)), ncc.shape)
+        ncc = self._ncc_map(frame, xa, xb, ya, yb, self.M, self.tn)
+        # of nearly equal matches take the nearest (a plain patch or a repeated texture must not make it jump)
+        gy, gx = np.mgrid[ya:yb + 1, xa:xb + 1]
+        pen = 0.04 * ((gx - self.pos[0]) ** 2 + (gy - self.pos[1]) ** 2) / float(max(r, 1) ** 2)
+        iy, ix = np.unravel_index(int(np.argmax(ncc - pen)), ncc.shape)
         best = float(ncc[iy, ix])
+        d_home = math.hypot(xa + ix - self.pos0[0], ya + iy - self.pos0[1])
+        if best < 0.75 and self.thr and d_home < 0.5 * self.thr and depth < 3 and abs(self.turned) < 1.2:
+            # the frog may be turning on the spot: try the template turned a little each way
+            for ang in (0.12, -0.12):
+                T2, M2 = _rotate_template(self.T, self.M, ang)
+                if M2.sum() < 30:
+                    continue
+                tm = T2[M2]
+                tn2 = ((tm - tm.mean()) / (tm.std() + 1e-6)).astype(np.float32)
+                x0r, x1r = max(xa, xa + ix - 3), min(xb, xa + ix + 3)
+                y0r, y1r = max(ya, ya + iy - 3), min(yb, ya + iy + 3)
+                n2 = self._ncc_map(frame, x0r, x1r, y0r, y1r, M2, tn2)
+                jy, jx = np.unravel_index(int(np.argmax(n2)), n2.shape)
+                if float(n2[jy, jx]) > best + 0.06:
+                    self.T, self.M, self.tn = T2, M2, tn2
+                    self.turned += ang
+                    return self._track(frame, depth + 1)
         fx, fy = float(ix), float(iy)
         if 0 < ix < ncc.shape[1] - 1:        # sub-pixel: parabola through the peak and its neighbours
             a, b, c = ncc[iy, ix - 1], ncc[iy, ix], ncc[iy, ix + 1]
@@ -464,8 +675,16 @@ class SlipDetector:
                 fy += 0.5 * (a - c) / d
         if best >= self.lost_thr:
             self.pos = (xa + fx, ya + fy)
-            if best > 0.8 and self.thr and math.hypot(self.pos[0] - self.pos0[0], self.pos[1] - self.pos0[1]) < 0.3 * self.thr:
+            # follow slow changes of the frog's look (posture, turning on the spot, light): quickly while it is at
+            # its place and not moving fast, slowly otherwise; never while it is sliding
+            d_ = math.hypot(self.pos[0] - self.pos0[0], self.pos[1] - self.pos0[1])
+            slow = math.hypot(*self.vel) < 0.3 * self.p["slip_speed"] * (self.frog_px or 1.0)
+            a_ = None
+            if self.thr and best > 0.8 and d_ < 0.3 * self.thr:
                 a_ = self.p["template_alpha"]
+            elif self.thr and best > 0.55 and d_ < 0.35 * self.thr and slow:
+                a_ = 0.08                    # turning on the spot or changing posture: follow it
+            if a_:
                 patch = frame[ya + iy:ya + iy + bh, xa + ix:xa + ix + bw]
                 pm = patch[self.M].mean()
                 self.T = (1 - a_) * self.T + a_ * (patch * (self.T[self.M].mean() / max(pm, 1.0)))
@@ -474,16 +693,60 @@ class SlipDetector:
         return disp, best
 
     def _decide(self, disp, score, t, seq):
+        """Fire on a whole-body slip, not on the frog's own steps and turns. A slip is fast (the frog is thrown
+        outwards at several body lengths per second within a frame or two) or big; a step or a turn is slow and
+        short, and the frog sits still afterwards, so it is locked on again at its new place and pose."""
         if self.fired is not None:
             return False
+        self.hist.append((t, self.pos[0], self.pos[1], score))
+        size = self.frog_px or 1.0
+        # speed over two frames (quick) and over three frames (steadier: one-frame differences of a small frog are
+        # mostly match noise)
+        def vel(n):
+            if len(self.hist) > n and self.hist[-1][0] > self.hist[-1 - n][0]:
+                (t0, x0, y0, _), (t1, x1, y1, _) = self.hist[-1 - n], self.hist[-1]
+                return (x1 - x0) / (t1 - t0), (y1 - y0) / (t1 - t0)
+            return 0.0, 0.0
+        vx, vy = vel(2)
+        if score >= self.lost_thr:
+            self.vel = (vx, vy)
+        speed = math.hypot(vx, vy) / size                                     # frog sizes per second
+        speed3 = math.hypot(*vel(3)) / size if len(self.hist) > 3 else speed
+        fast = speed3 >= self.p["slip_speed"]
+        if disp > 0.35 * self.thr:
+            self.peak_speed = max(self.peak_speed, speed3 if score >= self.lost_thr else 0.0)
+        else:
+            self.peak_speed = 0.0
         self.over = self.over + 1 if disp > self.thr else 0
         self.low = self.low + 1 if score < self.lost_thr else 0
+        prev = self._disp_at(-2) if len(self.hist) >= 2 else 0.0
         reason = None
-        if self.over >= self.p["confirm_frames"]:
+        h = self.hist
+        # fast moves seen with a good match (a poor match that jumps is not a frog moving)
+        good = score >= max(0.5, (self.base_score or 1.0) - 0.3)
+        self.recent_speed.append(speed3 if good else 0.0)
+        self.dim = self.dim + 1 if score < (self.base_score or 1.0) - 0.22 else 0
+        if self.over >= 1 and speed >= 1.5 * self.p["slip_speed"] and score >= 0.6 and \
+                (prev > 0.3 * self.thr or disp > 1.5 * self.thr):
+            reason = "moved"                                  # thrown off: very fast, clearly the frog
+        elif self.over >= 1 and fast and score >= 0.5 and \
+                (self.over >= self.p["confirm_frames"] or prev > 0.5 * self.thr):
             reason = "moved"
-        elif self.low >= self.p["lost_frames"]:
+        elif len(h) >= 3 and prev > self.thr and h[-2][3] >= 0.6 and disp < 0.5 * self.thr and \
+                score < min(h[-2][3], h[-3][3]) - 0.05 and self.peak_speed >= self.p["slip_speed"]:
+            reason = "left the box"                           # it went too fast to follow; only its old place matches
+        elif disp > self.p["big_move"] * self.thr and self.over >= self.p["confirm_frames"]:
+            reason = "moved"
+        elif self.dim >= 2 and max(self.recent_speed) >= self.p["slip_speed"] and disp > 0.5 * self.thr:
+            reason = "left the box"                           # moved fast and no longer looks like the frog
+        elif len(h) >= 4 and sorted(x[3] for x in list(h)[-4:])[1] < min(0.55, (self.base_score or 1.0) - 0.3) \
+                and (self.base_score or 0.0) >= 0.8:
+            reason = "left the box"                           # gone (pulled off the wall): nothing like it is there
+        elif self.low >= self.p["lost_frames"] or (self.low >= 2 and (self.peak_speed >= self.p["slip_speed"] or
+                                                                    prev > self.thr)):
             reason = "left the box"
         if reason is None:
+            self._maybe_relock(disp, t)
             return False
         onset_i = self._onset_index()
         row = self.trace[onset_i] if onset_i is not None and onset_i < len(self.trace) else None
@@ -493,10 +756,57 @@ class SlipDetector:
         k = self.k()
         self.fired = {"reason": reason, "fire_t": round(t, 3), "fire_seq": seq, "onset_t": onset_t,
                       "onset_seq": onset_seq, "disp_px": round(disp / k, 2), "score": round(score, 3),
-                      "thr_px": round(self.thr / k, 2)}
+                      "thr_px": round(self.thr / k, 2), "speed": round(speed, 2)}
         self.state = "fired"
         self.note = "SLIP DETECTED: frog %s" % reason
         return True
+
+    def _maybe_relock(self, disp, t):
+        """The frog stepped, turned or shifted and now sits still again (its position has not changed for
+        settle_s, it never moved fast): take its new place and its new look as the reference."""
+        n = max(6, int(round(self.p["settle_s"] * 30.0 / self.p["every"])))
+        if len(self.hist) < n or len(self.recent) < n:
+            return
+        last = list(self.hist)[-n:]
+        if last[-1][0] - last[0][0] < 0.8 * self.p["settle_s"]:
+            return
+        xs = [h[1] for h in last]
+        ys = [h[2] for h in last]
+        sc = sorted(h[3] for h in last)
+        steady = max(xs) - min(xs) < 0.3 * self.thr and max(ys) - min(ys) < 0.3 * self.thr and sc[0] >= self.lost_thr
+        if not steady or self.peak_speed >= self.p["slip_speed"]:
+            return
+        degraded = sc[len(sc) // 2] < (self.base_score or 1.0) - 0.15
+        if disp < 0.35 * self.thr and not degraded:
+            return
+        stack = np.stack(list(self.recent)[-n:])
+        bh, bw = self.T.shape
+        x0, y0 = int(round(self.pos[0])), int(round(self.pos[1]))
+        H, W = stack.shape[1:]
+        if x0 < 0 or y0 < 0 or x0 + bw > W or y0 + bh > H:
+            return
+        std, thr, dm = still_with_drum(self.p, stack)
+        mask = frog_mask(std[y0:y0 + bh, x0:x0 + bw] < 0.6 * thr)
+        if mask.mean() < self.p["min_mask_frac"]:
+            mask = frog_mask(std[y0:y0 + bh, x0:x0 + bw] < thr)
+        if mask.mean() < self.p["min_mask_frac"] or mask.sum() < 30:
+            return
+        k = self.k()
+        self.moves.append((round(t, 3), round((self.pos[0] - self.pos0[0]) / k, 2),
+                           round((self.pos[1] - self.pos0[1]) / k, 2)))
+        self.T = _flicker_free(stack[:, y0:y0 + bh, x0:x0 + bw]).mean(axis=0)
+        self.M = mask
+        self._norm_template()
+        self.pos0 = self.pos = (float(x0), float(y0))
+        self.peak_speed = 0.0
+        self.over = self.low = 0
+        self.hist.clear()
+        self.note = "tracking the frog (%s box, locked again after it moved by itself)" % self.box_source
+
+    def _disp_at(self, i):
+        """Displacement from the frog's place at hist[i]."""
+        _, x, y, _ = self.hist[i]
+        return math.hypot(x - self.pos0[0], y - self.pos0[1])
 
     def _onset_index(self):
         """Index into trace (the current frame is not appended yet) of the first frame of the slip: walking back
