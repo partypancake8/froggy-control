@@ -934,9 +934,14 @@ class H264Decoder:
     decoder runs without frame threading). After a hole in the stream it waits for the next keyframe, so a
     dropout shows as missing frames, never as smeared garbage that could look like a moving frog."""
 
-    def __init__(self, gap_s=0.25):
+    def __init__(self, gap_s=0.25, chroma=False):
         import av
         self.av = av
+        # chroma=True (the app, for the Presence detector and its colour picture): every decoded picture's colour
+        # planes are kept too, in self.chroma_out (aligned with decode()'s list: (U, V) uint8, camera orientation,
+        # half size). The grey pictures, and so the slip detector, are exactly the same either way.
+        self.chroma = chroma
+        self.chroma_out = []
         self.ctx = av.CodecContext.create("h264", "r")
         self.ctx.thread_type = "SLICE"
         try:
@@ -968,9 +973,25 @@ class H264Decoder:
             self.synced = False
             return []
         out = []
+        self.chroma_out = []
         for f in frames:
             out.append((grey_of(f), t, seq))
+            if self.chroma:
+                self.chroma_out.append(chroma_of(f))
         return out
+
+
+def chroma_of(frame):
+    """The two colour planes (U, V) of a decoded 4:2:0 PyAV frame as uint8 arrays (half size, no conversion), or
+    None for a picture without them."""
+    if len(frame.planes) < 3:
+        return None
+    out = []
+    for k in (1, 2):
+        pl = frame.planes[k]
+        h, w = (frame.height + 1) // 2, (frame.width + 1) // 2
+        out.append(np.frombuffer(pl, np.uint8).reshape(-1, pl.line_size)[:h, :w])
+    return out[0], out[1]
 
 
 def grey_of(frame):
