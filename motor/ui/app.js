@@ -1409,6 +1409,7 @@
       el.labSum.textContent = summary(f);
     }
     el.labName.title = el.labName.textContent;
+    el.labSum.title = el.labSum.textContent;              // shown in at most three lines (app.css); all of it here
     var line, cls;
     if (ph === 'outcome') { line = 'Save the outcome of ' + (pend.name || pend.id) + ' first'; cls = ''; }
     else if (ph === 'running') { line = tl ? 'Running: press MARK SLIP the moment the frog slips' : 'The motor is running from the Motor view'; cls = 'run'; }
@@ -1487,7 +1488,7 @@
     var req = live && live.request;
     if (detAsk.err && Date.now() - detAsk.errT < 8000) return { t: detAsk.err, cls: 'amber' };
     if (!live && (d.connected || (s.trial_id && d.lost_in_trial))) return null;      // a stale or lost app: said above
-    if (!live) return { t: isDry() ? 'No detector app on a laptop: froggy-sim starts it.' : 'No detector app on a laptop: start FroggyDetector.', cls: '' };
+    if (!live) return { t: isDry() ? 'No detector app: froggy-sim starts it.' : 'No detector app: start FroggyDetector on the laptop.', cls: '' };
     if (!live.remote) return { t: 'Old detector app: switch the mode in the app.', cls: 'amber' };
     if (req && req.mode !== m) return { t: 'Requested ' + req.mode.toUpperCase() + ', waiting for the detector app' + (req.age_s >= 3 ? ' (' + fmt(req.age_s, 0) + ' s)' : ''), cls: 'amber' };
     return null;
