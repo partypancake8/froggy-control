@@ -160,11 +160,9 @@ CONFIG = {
     "video_keep": 300,             # at most this many trial videos; the oldest is deleted first
     "video_max_mb": 8000,          # and at most this many MB of video
     "video_min_free_mb": 1500,     # never record when the SD card has less free than this (the run still goes)
-    # page access: a PIN for everything that starts or changes motion (STOP and E-STOP never need it).
-    # Empty (the shipped default) means: on the Pi, a random 4-digit PIN is made at first start and kept in
-    # control-pin.txt next to the code (never in the shipped files); the Setup panel shows it to a PIN holder and
-    # pi/install.sh prints it for the machine's label. A chosen PIN goes in motor.local.toml.
-    # FROGGY_CONTROL_PIN in the environment overrides both (tests).
+    # page access: an optional PIN for everything that starts or changes motion (STOP and E-STOP never need it).
+    # Empty (the shipped default, since 2026-12-07) means no PIN at all: nothing is asked anywhere. A PIN is only
+    # asked for when someone sets one here, in motor.local.toml or in FROGGY_CONTROL_PIN (which overrides both).
     "control_pin": "",
     "pin_max_tries": 5,            # wrong PINs in a row before the lockout
     "pin_lockout_s": 60,
@@ -178,8 +176,8 @@ CONFIG = {
 }
 
 # Files kept on the Pi next to the code, never shipped (all listed in .gitignore):
-#   motor.local.toml  this machine's own settings over motor.toml (lab camera addresses, a chosen PIN)
-#   control-pin.txt   the random control PIN made at first start when no PIN is configured
+#   motor.local.toml  this machine's own settings over motor.toml (lab camera addresses, an optional PIN)
+#   control-pin.txt   a random control PIN made by older versions (no longer made or read)
 #   .hotspot-psk      the "froggy" Wi-Fi password (pi/install.sh makes or keeps it)
 LOCAL_CONFIG_NAME = "motor.local.toml"
 HOTSPOT_PSK_PATH = os.path.join(HERE, ".hotspot-psk")
@@ -1218,7 +1216,8 @@ def lab_pending_entry(m):
         return None
     return {"id": m["id"], "name": lab.get("name"), "outcome": lab.get("outcome"), "notes": lab.get("notes"),
             "slip_rpm": lab.get("slip_rpm"), "slip_g": lab.get("slip_g"), "slip_t_s": lab.get("slip_t_s"),
-            "trial_number": lab.get("trial_number"), "duration_s": m.get("duration_s"), "stop_cause": m.get("stop_cause")}
+            "trial_number": lab.get("trial_number"), "duration_s": m.get("duration_s"), "stop_cause": m.get("stop_cause"),
+            "slip_source": lab.get("slip_source"), "demo": lab.get("demo") is True}
 
 
 def lab_trial_number(store, frog_id):
@@ -1362,6 +1361,7 @@ def trial_csv(rec, vinfo=None):
 # motor. Its slip report (POST /api/lab/slip with source "auto") is handled like STOP: no PIN, no arm token.
 # ---------------------------------------------------------------------------
 DETECTOR_MODES = ("off", "shadow", "active")
+DETECTOR_KINDS = ("slip", "presence")   # app 1.3.0: the frog slip detector, or Presence (any object on the top face)
 
 
 class DetectorLink:
@@ -1376,32 +1376,43 @@ class DetectorLink:
         self.req = None          # mode asked for on the page: {"mode", "seq", "t"} until the app's heartbeat confirms it
         self.seq = 0
 
-    def request(self, mode):
-        """The page asks the app for a mode. It reaches the app in the reply to its next heartbeat; the app's
-        following heartbeat confirms it (request_seq). Changing the mode never moves the motor."""
+    def request(self, mode, kind=None, lock=False):
+        """The page asks the app for a mode (and, app 1.3.0 on, a detector kind or Lock on). It reaches the app in
+        the reply to its next heartbeat; the app's following heartbeat confirms it (request_seq). Never moves the
+        motor."""
         if mode not in DETECTOR_MODES:
             raise ValueError("mode must be one of %s" % ", ".join(DETECTOR_MODES))
+        if kind is not None and kind not in DETECTOR_KINDS:
+            raise ValueError("detector must be one of %s" % ", ".join(DETECTOR_KINDS))
         with self.lock:
             if self.t is None or self.clock() - self.t >= self.TIMEOUT_S:
                 raise RuntimeError("the detector app is not running on a laptop: start FroggyDetector")
             if not self.last.get("remote"):
                 raise RuntimeError("this detector app is too old to be switched from here: change the mode in the app")
+            if (kind is not None or lock) and not self.last.get("remote_kind"):
+                raise RuntimeError("this detector app has no Presence detector: update FroggyDetector to 1.3.0")
             self.seq = max(self.seq + 1, int(time.time() * 1000))    # never reused, even after a restart
             self.req = {"mode": mode, "seq": self.seq, "t": self.clock()}
-            return {"mode": mode, "seq": self.seq}
+            if kind is not None:
+                self.req["kind"] = kind
+            if lock:
+                self.req["lock"] = True
+            return {k: v for k, v in self.req.items() if k != "t"}
 
     def pending(self):
         """The unconfirmed request for the heartbeat reply, or None (call with the lock held)."""
         if self.req is not None and self.clock() - self.req["t"] > self.REQUEST_S:
             self.req = None
-        return None if self.req is None else {"mode": self.req["mode"], "seq": self.req["seq"]}
+        return None if self.req is None else {k: v for k, v in self.req.items() if k != "t"}
 
     def beat(self, body, addr=""):
         """Record one heartbeat; returns the pending mode request for the reply (None when there is none)."""
         mode = body.get("mode")
         if mode not in DETECTOR_MODES:
             raise ValueError("mode must be one of %s" % ", ".join(DETECTOR_MODES))
-        hb = {"mode": mode, "addr": str(addr)[:64], "remote": body.get("remote_mode") is True}
+        hb = {"mode": mode, "addr": str(addr)[:64], "remote": body.get("remote_mode") is True,
+              "remote_kind": body.get("remote_kind") is True,
+              "kind": body.get("kind") if body.get("kind") in DETECTOR_KINDS else None}
         for k in ("state", "note", "app", "video", "box_source", "trial_id"):
             v = body.get(k)
             hb[k] = v[:160] if isinstance(v, str) else (v if isinstance(v, bool) or v is None else str(v)[:160])
@@ -1430,6 +1441,20 @@ class DetectorLink:
         if not d["connected"]:
             d["box"] = None                              # a stale detector's box is not shown
         return d
+
+
+def demo_not_ready(det):
+    """Why a Demo START (Presence detector, stop when the object is gone) must not run now, or None when it may:
+    the detector app must be connected, in Demo (Presence, wire mode "active"), with live video and the object locked on."""
+    if not det.get("connected"):
+        return "Demo needs the detector app running on the laptop (FroggyDetector or froggy-presence)."
+    if det.get("kind") != "presence" or det.get("mode") != "active":
+        return "Demo is not switched on in the detector app yet: wait for DEMO to show, or press Demo again."
+    if det.get("video") is not True:
+        return "Demo: the detector app has no camera picture."
+    if det.get("state") != "present":
+        return "Demo: put the object on the top face and wait for PRESENT before START."
+    return None
 
 
 def detector_box(box):
@@ -1468,6 +1493,7 @@ def auto_slip_fields(body):
         out[k] = int(v) if isinstance(v, int) and not isinstance(v, bool) else None
     r = body.get("reason")
     out["reason"] = r[:40] if isinstance(r, str) else None
+    out["detector"] = "presence" if body.get("detector") == "presence" else "slip"
     return out
 
 
@@ -2176,7 +2202,8 @@ class Controller:
                    "delay_s": round(now_rel - fire, 3), "rpm": rpm, "rpm_source": src, "g": g,
                    "mode": info["mode"], "acted": acted, "phase": phase, "reason": info.get("reason"),
                    "disp_px": info.get("disp_px"), "thr_px": info.get("thr_px"), "score": info.get("score"),
-                   "onset_frame": info.get("onset_frame"), "fire_frame": info.get("fire_frame")}
+                   "onset_frame": info.get("onset_frame"), "fire_frame": info.get("fire_frame"),
+                   "detector": info.get("detector", "slip")}
             tr.meta["auto_slip"] = rec
             if isinstance(lab, dict):
                 lab.update(auto_slip_t_s=rec["t_s"], auto_slip_rpm=rpm, auto_slip_g=g, auto_slip_mode=info["mode"],
@@ -2184,13 +2211,17 @@ class Controller:
                 if acted and lab.get("slip_rpm") is None:
                     lab.update(slip_rpm=rpm, slip_t_s=rec["t_s"], slip_g=g, slip_source="auto", outcome="slipped")
         tr.event(self, "auto_slip", rpm=rpm, g=g, mode=info["mode"], acted=acted, phase=phase, slip_t_s=rec["t_s"],
-                 delay_s=rec["delay_s"])
+                 delay_s=rec["delay_s"], detector=rec["detector"])
         self.out("auto slip (%s) at %.2f s, %.1f rpm (%s), %s" % (
             info["mode"], onset, rpm, src, "deceleration started" if acted else "motor not stopped"))
         if out is not None:
             out.update(auto_slip=dict(rec), trial_id=tr.id)
-        if acted:
-            self.last_stop_reason = "Slip detected automatically (detector app, active mode): normal deceleration."
+        if acted and rec["detector"] == "presence":
+            self.last_stop_reason = "Demo: object gone from the top face, the detector stopped the drum: normal deceleration."
+            self._trial_event("stop", cause="stop", source="auto presence")
+            self._start_decel(self.cfg["stop_decel_s"], "stopping")
+        elif acted:
+            self.last_stop_reason = "Slip detected automatically (detector app, Auto): normal deceleration."
             self._trial_event("stop", cause="stop", source="auto slip")
             self._start_decel(self.cfg["stop_decel_s"], "stopping")
 
@@ -4000,9 +4031,9 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
                     return refuse(400, str(e))
                 return self._json({"ok": True, "trial_id": None if ctl.trial is None else ctl.trial.id,
                                    "phase": ctl.phase, "request": req})
-            if path == "/api/detector/mode":           # the page's Off / Shadow / Active: never moves the motor
+            if path == "/api/detector/mode":           # the page's Off / Auto / Manual and Demo: never moves the motor
                 try:
-                    req = ctl.detector.request(body.get("mode"))
+                    req = ctl.detector.request(body.get("mode"), body.get("kind"), body.get("lock") is True)
                 except ValueError as e:
                     return refuse(400, str(e))
                 except RuntimeError as e:
@@ -4060,6 +4091,11 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
                         return refuse(409, "Save the outcome of %s first" % (pend.get("name") or pend["id"]))
                     if ctl.trial is not None:
                         return refuse(409, "a run is already in progress: stop it first")
+                    if body.get("demo") is True:
+                        why = demo_not_ready(ctl.detector.snapshot())
+                        if why:
+                            return refuse(409, why)
+                        lab["demo"] = True         # a Presence demo run (an object, not a frog): never frog data
                     lab["trial_number"] = lab_trial_number(ctl.trials, lab["frog_id"])
                     kw["lab"] = lab
                 if path == "/api/speed":
@@ -4996,27 +5032,6 @@ def cmd_index_test(cfg, ctl, secs, rpm, clock, sleep):
     return 0
 
 
-def _install_pin():
-    """control-pin.txt next to the code: created once with 4 random digits when motor.toml sets no control_pin."""
-    import secrets
-    path = os.path.join(HERE, "control-pin.txt")
-    try:
-        with open(path) as f:
-            v = f.read().strip()
-        if re.match(r"^\d{4,8}$", v):
-            return v
-    except OSError:
-        pass
-    v = "%04d" % secrets.randbelow(10000)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(v + "\n")
-    except OSError:
-        pass
-    return v
-
-
 def pi_power(action):
     """Machine actions the page may ask for (PIN checked by the server first). Returns (ok, message)."""
     if action == "poweroff":
@@ -5050,9 +5065,7 @@ def cmd_ui(cfg, ctl, a, dry, stop_ev, backend):
         label += ", LOCKED: ramps refused"
     if not dry and camera is None:
         label += ", no camera (camera = false)"
-    pin = control_pin(cfg)
-    if not pin and not dry and os.environ.get("FROGGY_CONTROL_PIN") is None:
-        pin = _install_pin()          # live and no PIN configured: a random 4 digits, kept on the Pi
+    pin = control_pin(cfg)            # empty (the default): no PIN anywhere; only a PIN someone set is asked for
     gate = PinGate(pin, None if dry else os.path.join(HERE, ".pin-secret"), cfg.get("pin_max_tries", 5),
                    cfg.get("pin_lockout_s", 60))
     ctl.ports = [a.port] + list(a.also_port)

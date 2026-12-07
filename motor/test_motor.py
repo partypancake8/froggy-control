@@ -2291,13 +2291,17 @@ def test_local_override_file_wins_key_by_key_and_is_never_shipped(tmp_path, monk
     assert 'PIUSER="${PIUSER:-froggy}"' in dep                          # neutral default login, no owner account
 
 
-def test_random_pin_is_made_once_outside_the_tracked_config(tmp_path, monkeypatch):
-    monkeypatch.setattr(fm, "HERE", str(tmp_path))
-    pin = fm._install_pin()
-    assert re.match(r"^\d{4}$", pin)
-    f = tmp_path / "control-pin.txt"
-    assert f.read_text().strip() == pin and (f.stat().st_mode & 0o777) == 0o600
-    assert fm._install_pin() == pin                                    # kept across restarts
+def test_no_pin_unless_one_is_set(tmp_path, monkeypatch):
+    """2026-12-07: no control PIN by default. No random control-pin.txt is made; the page reports pin_required
+    false and pin_ok true (old pages and apps keep working); a PIN is asked for only when one is set."""
+    assert not hasattr(fm, "_install_pin")
+    monkeypatch.delenv("FROGGY_CONTROL_PIN", raising=False)
+    cfg = fm.load_config(os.path.join(HERE_DIR, "motor.toml"))
+    assert fm.control_pin(cfg) == ""
+    g = fm.PinGate(fm.control_pin(cfg), None)
+    assert not g.required
+    monkeypatch.setenv("FROGGY_CONTROL_PIN", "2468")
+    assert fm.control_pin(cfg) == "2468" and fm.PinGate("2468", None).required
 
 
 CAPTIVE_EXPECT = [
@@ -2402,3 +2406,44 @@ def test_startup_stops_inherited_step_pulses_and_disables_the_driver():
     assert pi.read(p["ena"]) == 1 - cfg["ena_enable_level"] and not ctl.enabled
     st = ctl.status()
     assert st["phase"] == "idle" and st["rpm_cmd"] == 0 and st["step_hz"] == 0
+
+
+def test_detector_link_demo_kind_and_lock():
+    """2026-12-07 Demo: the page asks the app for the Presence detector (kind) and Lock on through the same request
+    path as the mode. An app without Presence (older than 1.3.0) is refused with the reason; the heartbeat reports
+    the kind back; an old app's heartbeat (no kind) still works."""
+    now = [100.0]
+    link = fm.DetectorLink(clock=lambda: now[0])
+    link.beat({"mode": "shadow", "state": "ready", "remote_mode": True})             # app 1.2: no remote_kind
+    assert link.snapshot()["kind"] is None
+    link.request("active")                                                          # a plain mode still works
+    with pytest.raises(RuntimeError, match="update FroggyDetector"):
+        link.request("active", "presence")
+    with pytest.raises(ValueError):
+        link.request("active", "frog")
+    link.beat({"mode": "shadow", "state": "ready", "remote_mode": True, "remote_kind": True, "kind": "slip"})
+    req = link.request("active", "presence", lock=True)
+    assert req["kind"] == "presence" and req["lock"] is True and req["mode"] == "active"
+    with link.lock:
+        assert link.pending() == req
+    reply = link.beat({"mode": "active", "kind": "presence", "state": "present", "remote_mode": True,
+                       "remote_kind": True, "request_seq": req["seq"], "video": True})
+    assert reply is None
+    d = link.snapshot()
+    assert d["kind"] == "presence" and d["state"] == "present" and d["request"] is None
+    assert fm.demo_not_ready(d) is None
+    link.beat({"mode": "active", "kind": "nonsense", "remote_mode": True})
+    assert link.snapshot()["kind"] is None
+
+
+def test_auto_slip_fields_carry_the_detector_and_demo_is_marked(_trials_in_tmp):
+    body = {"source": "auto", "mode": "active", "trial_id": "20261207T162240.001Z-49cce1", "onset_epoch": 1.8e9,
+            "fire_epoch": 1.8e9 + 0.1,
+            "onset_frame": 3, "fire_frame": 6, "reason": "object gone", "detector": "presence"}
+    assert fm.auto_slip_fields(body)["detector"] == "presence"
+    body.pop("detector")
+    assert fm.auto_slip_fields(body)["detector"] == "slip"                         # an old app: a slip
+    m = {"id": "t1", "lab": {"saved": False, "name": "n", "demo": True, "slip_rpm": 170.0, "slip_source": "auto"}}
+    e = fm.lab_pending_entry(m)
+    assert e["demo"] is True and e["slip_source"] == "auto" and e["slip_rpm"] == 170.0
+    assert fm.lab_pending_entry({"id": "t2", "lab": {"saved": False}})["demo"] is False

@@ -8,8 +8,9 @@
 <script>/* night is the default; only a saved toggle (not the OS preference) picks day */try{var t=localStorage.getItem('froggy-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
 <link rel="stylesheet" href="vendor/uplot/uPlot.min.css">
 <link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="results.css">
 </head>
-<body>
+<body class="nopin">
 <header class="titlebar">
   <div class="tb-title">
     <h1>Froggy Motor Control, <span id="ttldrv">driver ...</span> <span id="ttlloop"></span></h1>
@@ -19,6 +20,7 @@
     <div class="radios two viewseg" role="radiogroup" aria-label="View" id="viewseg">
       <button type="button" role="radio" data-view="motor" aria-checked="true">Motor</button>
       <button type="button" role="radio" data-view="lab" aria-checked="false">Lab</button>
+      <a class="resview" role="radio" data-view="results" href="?view=results" aria-checked="false">Results</a>
     </div>
     <div class="connfield" id="connfield" role="status" aria-live="polite" data-link="wait">
       <svg class="ic" id="conn" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-plug-connected"></use></svg><span id="conntxt">CONNECTING to the motor server</span>
@@ -219,11 +221,13 @@
     </div>
     <div class="frow" id="labnotesrow"><label class="flbl" for="lab_notes">Notes</label><div class="txtf"><input id="lab_notes" type="text" autocomplete="off"></div></div>
     <div class="detmode" id="detmode" data-mode="off" role="group" aria-label="Automatic slip detection">
-      <svg class="ic s30" id="detmodeic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-circle-x"></use></svg><span class="detmodeh" id="detmodetxt" role="status" aria-live="polite">AUTO SLIP DETECTION: OFF, mark slips by hand</span><span class="detmoded" id="labdet" role="status" aria-live="polite">Slip detector: not connected</span>
-      <div class="detbtns" id="detbtns" role="radiogroup" aria-label="Slip detection mode (switches the detector app on the laptop)">
+      <svg class="ic s30" id="detmodeic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-circle-x"></use></svg><span class="detmodeh" id="detmodetxt" role="status" aria-live="polite">SLIP DETECTION: OFF</span><span class="detmoded" id="labdet" role="status" aria-live="polite">Slip detector: not connected</span>
+      <div class="detbtns" id="detbtns" role="radiogroup" aria-label="Slip detection (switches the detector app on the laptop)">
         <button type="button" role="radio" data-det="off" aria-checked="true" disabled>Off</button>
-        <button type="button" role="radio" data-det="shadow" aria-checked="false" disabled>Shadow</button>
-        <button type="button" role="radio" data-det="active" aria-checked="false" disabled>Active</button>
+        <button type="button" role="radio" data-det="active" aria-checked="false" disabled>Auto</button>
+        <button type="button" role="radio" data-det="shadow" aria-checked="false" disabled>Manual</button>
+        <button type="button" class="demobtn" id="demobtn" aria-pressed="false" title="Demo: watch an object on the top face (the blue eraser) and stop the drum when it is gone">Demo</button>
+        <button type="button" class="lockbtn" id="lockbtn" hidden title="Take the object on the top face now">Lock on</button>
       </div>
     </div>
     <div class="actions">
@@ -284,12 +288,14 @@
   </section>
 </main>
 
+<main class="respanel" id="respanel" aria-label="Results view" hidden></main>
+
 <footer class="statusbar">
   <span class="sbp" id="hdrdriver">Driver: ...</span>
   <span class="sbp" id="hdrloop">Loop: ...</span>
   <span class="sbp" id="hdrdet">Detector: not connected</span>
   <span class="sbp" id="hdralarm"><svg class="ic s14" id="hdralarmic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-circle-check"></use></svg><span id="hdralarmtxt">Alarm: ...</span></span>
-  <span class="sbp grow" id="sbhint">STOP and EMERGENCY STOP need no confirmation and no PIN.</span>
+  <span class="sbp grow" id="sbhint">STOP and EMERGENCY STOP need no confirmation.</span>
 </footer>
 
 <div class="modal" id="confirm" hidden>
@@ -356,7 +362,7 @@
     <p class="hnote" id="h_addrnote">Type this address into a browser on any laptop or phone on the same Wi-Fi.</p>
     <div class="setupbtns">
       <button type="button" class="pb" id="h_hotspot"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-wifi"></use></svg>Test hotspot for 5 minutes</button>
-      <button type="button" class="pb" id="h_forget"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-lock"></use></svg>Forget PIN on this device</button>
+      <button type="button" class="pb pinonly" id="h_forget"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-lock"></use></svg>Forget PIN on this device</button>
       <button type="button" class="pb stop" id="h_off"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-power"></use></svg>Shut down</button>
     </div>
     <p class="msgbox" id="h_msg" role="status" aria-live="polite"></p>
@@ -366,7 +372,7 @@
         <li>Plug in the machine. Both computers start by themselves: the motor box and the camera on the drum (its battery must be charged and switched on).</li>
         <li>Wait about one minute.</li>
         <li>On a laptop or phone on the same Wi-Fi, open the address shown above. Away from the usual Wi-Fi the machine makes its own Wi-Fi called "froggy": join it and open http://10.42.0.1/ .</li>
-        <li>Check this panel: every line should be green. Then use the Lab view to run a frog trial. The first START asks for the control PIN once.</li>
+        <li>Check this panel: every line should be green. Then use the Lab view to run a frog trial.<span class="pinonly"> The first START asks for the control PIN once.</span></li>
       </ol>
     </div>
     <div class="help" id="helpstop">
@@ -382,8 +388,8 @@
       <div class="helphd"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-help-circle"></use></svg>When something is wrong</div>
       <ul>
         <li>Each red or amber line above says what to do.</li>
-        <li>STOP and EMERGENCY STOP always work, from any device, without the PIN.</li>
-        <li>Downloads (CSV, PDF, Video) need no PIN. Trial times come from the machine's clock, which this page sets from your device when the machine has no internet.</li>
+        <li>STOP and EMERGENCY STOP always work, from any device<span class="pinonly">, without the PIN</span>.</li>
+        <li>Downloads (CSV, PDF, Video) always work. Trial times come from the machine's clock, which this page sets from your device when the machine has no internet.</li>
       </ul>
     </div>
   </div>
@@ -408,5 +414,6 @@
 <script src="vendor/uplot/uPlot.iife.min.js"></script>
 <script src="vendor/jspdf/jspdf.umd.min.js"></script>
 <script src="app.js"></script>
+<script src="results.js"></script>
 </body>
 </html>

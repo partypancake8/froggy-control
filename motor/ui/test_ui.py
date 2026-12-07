@@ -20,6 +20,7 @@ import pytest
 from playwright.sync_api import sync_playwright
 
 UI = os.path.dirname(os.path.abspath(__file__))
+HERE_DIR = os.path.dirname(UI)
 MOTOR = os.path.dirname(UI)
 SHOTS = os.path.join(UI, "screenshots")
 os.makedirs(SHOTS, exist_ok=True)   # not in the repo (ignored): a fresh checkout has no screenshots folder
@@ -1269,10 +1270,10 @@ def test_real_machine_page_has_no_simulation(browser, site, api):
         _close_routed(p)
 
 
-DET_TXT = {"off": "AUTO SLIP DETECTION: OFF, mark slips by hand",
-           "paused": "AUTO SLIP DETECTION: OFF, detector connected, paused",
-           "shadow": "AUTO SLIP DETECTION: SHADOW, records the slip, does not stop the drum",
-           "active": "AUTO SLIP DETECTION: ACTIVE, will stop the drum on a slip"}
+DET_TXT = {"off": "SLIP DETECTION: OFF",
+           "paused": "SLIP DETECTION: OFF",
+           "shadow": "SLIP DETECTION: MANUAL",
+           "active": "SLIP DETECTION: AUTO"}
 DET_IC = {"off": "#ti-camera-off", "shadow": "#ti-movie", "active": "#ti-alert-octagon"}
 
 
@@ -1295,17 +1296,17 @@ def test_slip_detection_mode_indicator(browser, site, api):
             return page.evaluate("getComputedStyle(detmode).backgroundColor + '|' + getComputedStyle(detmode).borderTopStyle")
 
         looks = {"off": shows("off")}
-        assert p.text("#hdrdet") == "Detector: auto slip OFF, no detector app"
+        assert p.text("#hdrdet") == "Detector: OFF, no detector app"
         assert p.text("#labdet") == "No detector app: froggy-sim starts it."
         b, s = _box(page, "#detmode"), _box(page, "#labstart")
         assert 0 <= s["t"] - b["b"] <= 12 and b["l"] <= s["l"] + 1                     # right above START
         assert b["b"] - b["t"] >= 40                                                       # large
         det["detector"] = {"connected": True, "seen": True, "mode": "shadow", "age_s": 0.4, "video": True, "state": "ready"}
         looks["shadow"] = shows("shadow")
-        assert p.text("#hdrdet") == "Detector: SHADOW (records only)"
+        assert p.text("#hdrdet") == "Detector: MANUAL (you stop the drum)"
         det["detector"] = dict(det["detector"], mode="active")
         looks["active"] = shows("active")
-        assert p.text("#hdrdet") == "Detector: ACTIVE (stops on a slip)"
+        assert p.text("#hdrdet") == "Detector: AUTO (stops the drum)"
         page.screenshot(path=os.path.join(SHOTS, "detector-active-lab-1440.png"))
         assert len(set(looks.values())) == 3, looks                                         # three distinct looks
         for mode in ("shadow", "active"):
@@ -1321,7 +1322,7 @@ def test_slip_detection_mode_indicator(browser, site, api):
         shows("active")
         det["detector"] = {"connected": True, "seen": True, "mode": "off", "age_s": 0.3, "video": True}
         shows("off", DET_TXT["paused"])
-        assert p.text("#hdrdet") == "Detector: auto slip OFF, detector connected, paused"
+        assert p.text("#hdrdet") == "Detector: OFF, detector connected"
         det["detector"] = {"connected": False, "seen": True, "age_s": 9.0}
         shows("off")
         # the page itself stops getting status: the last Active report ages out to OFF on its own
@@ -1413,7 +1414,7 @@ def test_detector_box_overlay_on_the_picture(browser, site, api):
 
         check()
         assert page.locator("#detbox").get_attribute("data-kind") == "track"
-        assert p.text("#detboxtag") == "FROG, tracking, Active"
+        assert p.text("#detboxtag") == "FROG, tracking, Auto"
         page.locator("#camgrp").screenshot(path=os.path.join(SHOTS, "detector-box-tracking.png"))
         # the Motor view's smaller picture: the box follows it
         page.click("#viewseg button[data-view=motor]")
@@ -1424,7 +1425,7 @@ def test_detector_box_overlay_on_the_picture(browser, site, api):
         check()
         det["detector"] = dict(det["detector"], state="fired")
         page.wait_for_function("document.getElementById('detbox').getAttribute('data-kind') === 'slip'", timeout=5000)
-        assert p.text("#detboxtag") == "SLIP, Active"
+        assert p.text("#detboxtag") == "SLIP, Auto"
         check()
         assert page.evaluate("getComputedStyle(detbox).borderTopColor") != page.evaluate(
             "getComputedStyle(document.documentElement).getPropertyValue('--c-lit')")
@@ -1474,7 +1475,7 @@ def test_detector_heartbeat_box_reaches_the_page(browser, site, api):
         _open(p, site, "/index.html?view=lab")
         page.wait_for_function("document.getElementById('camwrap').getAttribute('data-cam') === 'live'", timeout=8000)
         page.wait_for_function("!document.getElementById('detbox').hidden", timeout=5000)
-        assert p.text("#detboxtag") == "FROG, tracking, Shadow"
+        assert p.text("#detboxtag") == "FROG, tracking, Manual"
         d, c = _box(page, "#detbox"), page.locator("#camwrap").bounding_box()
         W, H = c["width"] - 2, c["height"] - 2
         k = min(W / 640, H / 480)
@@ -1507,7 +1508,7 @@ def _det_btn(page, mode, what):
 
 
 def test_detection_mode_buttons_switch_the_running_detector_app(browser, site, api, tmp_path):
-    """2026-12-06, "no button to do live slip detection?": Off / Shadow / Active in the Lab view's detection
+    """2026-12-06, "no button to do live slip detection?": Off / Auto / Manual in the Lab view's detection
     box, end to end: the real dry-run server and the real detector app (app/froggy_detector_app.py, headless, its
     own settings file) as a separate process. A press posts /api/detector/mode; the app picks the request up from its
     heartbeat reply and switches (its own /api/state says so); the page shows the mode the app confirms. Without an
@@ -1524,7 +1525,7 @@ def test_detection_mode_buttons_switch_the_running_detector_app(browser, site, a
             return None
 
     def checked():
-        return page.evaluate("Array.prototype.map.call(document.querySelectorAll('#detbtns button'), function (b) {"
+        return page.evaluate("Array.prototype.map.call(document.querySelectorAll('#detbtns button[data-det]'), function (b) {"
                              "return b.dataset.det + ':' + b.getAttribute('aria-checked') + ':' + b.disabled }).join(' ')")
     try:
         wait_for(lambda: not get_json(api + "/api/status")["detector"].get("connected"), timeout=8, what="no app yet")
@@ -1533,7 +1534,7 @@ def test_detection_mode_buttons_switch_the_running_detector_app(browser, site, a
                                timeout=8000)
         assert page.evaluate("document.getElementById('labdet').scrollWidth <= document.getElementById('labdet').clientWidth")
         assert p.text("#detmodetxt") == DET_TXT["off"]
-        assert checked() == "off:true:true shadow:false:true active:false:true", checked()
+        assert checked() == "off:true:true active:false:true shadow:false:true", checked()
         settings = tmp_path / "detector-settings.json"
         settings.write_text(json.dumps({"mode": "shadow"}))
         log = open(str(tmp_path / "detector.log"), "w")
@@ -1542,8 +1543,8 @@ def test_detection_mode_buttons_switch_the_running_detector_app(browser, site, a
                                 cwd=MOTOR, stdout=log, stderr=subprocess.STDOUT)
         page.wait_for_function("document.getElementById('detmode').getAttribute('data-mode') === 'shadow'", timeout=20000)
         assert app_mode() == "shadow"
-        assert checked() == "off:false:false shadow:true:false active:false:false", checked()
-        assert p.text("#labdet") == "Slip detector: connected, shadow (records only), no picture"
+        assert checked() == "off:false:false active:false:false shadow:true:false", checked()
+        assert p.text("#labdet") == "Slip detector: connected, Manual (you stop the drum), no picture"
         for want in ("active", "off", "shadow"):
             page.click("#detbtns button[data-det=%s]" % want)
             wait_for(lambda: app_mode() == want, timeout=8, what="the app in %s" % want)
@@ -1555,7 +1556,7 @@ def test_detection_mode_buttons_switch_the_running_detector_app(browser, site, a
             assert get_json(api + "/api/status")["detector"]["request"] is None
             if want == "active":
                 page.locator("#detmode").screenshot(path=os.path.join(SHOTS, "detector-buttons-active.png"))
-        assert p.text("#hdrdet") == "Detector: SHADOW (records only)"
+        assert p.text("#hdrdet") == "Detector: MANUAL (you stop the drum)"
         sent = [b["mode"] for x, b in p.posts if x == "/api/detector/mode"]
         assert sent == ["active", "off", "shadow"], p.posts
         assert not [x for x, _ in p.posts if x in MOVE_CALLS]
@@ -1565,18 +1566,18 @@ def test_detection_mode_buttons_switch_the_running_detector_app(browser, site, a
         proc = None
         page.wait_for_function("document.getElementById('labdet').textContent.indexOf('No detector app: froggy-sim starts it.') === 0",
                                timeout=8000)
-        assert checked() == "off:true:true shadow:false:true active:false:true", checked()
+        assert checked() == "off:true:true active:false:true shadow:false:true", checked()
         # a request the app has not confirmed yet: outlined, and said in words; an old app: disabled with the reason
         det = {"detector": {"connected": True, "seen": True, "mode": "shadow", "age_s": 0.2, "video": True,
                             "remote": True, "request": {"mode": "active", "seq": 9, "age_s": 4.0}}}
         _patch_status(page, lambda: det)
-        page.wait_for_function("document.getElementById('labdet').textContent.indexOf('Requested ACTIVE, waiting') === 0",
+        page.wait_for_function("document.getElementById('labdet').textContent.indexOf('Requested AUTO, waiting') === 0",
                                timeout=5000)
         assert _det_btn(page, "active", "getAttribute('data-pending')") == "1"
-        assert checked() == "off:false:false shadow:true:false active:false:false", checked()
+        assert checked() == "off:false:false active:false:false shadow:true:false", checked()
         det["detector"] = dict(det["detector"], remote=False, request=None)
-        page.wait_for_function("document.getElementById('labdet').textContent.indexOf('Old detector app: switch the mode in the app.') === 0", timeout=5000)
-        assert checked() == "off:false:true shadow:true:true active:false:true", checked()
+        page.wait_for_function("document.getElementById('labdet').textContent.indexOf('Old detector app: update FroggyDetector to switch it from here.') === 0", timeout=5000)
+        assert checked() == "off:false:true active:false:true shadow:true:true", checked()
     finally:
         if proc is not None:
             proc.terminate()
@@ -1782,3 +1783,164 @@ def test_exports_from_both_views_served_by_the_motor_program(browser, pin_api):
         p.close()
     with open(os.path.join(EXPORTS, "ui-export-files.json"), "w") as f:
         json.dump(got, f, indent=1)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Demo (2026-12-07): the Presence detector watches the blue eraser; START at the normal ramp time and max rpm; the drum
+# stops when the box is gone. End to end: the dry-run server, the simulated drum camera with the 51 mm blue square,
+# the camera hub and the real detector app (headless), driven only from the control page.
+# ---------------------------------------------------------------------------------------------------------------------
+def _free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def _demo_rig(tmp):
+    page, cam, hub, det = (_free_port() for _ in range(4))
+    out = []
+    with open(os.path.join(HERE_DIR, "motor.toml")) as f:
+        for line in f:
+            key = line.split("=", 1)[0].strip()
+            if key == "drum_camera":
+                line = 'drum_camera = ["tcp://127.0.0.1:%d"]\n' % cam
+            elif key == "cam_port":
+                line = "cam_port = %d\n" % hub
+            elif key == "drum_camera_hub":
+                line = "drum_camera_hub = true\n"
+            out.append(line)
+    cfg = os.path.join(tmp, "motor-demo.toml")
+    open(cfg, "w").writelines(out)
+    trials = os.path.join(tmp, "trials")
+    os.makedirs(trials)
+    env = dict(os.environ, FROGGY_CAM_HUB="1", FROGGY_LOCAL_CONFIG="", FROGGY_TRIALS_DIR=trials, PYTHONUNBUFFERED="1")
+    env.pop("FROGGY_CONTROL_PIN", None)
+    status = "http://127.0.0.1:%d/api/status" % page
+    settings = os.path.join(tmp, "detector-settings.json")
+    json.dump({"mode": "shadow", "kind": "slip"}, open(settings, "w"))       # the app comes up as usual: no Demo
+    log = open(os.path.join(tmp, "rig.log"), "w")
+    cmds = [
+        [sys.executable, "froggy_motor.py", "--dry-run", "--config", cfg, "ui", "--host", "127.0.0.1", "--port",
+         str(page), "--no-open"],
+        [sys.executable, os.path.join("tools", "frogsim_camera.py"), "--port", str(cam), "--status", status,
+         "--object", "blue51", "--leave-rpm", "150", "--leave-speed", "0.6", "--appear-s", "2"],
+        [sys.executable, "froggy_motor.py", "--config", cfg, "cam-hub", "--host", "127.0.0.1", "--port", str(hub),
+         "--src", "tcp://127.0.0.1:%d" % cam, "--status-url", status, "--video-dir-trials", trials],
+        [sys.executable, os.path.join("app", "froggy_detector_app.py"), "--address", "127.0.0.1:%d" % page, "--port",
+         str(det), "--no-browser", "--no-search", "--settings", settings],
+    ]
+    procs = [subprocess.Popen(c, cwd=HERE_DIR, env=env, stdout=log, stderr=subprocess.STDOUT) for c in cmds]
+    return page, det, procs, trials
+
+
+def _status(port):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/api/status" % port, timeout=3) as r:
+            return json.loads(r.read())
+    except OSError:
+        return {"detector": {}}
+
+
+def test_demo_end_to_end_with_the_detector_app(browser, tmp_path):
+    """Sawyer 2026-12-07: "a demo option that looks for that eraser, you can start at ramp time and max rpm as
+    normal and stops when box is gone". Demo is switched on the control page only (the app follows); START waits for
+    PRESENT; the trial needs no frog fields and is saved marked demo; the drum stops when the object is gone and the
+    page says "GONE at N rpm, stopped" in large text; Demo off returns the app to the slip detector in its old mode. No PIN,
+    and the words Shadow / Active are never shown."""
+    page_port, det_port, procs, trials = _demo_rig(str(tmp_path))
+    p = _ctx_page(browser, 1280, 860)
+    page = p.page
+    try:
+        wait_for(lambda: _status(page_port)["detector"].get("connected"), 60, what="detector app connected")
+        page.goto("http://127.0.0.1:%d/index.html" % page_port)
+        page.evaluate("localStorage.clear()")
+        page.goto("http://127.0.0.1:%d/index.html?view=lab" % page_port)
+        page.wait_for_function("document.getElementById('detbtns').getAttribute('data-demo') === '0' && "
+                               "!document.getElementById('demobtn').disabled", timeout=20000)
+        body = page.inner_text("body")
+        assert "Shadow" not in body and "Active" not in body and "SHADOW" not in body and "ACTIVE" not in body
+        assert "PIN" not in body
+        page.fill("#labrpm", "300")
+        page.fill("#labramp", "6")
+        page.click("#demobtn")
+        # the app's own heartbeat switches the page to Demo (never just the request); the mode buttons go away
+        page.wait_for_function("document.getElementById('detmode').getAttribute('data-mode') === 'demo'", timeout=20000)
+        assert page.locator("#detbtns button[data-det=active]").is_hidden()
+        st = _status(page_port)["detector"]
+        assert st["kind"] == "presence" and st["mode"] == "active"
+        # the eraser is put down after 2 s and locked on by itself: PRESENT, START enabled, the box on the picture
+        h_off = _box(page, "#detmode")
+        page.wait_for_function("document.getElementById('detmodetxt').textContent === 'DEMO: OBJECT ON, ready'",
+                               timeout=40000)
+        page.wait_for_function("!document.getElementById('labstart').disabled", timeout=10000)
+        assert p.text("#labmissing") == "Ready (Demo: stops when the object is gone)"
+        page.wait_for_function("!document.getElementById('detbox').hidden", timeout=10000)
+        assert p.text("#detboxtag") == "OBJECT"
+        page.screenshot(path=os.path.join(SHOTS, "demo-ready-lab-1280x860.png"))
+        one = "(function (e) { return e.scrollWidth <= e.clientWidth && e.getBoundingClientRect().height < 30 })(%s)"
+        assert page.evaluate(one % "document.getElementById('detmodetxt')"), "the Demo heading must stay one line"
+        h_on = _box(page, "#detmode")
+        assert h_on["b"] - h_on["t"] <= h_off["b"] - h_off["t"] + 1, (h_on, h_off)      # the box never grows
+        assert page.evaluate("document.documentElement.scrollHeight <= 860"), "the Lab view must fit 1280 x 860"
+        page.click("#labstart")
+        page.wait_for_selector("#confirm:not([hidden])", timeout=5000)
+        assert "DEMO" in p.text("#confirmtxt") and "object is gone" in p.text("#confirmtxt")
+        page.click("#confirmyes")
+        wait_for(lambda: _status(page_port).get("trial_id"), 10, what="the demo trial started")
+        # the object lets go at 150 rpm: GONE, the drum stops like a slip stop, the page says so in large text
+        page.wait_for_function("document.getElementById('detmodetxt').textContent.indexOf('GONE at ') === 0",
+                               timeout=40000)
+        assert page.evaluate(one % "document.getElementById('detmodetxt')")
+        h_g = _box(page, "#detmode")
+        assert h_g["b"] - h_g["t"] <= h_off["b"] - h_off["t"] + 1, (h_g, h_off)
+        head = p.text("#detmodetxt")
+        assert head.endswith(" rpm, stopped"), head
+        rpm = float(head.split("at ")[1].split(" rpm")[0])
+        assert 100 <= rpm <= 300, head
+        page.screenshot(path=os.path.join(SHOTS, "demo-gone-lab-1280x860.png"))
+        wait_for(lambda: not _status(page_port).get("trial_id") and _status(page_port)["phase"] == "idle", 30,
+                 what="drum at rest")
+        # saved at once, marked demo, never as frog data; the speed at GONE is the trial's slip speed
+        wait_for(lambda: _status(page_port).get("lab_pending") is None, 15, what="demo trial saved")
+        with urllib.request.urlopen("http://127.0.0.1:%d/api/lab/trials" % page_port, timeout=3) as r:
+            rows = json.loads(r.read())
+        row = rows[0]
+        assert row["frog_id"] == "DEMO" and row["notes"].startswith("[demo]") and row["outcome"] == "slipped"
+        assert abs(float(row["slip_rpm"]) - rpm) < 1.0 and row["slip_source"] == "auto"
+        assert p.text("#detmodetxt").startswith("GONE at ")              # stays shown until the next START
+        # Demo off: back to the slip detector in its old mode (Manual)
+        page.click("#demobtn")
+        page.wait_for_function("document.getElementById('detmodetxt').textContent === 'SLIP DETECTION: MANUAL'",
+                               timeout=20000)
+        st = _status(page_port)["detector"]
+        assert st["kind"] == "slip" and st["mode"] == "shadow"
+        assert not any(x == "/api/pin" for x, _ in p.posts)
+    finally:
+        try:
+            p.close()
+        finally:
+            for pr in procs:
+                if pr.poll() is None:
+                    pr.terminate()
+            for pr in procs:
+                try:
+                    pr.wait(10)
+                except subprocess.TimeoutExpired:
+                    pr.kill()
+
+
+def test_demo_start_refused_on_the_server_unless_present(api):
+    """The server refuses a Demo START (body demo: true) unless the detector app reports Presence, Auto, live video
+    and PRESENT: the drum never ramps with nothing watching, whatever the page says."""
+    det = {"connected": False}
+    assert "detector app running" in fm.demo_not_ready(det)
+    det = {"connected": True, "kind": "slip", "mode": "active", "video": True, "state": "present"}
+    assert "not switched on" in fm.demo_not_ready(det)
+    det.update(kind="presence", video=False)
+    assert "no camera picture" in fm.demo_not_ready(det)
+    det.update(video=True, state="no object")
+    assert "PRESENT" in fm.demo_not_ready(det)
+    det.update(state="present")
+    assert fm.demo_not_ready(det) is None

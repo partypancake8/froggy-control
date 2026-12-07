@@ -594,3 +594,52 @@ def test_app_self_test_passes():
     r = subprocess.run([sys.executable, os.path.join(HERE, "app", "froggy_detector_app.py"), "--self-test"],
                        capture_output=True, text=True, timeout=120)
     assert r.returncode == 0 and "SELF-TEST PASSED" in r.stdout, r.stdout + r.stderr
+
+
+def test_presence_gone_manual_records_only_auto_stops_and_demo_start_needs_present(srv, _trials_in_tmp):
+    """2026-12-07, the Demo's server side: an object GONE report (detector "presence") in Manual (wire "shadow") is
+    only recorded; in Auto (wire "active", what Demo uses) it stops the drum like a slip stop, recorded as presence.
+    A Demo START (demo: true) is refused unless the app reports Presence, Auto, live video and PRESENT; the trial is
+    then marked demo."""
+    s = srv
+    # Manual: recorded, the drum keeps going
+    tid = s.start_lab()
+    s.wait(lambda st: st["phase"] == "hold", what="hold")
+    s.beat("shadow")
+    r = s.auto(tid, "shadow", time.time() - 0.1, reason="object gone", detector="presence")
+    assert r["ok"] and r["auto_slip"]["acted"] is False and r["auto_slip"]["detector"] == "presence"
+    time.sleep(0.3)
+    assert s.st()["phase"] == "hold"
+    assert _post(s.base + "/api/stop")["ok"]
+    s.wait(lambda st: st["trial_id"] is None and st["rpm_cmd"] == 0, what="stopped")
+    assert _saved(_trials_in_tmp, tid)["meta"]["auto_slip"]["detector"] == "presence"
+    _post(s.base + "/api/lab/trial", {"id": tid, "outcome": "aborted", "save": True})
+    # Demo START refused while the app is not in Demo, or has nothing locked on
+    demo_lab = dict(LAB, frog_id="DEMO", notes="[demo] test")
+    hb = {"mode": "active", "app": "test", "video": True, "kind": "presence", "remote_mode": True,
+          "remote_kind": True}
+    _post(s.base + "/api/detector/heartbeat", dict(hb, kind="slip", state="ready"))
+    r = _post(s.base + "/api/speed", {"rpm": 120, "accel_s": 0.6, "dir": "cw", "lab": demo_lab, "demo": True})
+    assert not r["ok"] and "not switched on" in r["error"]
+    _post(s.base + "/api/detector/heartbeat", dict(hb, state="no object"))
+    r = _post(s.base + "/api/speed", {"rpm": 120, "accel_s": 0.6, "dir": "cw", "lab": demo_lab, "demo": True})
+    assert not r["ok"] and "PRESENT" in r["error"]
+    assert s.st()["trial_id"] is None and s.st()["rpm_cmd"] == 0
+    # Auto (Demo): PRESENT, START, GONE stops the drum
+    _post(s.base + "/api/detector/heartbeat", dict(hb, state="present"))
+    r = _post(s.base + "/api/speed", {"rpm": 120, "accel_s": 0.6, "dir": "cw", "lab": demo_lab, "demo": True})
+    assert r["ok"], r
+    tid = s.st()["trial_id"]
+    s.wait(lambda st: st["phase"] == "hold", what="hold")
+    _post(s.base + "/api/detector/heartbeat", dict(hb, state="gone"))
+    r = s.auto(tid, "active", time.time() - 0.1, reason="object gone", detector="presence")
+    assert r["ok"] and r["auto_slip"]["acted"] is True
+    st = s.st()
+    assert st["phase"] == "stopping" and st["last_stop_reason"].startswith("Demo: object gone")
+    s.wait(lambda st: st["trial_id"] is None and st["rpm_cmd"] == 0, what="stopped")
+    rec = _saved(_trials_in_tmp, tid)
+    lab = rec["meta"]["lab"]
+    assert lab["demo"] is True and lab["slip_source"] == "auto" and lab["slip_rpm"] == lab["auto_slip_rpm"]
+    assert [e for e in rec["events"] if e["kind"] == "stop"][0]["source"] == "auto presence"
+    pend = s.st()["lab_pending"]
+    assert pend["demo"] is True and pend["slip_source"] == "auto"

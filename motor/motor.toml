@@ -29,9 +29,8 @@ video = true                 # record every run: 2 s before START to 2 s after r
 video_keep = 300             # keep at most this many trial videos
 video_max_mb = 8000          # and at most this many MB (about 11 to 14 MB a minute: 600+ minutes)
 video_min_free_mb = 1500     # never fill the card: recording stops (the run goes on) below this much free space
-control_pin = ""             # PIN for anything that starts or changes motion; STOP and E-STOP never need it.
-                             # Empty: the Pi makes a random 4-digit PIN at first start (control-pin.txt, shown
-                             # in the Setup panel once unlocked). A chosen PIN goes in motor.local.toml.
+control_pin = ""             # optional PIN for anything that starts or changes motion; STOP and E-STOP never
+                             # need it. Empty (the default): no PIN is asked for anywhere.
 trials_keep = 500           # trial store trials/<id>.json.gz (one per actuation): keep at most this many files
 trials_max_mb = 200          # and at most this many MB; the oldest trial is deleted first when either is exceeded
 

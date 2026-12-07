@@ -457,6 +457,13 @@ body[data-link="down"] .lamp,body[data-link="down"] .rtband{opacity:.45}
 .detbtns button[data-det="off"][aria-checked="true"]{border:2px solid var(--btnfg);font-weight:800}
 .detbtns button[data-det="shadow"][aria-checked="true"]{background:var(--sel);color:var(--selfg);border:2px solid var(--selfg);font-weight:800}
 .detbtns button[data-det="active"][aria-checked="true"]{background:var(--go);color:var(--gofg);border:2px solid var(--gofg);font-weight:800}
+.detbtns .demobtn,.detbtns .lockbtn{flex:0 0 auto}
+.detbtns .demobtn::before,.detbtns .lockbtn::before{display:none}
+.detbtns .demobtn[aria-pressed="true"]{background:var(--go);color:var(--gofg);border:2px solid var(--gofg);font-weight:800}
+.detmode[data-mode="demo"] .detmodeh{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.detmode[data-mode="demo"]{border:2px solid var(--goline);background:var(--go);color:var(--gofg)}
+.detmode[data-mode="demo"][data-obj="gone"]{border-color:var(--goline);background:var(--stop);color:var(--stopfg)}
+.detbtns[data-demo="1"] button[data-det]{display:none}
 .detbtns button[data-pending="1"]{outline:2px dashed var(--amber);outline-offset:-5px}
 .detbtns button:disabled{color:var(--dis-fg);border-style:dashed;cursor:not-allowed}
 .detbtns button:disabled[aria-checked="true"]{color:var(--btnfg)}
@@ -465,3 +472,5 @@ body[data-link="down"] .lamp,body[data-link="down"] .rtband{opacity:.45}
 .detmode[data-mode="off"] .detmoded.amber{color:var(--amber)}
 #labdet{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pv.ok{color:var(--ok);font-weight:700}.pv.amber,.sbp.amber{color:var(--amber);font-weight:700}
+/* 2026-12-07: no control PIN unless one is set: PIN wording and buttons only when the machine asks for one */
+body.nopin .pinonly{display:none}
