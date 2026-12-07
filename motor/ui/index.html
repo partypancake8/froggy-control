@@ -218,7 +218,14 @@
       </div>
     </div>
     <div class="frow" id="labnotesrow"><label class="flbl" for="lab_notes">Notes</label><div class="txtf"><input id="lab_notes" type="text" autocomplete="off"></div></div>
-    <div class="detmode" id="detmode" data-mode="off" role="status" aria-live="polite"><svg class="ic s30" id="detmodeic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-circle-x"></use></svg><div class="detmodetx"><span class="detmodeh" id="detmodetxt">AUTO SLIP DETECTION: OFF, mark slips by hand</span><span class="detmoded" id="labdet">Slip detector: not connected</span></div></div>
+    <div class="detmode" id="detmode" data-mode="off" role="group" aria-label="Automatic slip detection">
+      <svg class="ic s30" id="detmodeic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-circle-x"></use></svg><span class="detmodeh" id="detmodetxt" role="status" aria-live="polite">AUTO SLIP DETECTION: OFF, mark slips by hand</span><span class="detmoded" id="labdet" role="status" aria-live="polite">Slip detector: not connected</span>
+      <div class="detbtns" id="detbtns" role="radiogroup" aria-label="Slip detection mode (switches the detector app on the laptop)">
+        <button type="button" role="radio" data-det="off" aria-checked="true" disabled>Off</button>
+        <button type="button" role="radio" data-det="shadow" aria-checked="false" disabled>Shadow</button>
+        <button type="button" role="radio" data-det="active" aria-checked="false" disabled>Active</button>
+      </div>
+    </div>
     <div class="actions">
       <button type="button" class="pb go" id="labstart" disabled><svg class="ic s18" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-player-play"></use></svg>START</button>
       <button type="button" class="pb stop" id="labstop"><svg class="ic s18" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-player-stop"></use></svg>STOP</button>

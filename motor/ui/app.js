@@ -57,6 +57,7 @@
     offDlg: $('offdlg'), offTxt: $('offtxt'), offBig: $('offbig'),
     labDet: $('labdet'), hdrDet: $('hdrdet'),
     simBand: $('simband'), simSkip: $('simskip'), detMode: $('detmode'), detModeIc: $('detmodeic'), detModeTxt: $('detmodetxt'),
+    detBtns: $('detbtns'),
     detBox: $('detbox'), detBoxTag: $('detboxtag'), camVid: $('camvid'), camVidTxt: $('camvidtxt')
   };
   var NOLINK = 'Server not reachable. Check that the machine is on and this device is on the same Wi-Fi.';
@@ -1444,6 +1445,7 @@
   function detMode(s) { var d = detLive(s); return d && (d.mode === 'shadow' || d.mode === 'active') ? d.mode : 'off'; }
   var DET_MODES = {
     off: { t: 'AUTO SLIP DETECTION: OFF, mark slips by hand', ic: 'camera-off', w: 'OFF' },
+    paused: { t: 'AUTO SLIP DETECTION: OFF, detector connected, paused', ic: 'camera-off', w: 'OFF' },
     shadow: { t: 'AUTO SLIP DETECTION: SHADOW, records the slip, does not stop the drum', ic: 'movie', w: 'SHADOW' },
     active: { t: 'AUTO SLIP DETECTION: ACTIVE, will stop the drum on a slip', ic: 'alert-octagon', w: 'ACTIVE' }
   };
@@ -1462,16 +1464,54 @@
     return { t: t, cls: cls };
   }
   function renderDetector(s) {
-    var x = detectorText(s), m = detMode(s), M = DET_MODES[m], d = s.detector || {}, live = detLive(s);
-    el.labDet.textContent = 'Slip detector: ' + x.t; el.labDet.className = 'detmoded' + (x.cls ? ' ' + x.cls : ''); el.labDet.title = x.t;
+    var x = detectorText(s), m = detMode(s), d = s.detector || {}, live = detLive(s);
+    var M = DET_MODES[m === 'off' && live ? 'paused' : m], h = detHint(live, m, d, s), t = h ? h.t : x.t, cls = h ? h.cls : x.cls;
+    t = h ? t : 'Slip detector: ' + t;                       // a hint (under the buttons) is a sentence of its own
+    el.labDet.textContent = t; el.labDet.className = 'detmoded' + (cls ? ' ' + cls : '') + (h ? ' wrap' : ''); el.labDet.title = t;
     if (el.detModeTxt.textContent !== M.t) el.detModeTxt.textContent = M.t;
     el.detMode.setAttribute('data-mode', m);
     setIc(el.detModeIc, M.ic);
     el.hdrDet.textContent = 'Detector: ' + (m !== 'off' ? M.w + (m === 'active' ? ' (stops on a slip)' : ' (records only)')
-      : 'auto slip OFF, ' + (live ? 'app set to off' : s.trial_id && d.lost_in_trial ? 'DISCONNECTED' : 'not connected'));
+      : 'auto slip OFF, ' + (live ? 'detector connected, paused' : s.trial_id && d.lost_in_trial ? 'DISCONNECTED' : 'no detector app'));
     el.hdrDet.className = 'sbp' + (x.cls ? ' ' + x.cls : '');
+    renderDetButtons(live, m);
     renderDetBox(s);
   }
+
+  // Off / Shadow / Active on the page. A press asks the motor program (POST /api/detector/mode, the same PIN as
+  // START, never a start token: it cannot move the motor); the detector app gets the request in its next heartbeat
+  // reply, switches, and its following heartbeat confirms it. The filled button is always the mode the app reports,
+  // never just the request; while they differ the requested one is outlined and the detector line says so.
+  var detAsk = { busy: false, err: '', errT: 0 };
+  function detHint(live, m, d, s) {
+    var req = live && live.request;
+    if (detAsk.err && Date.now() - detAsk.errT < 8000) return { t: detAsk.err, cls: 'amber' };
+    if (!live && (d.connected || (s.trial_id && d.lost_in_trial))) return null;      // a stale or lost app: said above
+    if (!live) return { t: 'No detector app on a laptop: start FroggyDetector (froggy-sim starts it).', cls: '' };
+    if (!live.remote) return { t: 'This detector app is too old to switch from here: change the mode in the app.', cls: 'amber' };
+    if (req && req.mode !== m) return { t: 'Requested ' + req.mode.toUpperCase() + ', waiting for the detector app to confirm' + (req.age_s >= 3 ? ' (' + fmt(req.age_s, 0) + ' s)' : '') + '.', cls: 'amber' };
+    return null;
+  }
+  function renderDetButtons(live, m) {
+    var req = live && live.request, remote = !!(live && live.remote);
+    el.detBtns.querySelectorAll('button').forEach(function (b) {
+      b.setAttribute('aria-checked', String(b.dataset.det === m));
+      b.disabled = !remote || detAsk.busy;
+      if (req && req.mode === b.dataset.det && req.mode !== m) b.setAttribute('data-pending', '1'); else b.removeAttribute('data-pending');
+    });
+  }
+  el.detBtns.addEventListener('click', async function (e) {
+    var b = e.target.closest('button');
+    if (!b || b.disabled) return;
+    detAsk.busy = true; detAsk.err = '';
+    if (state.st) renderDetector(state.st);
+    try {
+      var j = await api('/api/detector/mode', { mode: b.dataset.det });
+      if (!j.ok) { detAsk.err = j.error || 'The server refused the mode change.'; detAsk.errT = Date.now(); }
+    } catch (err) { detAsk.err = NOLINK; detAsk.errT = Date.now(); }
+    detAsk.busy = false;
+    if (state.st) renderDetector(state.st);
+  });
 
   // Detector box over the drum picture. Data shape: status.detector.box = [x, y, w, h], normalised 0..1 on the
   // UPRIGHT picture (froggy_slip.box_norm and the detector app's operator box; the camera hangs upside down and the

@@ -1366,18 +1366,42 @@ DETECTOR_MODES = ("off", "shadow", "active")
 
 class DetectorLink:
     TIMEOUT_S = 3.0              # no heartbeat for this long = "detector not connected"
+    REQUEST_S = 20.0             # a mode asked for on the page waits this long for the app to confirm it
 
     def __init__(self, clock=time.monotonic):
         self.lock = threading.Lock()
         self.clock = clock
         self.last = None
         self.t = None
+        self.req = None          # mode asked for on the page: {"mode", "seq", "t"} until the app's heartbeat confirms it
+        self.seq = 0
+
+    def request(self, mode):
+        """The page asks the app for a mode. It reaches the app in the reply to its next heartbeat; the app's
+        following heartbeat confirms it (request_seq). Changing the mode never moves the motor."""
+        if mode not in DETECTOR_MODES:
+            raise ValueError("mode must be one of %s" % ", ".join(DETECTOR_MODES))
+        with self.lock:
+            if self.t is None or self.clock() - self.t >= self.TIMEOUT_S:
+                raise RuntimeError("the detector app is not running on a laptop: start FroggyDetector")
+            if not self.last.get("remote"):
+                raise RuntimeError("this detector app is too old to be switched from here: change the mode in the app")
+            self.seq = max(self.seq + 1, int(time.time() * 1000))    # never reused, even after a restart
+            self.req = {"mode": mode, "seq": self.seq, "t": self.clock()}
+            return {"mode": mode, "seq": self.seq}
+
+    def pending(self):
+        """The unconfirmed request for the heartbeat reply, or None (call with the lock held)."""
+        if self.req is not None and self.clock() - self.req["t"] > self.REQUEST_S:
+            self.req = None
+        return None if self.req is None else {"mode": self.req["mode"], "seq": self.req["seq"]}
 
     def beat(self, body, addr=""):
+        """Record one heartbeat; returns the pending mode request for the reply (None when there is none)."""
         mode = body.get("mode")
         if mode not in DETECTOR_MODES:
             raise ValueError("mode must be one of %s" % ", ".join(DETECTOR_MODES))
-        hb = {"mode": mode, "addr": str(addr)[:64]}
+        hb = {"mode": mode, "addr": str(addr)[:64], "remote": body.get("remote_mode") is True}
         for k in ("state", "note", "app", "video", "box_source", "trial_id"):
             v = body.get(k)
             hb[k] = v[:160] if isinstance(v, str) else (v if isinstance(v, bool) or v is None else str(v)[:160])
@@ -1388,6 +1412,9 @@ class DetectorLink:
         hb["box"] = detector_box(body.get("box"))   # [x, y, w, h] 0..1 on the upright picture, or None
         with self.lock:
             self.last, self.t = hb, self.clock()
+            if self.req is not None and body.get("request_seq") == self.req["seq"]:
+                self.req = None                          # the app switched: this heartbeat's mode is the truth
+            return self.pending()
 
     def snapshot(self):
         with self.lock:
@@ -1395,6 +1422,10 @@ class DetectorLink:
                 return {"connected": False, "seen": False}
             d = dict(self.last)
             age = self.clock() - self.t
+            req = self.pending()
+            if req is not None:
+                req["age_s"] = round(self.clock() - self.req["t"], 1)
+            d["request"] = req
         d.update(connected=age < self.TIMEOUT_S, seen=True, age_s=round(age, 1))
         if not d["connected"]:
             d["box"] = None                              # a stale detector's box is not shown
@@ -3964,11 +3995,20 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
                 return self._clock(body)
             if path == "/api/detector/heartbeat":
                 try:
-                    ctl.detector.beat(body, self.client_address[0])
+                    req = ctl.detector.beat(body, self.client_address[0])
                 except ValueError as e:
                     return refuse(400, str(e))
                 return self._json({"ok": True, "trial_id": None if ctl.trial is None else ctl.trial.id,
-                                   "phase": ctl.phase})
+                                   "phase": ctl.phase, "request": req})
+            if path == "/api/detector/mode":           # the page's Off / Shadow / Active: never moves the motor
+                try:
+                    req = ctl.detector.request(body.get("mode"))
+                except ValueError as e:
+                    return refuse(400, str(e))
+                except RuntimeError as e:
+                    return refuse(409, str(e))
+                log("  -> detector mode %s requested (waits for the app's heartbeat)" % req["mode"])
+                return self._json({"ok": True, "request": req})
             if path == "/api/detector/trace":
                 return self._detector_trace(body, len(raw), refuse)
             if path == "/api/shutdown":

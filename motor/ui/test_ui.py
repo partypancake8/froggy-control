@@ -1270,6 +1270,7 @@ def test_real_machine_page_has_no_simulation(browser, site, api):
 
 
 DET_TXT = {"off": "AUTO SLIP DETECTION: OFF, mark slips by hand",
+           "paused": "AUTO SLIP DETECTION: OFF, detector connected, paused",
            "shadow": "AUTO SLIP DETECTION: SHADOW, records the slip, does not stop the drum",
            "active": "AUTO SLIP DETECTION: ACTIVE, will stop the drum on a slip"}
 DET_IC = {"off": "#ti-camera-off", "shadow": "#ti-movie", "active": "#ti-alert-octagon"}
@@ -1285,16 +1286,17 @@ def test_slip_detection_mode_indicator(browser, site, api):
         _patch_status(page, lambda: det)
         _open(p, site, "/index.html?view=lab")
 
-        def shows(mode):
+        def shows(mode, txt=None):
             page.wait_for_function("document.getElementById('detmode').getAttribute('data-mode') === %r" % mode, timeout=5000)
-            assert p.text("#detmodetxt") == DET_TXT[mode]
+            page.wait_for_function("document.getElementById('detmodetxt').textContent === %r" % (txt or DET_TXT[mode]),
+                                   timeout=5000)
             assert page.locator("#detmodeic use").get_attribute("href").endswith(DET_IC[mode])
             assert page.locator("#detmode").is_visible()
             return page.evaluate("getComputedStyle(detmode).backgroundColor + '|' + getComputedStyle(detmode).borderTopStyle")
 
         looks = {"off": shows("off")}
-        assert p.text("#hdrdet") == "Detector: auto slip OFF, not connected"
-        assert p.text("#labdet") == "Slip detector: not connected"
+        assert p.text("#hdrdet") == "Detector: auto slip OFF, no detector app"
+        assert p.text("#labdet") == "No detector app on a laptop: start FroggyDetector (froggy-sim starts it)."
         b, s = _box(page, "#detmode"), _box(page, "#labstart")
         assert 0 <= s["t"] - b["b"] <= 12 and b["l"] <= s["l"] + 1                     # right above START
         assert b["b"] - b["t"] >= 40                                                       # large
@@ -1318,8 +1320,8 @@ def test_slip_detection_mode_indicator(browser, site, api):
         det["detector"] = dict(det["detector"], age_s=0.2)
         shows("active")
         det["detector"] = {"connected": True, "seen": True, "mode": "off", "age_s": 0.3, "video": True}
-        shows("off")
-        assert p.text("#hdrdet") == "Detector: auto slip OFF, app set to off"
+        shows("off", DET_TXT["paused"])
+        assert p.text("#hdrdet") == "Detector: auto slip OFF, detector connected, paused"
         det["detector"] = {"connected": False, "seen": True, "age_s": 9.0}
         shows("off")
         # the page itself stops getting status: the last Active report ages out to OFF on its own
@@ -1497,6 +1499,94 @@ def test_detector_heartbeat_box_reaches_the_page(browser, site, api):
         stop.set()
         _close_routed(p)
         msrv.shutdown()
+
+
+def _det_btn(page, mode, what):
+    return page.evaluate("(function(){var b=document.querySelector('#detbtns button[data-det=%s]');"
+                         "return b ? b.%s : null})()" % (mode, what))
+
+
+def test_detection_mode_buttons_switch_the_running_detector_app(browser, site, api, tmp_path):
+    """2026-12-06, "no button to do live slip detection?": Off / Shadow / Active in the Lab view's detection
+    box, end to end: the real dry-run server and the real detector app (app/froggy_detector_app.py, headless, its
+    own settings file) as a separate process. A press posts /api/detector/mode; the app picks the request up from its
+    heartbeat reply and switches (its own /api/state says so); the page shows the mode the app confirms. Without an
+    app the buttons are disabled and the box says how to start it; while a request waits, the box says so."""
+    p = _ctx_page(browser, 1440, 900)
+    page = p.page
+    proc, log = None, None
+    det_port = free_port()
+
+    def app_mode():
+        try:
+            return get_json("http://127.0.0.1:%d/api/state" % det_port).get("mode")
+        except Exception:
+            return None
+
+    def checked():
+        return page.evaluate("Array.prototype.map.call(document.querySelectorAll('#detbtns button'), function (b) {"
+                             "return b.dataset.det + ':' + b.getAttribute('aria-checked') + ':' + b.disabled }).join(' ')")
+    try:
+        wait_for(lambda: not get_json(api + "/api/status")["detector"].get("connected"), timeout=8, what="no app yet")
+        _open(p, site, "/index.html?view=lab")
+        page.wait_for_function("document.getElementById('labdet').textContent.indexOf('No detector app on a laptop: start FroggyDetector') === 0",
+                               timeout=8000)
+        assert "froggy-sim starts it" in p.text("#labdet")
+        assert p.text("#detmodetxt") == DET_TXT["off"]
+        assert checked() == "off:true:true shadow:false:true active:false:true", checked()
+        settings = tmp_path / "detector-settings.json"
+        settings.write_text(json.dumps({"mode": "shadow"}))
+        log = open(str(tmp_path / "detector.log"), "w")
+        proc = subprocess.Popen([sys.executable, os.path.join(MOTOR, "app", "froggy_detector_app.py"), "--address", api,
+                                 "--port", str(det_port), "--no-browser", "--no-search", "--settings", str(settings)],
+                                cwd=MOTOR, stdout=log, stderr=subprocess.STDOUT)
+        page.wait_for_function("document.getElementById('detmode').getAttribute('data-mode') === 'shadow'", timeout=20000)
+        assert app_mode() == "shadow"
+        assert checked() == "off:false:false shadow:true:false active:false:false", checked()
+        assert p.text("#labdet") == "Slip detector: connected, shadow (records only), no picture"
+        for want in ("active", "off", "shadow"):
+            page.click("#detbtns button[data-det=%s]" % want)
+            wait_for(lambda: app_mode() == want, timeout=8, what="the app in %s" % want)
+            page.wait_for_function("document.querySelector('#detbtns button[data-det=%s]').getAttribute('aria-checked') "
+                                   "=== 'true'" % want, timeout=6000)
+            page.wait_for_function("document.getElementById('detmode').getAttribute('data-mode') === %r" % want,
+                                   timeout=6000)
+            assert p.text("#detmodetxt") == DET_TXT["paused" if want == "off" else want]
+            assert get_json(api + "/api/status")["detector"]["request"] is None
+            if want == "active":
+                page.locator("#detmode").screenshot(path=os.path.join(SHOTS, "detector-buttons-active.png"))
+        assert p.text("#hdrdet") == "Detector: SHADOW (records only)"
+        sent = [b["mode"] for x, b in p.posts if x == "/api/detector/mode"]
+        assert sent == ["active", "off", "shadow"], p.posts
+        assert not [x for x, _ in p.posts if x in MOVE_CALLS]
+        assert get_json(api + "/api/status")["rpm_cmd"] == 0
+        proc.terminate()
+        proc.wait(10)
+        proc = None
+        page.wait_for_function("document.getElementById('labdet').textContent.indexOf('No detector app on a laptop: start FroggyDetector') === 0",
+                               timeout=8000)
+        assert checked() == "off:true:true shadow:false:true active:false:true", checked()
+        # a request the app has not confirmed yet: outlined, and said in words; an old app: disabled with the reason
+        det = {"detector": {"connected": True, "seen": True, "mode": "shadow", "age_s": 0.2, "video": True,
+                            "remote": True, "request": {"mode": "active", "seq": 9, "age_s": 4.0}}}
+        _patch_status(page, lambda: det)
+        page.wait_for_function("document.getElementById('labdet').textContent.indexOf('Requested ACTIVE, waiting') === 0",
+                               timeout=5000)
+        assert _det_btn(page, "active", "getAttribute('data-pending')") == "1"
+        assert checked() == "off:false:false shadow:true:false active:false:false", checked()
+        det["detector"] = dict(det["detector"], remote=False, request=None)
+        page.wait_for_function("document.getElementById('labdet').textContent.indexOf('too old to switch') >= 0", timeout=5000)
+        assert checked() == "off:false:true shadow:true:true active:false:true", checked()
+    finally:
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if log:
+            log.close()
+        _close_routed(p)
 
 
 # ---------------------------------------------------------------------------

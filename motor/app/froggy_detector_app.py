@@ -7,13 +7,15 @@ machine's camera hub (/stream.h264 on port 7885: the camera's own H.264, forward
 in your browser at http://127.0.0.1:7896/ with the live picture, the frog box, the mode and the slip meter.
 
 Modes: off (nothing analysed), shadow (default: detects and records the slip, never touches the motor), active
-(detects the slip and asks the machine for its normal STOP deceleration). MARK SLIP on the machine's page works
-in every mode. If this program or the Wi-Fi stops during a trial the motor simply keeps its programmed run.
+(detects the slip and asks the machine for its normal STOP deceleration). The mode can be set on this page or with
+the Off / Shadow / Active buttons on the machine's page (the request comes back with the heartbeat; the next heartbeat
+confirms it). MARK SLIP on the machine's page works in every mode. If this program or the Wi-Fi stops during a trial the motor simply keeps its programmed run.
 
     FroggyDetector                       normal start (opens the browser)
     FroggyDetector --self-test           headless check on a bundled clip and a fake machine; exit 0 = pass
     FroggyDetector --address 10.42.0.1   start with this machine address
     FroggyDetector --no-browser          do not open the browser (the page is still served)
+    FroggyDetector --address 127.0.0.1:7897 --no-search   only that address (froggy-sim's simulated machine)
 """
 from __future__ import annotations
 
@@ -37,7 +39,8 @@ BUNDLE = getattr(sys, "_MEIPASS", HERE)
 sys.path.insert(0, os.path.dirname(HERE))          # froggy_slip.py next to the motor code (source checkout)
 import froggy_slip as fs  # noqa: E402
 
-APP = "froggy-detector %s" % fs.VERSION
+APP_VERSION = "1.2.1"   # this app (1.2.1: Off / Shadow / Active from the machine's page); the detector is fs.VERSION
+APP = "froggy-detector %s" % APP_VERSION
 DEFAULT_PORT = 7896
 CANDIDATES = ["http://10.42.0.1", "http://froggy.local", "http://10.42.0.1:7895", "http://froggy.local:7895"]
 MODES = ("off", "shadow", "active")
@@ -169,6 +172,8 @@ class Core:
         self.uploads = []
         self.heartbeats_ok = 0
         self.decoder_dropped = 0
+        self.remote_seq = None             # the last mode request from the machine's page this app carried out
+        self.search = True                 # False (--no-search): only ever the typed address (froggy-sim, tests)
 
     # ----- lifecycle -----
     def start(self):
@@ -214,6 +219,8 @@ class Core:
 
     # ----- machine: find, then follow its status 5 times a second -----
     def _candidates(self):
+        if not self.search and self.typed:
+            return [self.typed]
         c = []
         for a in [self.typed, self.s.d.get("address")] + CANDIDATES:
             if a and a not in c:
@@ -439,14 +446,19 @@ class Core:
                     base = self.machine or base
         threading.Thread(target=send, daemon=True).start()
 
-    # ----- heartbeat once a second -----
+    # ----- heartbeat once a second; the reply may carry a mode asked for on the machine's page -----
     def _heartbeat_loop(self):
-        while not self.stop_ev.wait(1.0):
+        again = False
+        while again or not self.stop_ev.wait(1.0):
+            again = False
+            if self.stop_ev.is_set():
+                break
             base = self.machine
             if not base:
                 continue
             h = self.health()
             body = {"mode": self.mode, "app": APP, "state": h["state"], "note": h["note"][:160],
+                    "remote_mode": True, "request_seq": self.remote_seq,
                     "video": self.video["state"] == "live", "fps": self.video.get("fps"),
                     "proc_ms": h.get("proc_ms_mean"), "box_source": h.get("box_source"), "trial_id": self.trial_id,
                     "box": [float(v) for v in h["box"]] if fs.valid_box(h.get("box")) else None}
@@ -454,11 +466,23 @@ class Core:
             if last:
                 body.update(disp_px=last[1], thr_px=last[2])
             try:
-                code, _ = http_json(base + "/api/detector/heartbeat", body, timeout=1.5)
+                code, j = http_json(base + "/api/detector/heartbeat", body, timeout=1.5)
                 if code == 200:
                     self.heartbeats_ok += 1
+                    again = self.remote_request((j or {}).get("request"))
             except Exception:
                 pass
+
+    def remote_request(self, req):
+        """A mode asked for on the machine's page (the heartbeat reply). Carried out once per request; True when the
+        mode was set, so the next heartbeat goes out at once and confirms it. An older machine never sends one."""
+        if not isinstance(req, dict) or req.get("mode") not in MODES or not isinstance(req.get("seq"), int) or \
+                isinstance(req.get("seq"), bool) or req["seq"] == self.remote_seq:
+            return False
+        self.set_mode(req["mode"])
+        self.remote_seq = req["seq"]
+        self.log("mode set to %s from the machine's page" % req["mode"])
+        return True
 
     # ----- what the page shows -----
     def health(self):
@@ -466,7 +490,8 @@ class Core:
             det, mode, tid = self.det, self.mode, self.trial_id
         lost = self.last_frame_mono is None or time.monotonic() - self.last_frame_mono > 0.5
         if mode == "off":
-            return {"state": "off", "note": "detection is off", "box": self.box,
+            return {"state": "off", "note": "detection is off (paused): turn it on here or on the machine's page",
+                    "box": self.box,
                     "box_source": "operator" if self.box else None}
         if self.machine is None:
             return {"state": "no machine", "note": "looking for the machine", "box": self.box,
@@ -763,6 +788,7 @@ def self_test(log):
     st.d["mode"] = "active"
     core = Core(st, log=lambda m: log("  app: " + m))
     core.set_address("http://127.0.0.1:%d" % fake.port)
+    core.search = False                      # the fake machine only, never a real one on the network
     srv = make_page_server(core, 0)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     page_port = srv.server_address[1]
@@ -833,7 +859,8 @@ def self_test(log):
     srv.shutdown()
     for ln in lines:
         log(ln)
-    log("SELF-TEST %s (%s, numpy %s, PyAV %s)" % ("PASSED" if ok else "FAILED", APP, numpy.__version__, av.__version__))
+    log("SELF-TEST %s (%s, detector %s, numpy %s, PyAV %s)" % ("PASSED" if ok else "FAILED", APP, fs.VERSION,
+                                                                numpy.__version__, av.__version__))
     return 0 if ok else 1
 
 
@@ -844,6 +871,8 @@ def main(argv=None):
     ap.add_argument("--address", default=None, help="machine address, e.g. 10.42.0.1 or froggy.local")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT, help="local page port (default 7896)")
     ap.add_argument("--no-browser", action="store_true", help="do not open the browser")
+    ap.add_argument("--no-search", action="store_true",
+                    help="only ever use --address, never look for the machine elsewhere (froggy-sim's simulation)")
     ap.add_argument("--log", default=None, help="also write messages to this file")
     ap.add_argument("--settings", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
@@ -875,6 +904,7 @@ def main(argv=None):
     core = Core(s, log)
     if a.address:
         core.set_address(a.address)
+        core.search = not a.no_search
     try:
         srv = make_page_server(core, a.port)
     except OSError:

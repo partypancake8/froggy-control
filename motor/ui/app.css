@@ -436,7 +436,28 @@ body[data-link="down"] .lamp,body[data-link="down"] .rtband{opacity:.45}
 .detmode{display:flex;align-items:center;gap:10px;margin:0 0 8px;padding:5px 10px;border:2px dashed var(--btnline);background:var(--btn);color:var(--btnfg)}
 .detmode[data-mode="shadow"]{border:2px solid var(--selfg);background:var(--sel);color:var(--selfg)}
 .detmode[data-mode="active"]{border:2px solid var(--goline);background:var(--go);color:var(--gofg)}
-.detmodetx{display:flex;flex-direction:column;min-width:0}
+/* 2026-12-06: the Off / Shadow / Active buttons sit in the same box, under the mode line; it stays compact (the Lab
+   view's top row is as tall as this column). A hint (no detector app, waiting for the app) takes the detector line's
+   place under the buttons, at most two lines. */
+.detmode{display:grid;grid-template-columns:30px minmax(0,1fr);column-gap:10px;row-gap:0;align-items:center;padding:3px 10px 5px}
+.detmode>#detmodeic{grid-column:1;grid-row:1 / span 2}
+.detmode>.detmodeh{grid-column:2;grid-row:1;line-height:1.15}
+.detmode>#labdet{grid-column:2;grid-row:2}
+.detmode>#labdet.wrap{grid-column:1 / -1;grid-row:4;margin-top:3px;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;
+  -webkit-box-orient:vertical;font-size:12px;line-height:1.15}
+/* the current mode (what the detector app reports) is filled in the indicator's own colours; a mode asked for and not
+   yet confirmed gets an amber dashed outline; nothing to switch = disabled, dashed */
+.detbtns{grid-column:1 / -1;grid-row:3;display:flex;gap:6px;margin-top:4px}
+.detbtns button{flex:1;display:flex;align-items:center;justify-content:center;gap:7px;min-height:24px;padding:2px 8px;
+  background:var(--btn);color:var(--btnfg);border:1px solid var(--btnline);border-radius:0;font:700 13px/1.1 var(--sans);cursor:pointer}
+.detbtns button::before{content:"";flex:none;box-sizing:border-box;width:12px;height:12px;border-radius:50%;background:var(--field);border:1px solid var(--btnline)}
+.detbtns button[aria-checked="true"]::before{border:2px solid currentColor;padding:2px;background:currentColor;background-clip:content-box}
+.detbtns button[data-det="off"][aria-checked="true"]{border:2px solid var(--btnfg);font-weight:800}
+.detbtns button[data-det="shadow"][aria-checked="true"]{background:var(--sel);color:var(--selfg);border:2px solid var(--selfg);font-weight:800}
+.detbtns button[data-det="active"][aria-checked="true"]{background:var(--go);color:var(--gofg);border:2px solid var(--gofg);font-weight:800}
+.detbtns button[data-pending="1"]{outline:2px dashed var(--amber);outline-offset:-5px}
+.detbtns button:disabled{color:var(--dis-fg);border-style:dashed;cursor:not-allowed}
+.detbtns button:disabled[aria-checked="true"]{color:var(--btnfg)}
 .detmodeh{font:800 calc(var(--fs) * 1.05)/1.2 var(--sans)}
 .detmoded{font:600 13px/1.3 var(--sans);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .detmode[data-mode="off"] .detmoded.amber{color:var(--amber)}

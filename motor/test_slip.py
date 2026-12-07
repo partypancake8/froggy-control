@@ -359,6 +359,107 @@ def test_detector_requests_are_checked(srv):
     assert _post(s.base + "/api/stop")["ok"]
 
 
+def test_page_mode_request_reaches_a_running_app(srv, _trials_in_tmp):
+    """2026-12-06: Off / Shadow / Active on the page. POST /api/detector/mode stores the request, the app's heartbeat
+    reply carries it, the app switches and its next heartbeat confirms it (status shows the app's mode, the request is
+    gone). Refused when no app is connected. Changing the mode during a trial never moves the motor."""
+    s = srv
+    r = _post(s.base + "/api/detector/mode", {"mode": "active"})
+    assert not r["ok"] and "not running" in r["error"]                 # no detector app: nothing to switch
+    assert not _post(s.base + "/api/detector/mode", {"mode": "turbo"})["ok"]
+    core = app.Core(app.Settings(None), log=lambda m: None)
+    core.set_address(s.base)
+    core.search = False                                                  # this server only, never a real machine
+    assert core._candidates() == [s.base]
+    core.start()
+    try:
+        s.wait(lambda st: st["detector"].get("connected") and st["detector"].get("remote"), what="app connected")
+        assert s.st()["detector"]["mode"] == "shadow" and s.st()["detector"]["request"] is None
+        for want in ("active", "off", "shadow"):
+            t0 = time.time()
+            r = _post(s.base + "/api/detector/mode", {"mode": want})
+            assert r["ok"] and r["request"]["mode"] == want, r
+            s.wait(lambda st: st["detector"].get("mode") == want and st["detector"].get("request") is None,
+                   timeout=5, what="app confirms %s" % want)
+            assert core.mode == want and time.time() - t0 < 3.0
+        # during a running trial: the mode follows, the motor does not
+        tid = s.start_lab()
+        s.wait(lambda st: st["phase"] == "hold", what="hold")
+        for want in ("active", "off", "shadow"):
+            assert _post(s.base + "/api/detector/mode", {"mode": want})["ok"]
+            s.wait(lambda st: st["detector"].get("mode") == want, timeout=5, what=want)
+            st = s.st()
+            assert st["phase"] == "hold" and abs(st["rpm_cmd"] - 120) < 1 and st["trial_id"] == tid
+        assert [m for _, m in core.trial_modes][-3:] == ["active", "off", "shadow"]
+        assert _post(s.base + "/api/stop")["ok"]
+    finally:
+        core.stop()
+
+
+def test_mode_request_old_and_new_app_and_server_mix(srv):
+    """An old app (no remote_mode in its heartbeat) keeps working with the new server: the page's request is refused
+    with a reason and its mode stays the truth. A new app with an old server (no request in the reply) never changes
+    its mode. A request is carried out once, and a request nobody confirms runs out."""
+    s = srv
+    assert s.beat("shadow")["ok"]                                        # the old app's heartbeat
+    st = s.st()["detector"]
+    assert st["connected"] and st["remote"] is False and st["mode"] == "shadow"
+    r = _post(s.base + "/api/detector/mode", {"mode": "active"})
+    assert not r["ok"] and "too old" in r["error"]
+    assert s.st()["detector"]["mode"] == "shadow" and s.st()["detector"]["request"] is None
+    core = app.Core(app.Settings(None), log=lambda m: None)              # the new app against an old reply
+    assert core.remote_request(None) is False and core.remote_request({}) is False
+    assert core.remote_request({"mode": "turbo", "seq": 5}) is False and core.remote_request({"mode": "off", "seq": True}) is False
+    assert core.mode == "shadow"
+    assert core.remote_request({"mode": "off", "seq": 7}) is True and core.mode == "off"
+    core.set_mode("active")                                              # changed in the app's own page afterwards
+    assert core.remote_request({"mode": "off", "seq": 7}) is False and core.mode == "active"   # not carried out twice
+    now = [50.0]
+    link = fm.DetectorLink(clock=lambda: now[0])
+    link.beat({"mode": "off", "remote_mode": True})
+    req = link.request("active")
+    assert link.beat({"mode": "off", "remote_mode": True}) == req      # until confirmed, every reply carries it
+    assert link.snapshot()["request"]["mode"] == "active"
+    assert link.beat({"mode": "active", "remote_mode": True, "request_seq": req["seq"]}) is None
+    assert link.snapshot()["request"] is None and link.snapshot()["mode"] == "active"
+    req2 = link.request("shadow")
+    assert req2["seq"] > req["seq"]
+    now[0] += 2.0
+    link.beat({"mode": "active", "remote_mode": True})
+    now[0] += fm.DetectorLink.REQUEST_S
+    link.beat({"mode": "active", "remote_mode": True})
+    assert link.snapshot()["request"] is None                           # nobody confirmed it: it ran out
+    json.dumps(link.snapshot())
+
+
+def test_mode_request_needs_the_pin_like_start_and_never_a_start_token(_trials_in_tmp):
+    """With a control PIN, the page's mode buttons need it (as START does) but never a start token, also on a
+    --locked server (it can only stop the drum); heartbeats stay open."""
+    cfg = fm.load_config("/nonexistent.toml")
+    ctl = fm.Controller(cfg, fm.FakePi(cfg), out=lambda *a: None)
+    ctl.locked = True
+    srv = fm.make_server(ctl, "127.0.0.1", 0, True, log=lambda *a: None, pin_gate=fm.PinGate("8642"))
+    base = "http://127.0.0.1:%d" % srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        assert _post(base + "/api/detector/heartbeat", {"mode": "shadow", "remote_mode": True})["ok"]
+        r = _post(base + "/api/detector/mode", {"mode": "off"})
+        assert not r["ok"] and r.get("pin_required")
+        req = urllib.request.Request(base + "/api/pin", data=json.dumps({"pin": "8642"}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as rr:
+            cookie = rr.headers.get("Set-Cookie").split(";")[0]
+        for want in ("off", "active", "shadow"):
+            req = urllib.request.Request(base + "/api/detector/mode", data=json.dumps({"mode": want}).encode(),
+                                         headers={"Content-Type": "application/json", "Cookie": cookie})
+            with urllib.request.urlopen(req, timeout=5) as rr:
+                j = json.loads(rr.read())
+            assert j["ok"] and j["request"]["mode"] == want
+    finally:
+        srv.shutdown()
+        ctl.shutdown()
+
+
 def test_trace_upload_after_the_trial(srv, _trials_in_tmp, monkeypatch):
     s = srv
     tid = s.start_lab()
@@ -433,6 +534,7 @@ def test_app_end_to_end_active_mode(clips, _trials_in_tmp, monkeypatch, tmp_path
     pbase = "http://127.0.0.1:%d" % page.server_address[1]
     try:
         core.set_address(s.base)
+        core.search = False                     # this server only, never a real machine
         core.start()
         _wait(lambda: core.machine == s.base and core.video["state"] in ("connecting", "live", "lost")
               and s.st()["detector"]["connected"], what="app found the machine")
