@@ -1296,7 +1296,7 @@ def test_slip_detection_mode_indicator(browser, site, api):
 
         looks = {"off": shows("off")}
         assert p.text("#hdrdet") == "Detector: auto slip OFF, no detector app"
-        assert p.text("#labdet") == "No detector app on a laptop: start FroggyDetector (froggy-sim starts it)."
+        assert p.text("#labdet") == "No detector app on a laptop: froggy-sim starts it."
         b, s = _box(page, "#detmode"), _box(page, "#labstart")
         assert 0 <= s["t"] - b["b"] <= 12 and b["l"] <= s["l"] + 1                     # right above START
         assert b["b"] - b["t"] >= 40                                                       # large
@@ -1529,9 +1529,9 @@ def test_detection_mode_buttons_switch_the_running_detector_app(browser, site, a
     try:
         wait_for(lambda: not get_json(api + "/api/status")["detector"].get("connected"), timeout=8, what="no app yet")
         _open(p, site, "/index.html?view=lab")
-        page.wait_for_function("document.getElementById('labdet').textContent.indexOf('No detector app on a laptop: start FroggyDetector') === 0",
+        page.wait_for_function("document.getElementById('labdet').textContent.indexOf('No detector app on a laptop: froggy-sim starts it.') === 0",
                                timeout=8000)
-        assert "froggy-sim starts it" in p.text("#labdet")
+        assert page.evaluate("document.getElementById('labdet').scrollWidth <= document.getElementById('labdet').clientWidth")
         assert p.text("#detmodetxt") == DET_TXT["off"]
         assert checked() == "off:true:true shadow:false:true active:false:true", checked()
         settings = tmp_path / "detector-settings.json"
@@ -1563,7 +1563,7 @@ def test_detection_mode_buttons_switch_the_running_detector_app(browser, site, a
         proc.terminate()
         proc.wait(10)
         proc = None
-        page.wait_for_function("document.getElementById('labdet').textContent.indexOf('No detector app on a laptop: start FroggyDetector') === 0",
+        page.wait_for_function("document.getElementById('labdet').textContent.indexOf('No detector app on a laptop: froggy-sim starts it.') === 0",
                                timeout=8000)
         assert checked() == "off:true:true shadow:false:true active:false:true", checked()
         # a request the app has not confirmed yet: outlined, and said in words; an old app: disabled with the reason
@@ -1575,7 +1575,7 @@ def test_detection_mode_buttons_switch_the_running_detector_app(browser, site, a
         assert _det_btn(page, "active", "getAttribute('data-pending')") == "1"
         assert checked() == "off:false:false shadow:true:false active:false:false", checked()
         det["detector"] = dict(det["detector"], remote=False, request=None)
-        page.wait_for_function("document.getElementById('labdet').textContent.indexOf('too old to switch') >= 0", timeout=5000)
+        page.wait_for_function("document.getElementById('labdet').textContent.indexOf('Old detector app: switch the mode in the app.') === 0", timeout=5000)
         assert checked() == "off:false:true shadow:true:true active:false:true", checked()
     finally:
         if proc is not None:

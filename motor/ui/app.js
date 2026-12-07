@@ -1487,9 +1487,9 @@
     var req = live && live.request;
     if (detAsk.err && Date.now() - detAsk.errT < 8000) return { t: detAsk.err, cls: 'amber' };
     if (!live && (d.connected || (s.trial_id && d.lost_in_trial))) return null;      // a stale or lost app: said above
-    if (!live) return { t: 'No detector app on a laptop: start FroggyDetector (froggy-sim starts it).', cls: '' };
-    if (!live.remote) return { t: 'This detector app is too old to switch from here: change the mode in the app.', cls: 'amber' };
-    if (req && req.mode !== m) return { t: 'Requested ' + req.mode.toUpperCase() + ', waiting for the detector app to confirm' + (req.age_s >= 3 ? ' (' + fmt(req.age_s, 0) + ' s)' : '') + '.', cls: 'amber' };
+    if (!live) return { t: isDry() ? 'No detector app on a laptop: froggy-sim starts it.' : 'No detector app on a laptop: start FroggyDetector.', cls: '' };
+    if (!live.remote) return { t: 'Old detector app: switch the mode in the app.', cls: 'amber' };
+    if (req && req.mode !== m) return { t: 'Requested ' + req.mode.toUpperCase() + ', waiting for the detector app' + (req.age_s >= 3 ? ' (' + fmt(req.age_s, 0) + ' s)' : ''), cls: 'amber' };
     return null;
   }
   function renderDetButtons(live, m) {
