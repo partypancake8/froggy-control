@@ -1502,6 +1502,12 @@
       .replace(/\bOBJECT\b/g, 'FROG').replace(/\bObject\b/g, 'Frog').replace(/\bobject\b/g, 'frog');
   }
   var lastDemo = null;
+  // the big state line stays one line: a long one ("Frog gone at 176 rpm, stopped") steps its font down to fit
+  function fitLine(e) {
+    e.style.fontSize = '';
+    for (var i = 0; i < 10 && e.clientWidth > 0 && e.scrollWidth > e.clientWidth; i++)
+      e.style.fontSize = (parseFloat(getComputedStyle(e).fontSize) * 0.92) + 'px';
+  }
   function demoOn(s) { var d = detLive(s); return !!(d && d.kind === 'presence' && d.demo === true); }
   // Sawyer 2026-12-07 "just remove auto and manual for now": the page offers Off and Demo only. Auto / Manual set
   // from elsewhere (the app's API) are still shown truthfully in the state line.
@@ -1555,11 +1561,11 @@
     el.labDet.textContent = t; el.labDet.className = 'detmoded' + (cls ? ' ' + cls : '') + (h ? ' wrap' : ''); el.labDet.title = t;
     var kind = live && live.kind === 'presence' ? 'presence' : 'slip';
     var head = demo ? demoHead(s) : null, ht = head ? head.t : (m === 'off' ? M.t : M.t.replace('DETECTOR', WATCH_WORD[kind]));
-    if (el.detModeTxt.textContent !== ht) el.detModeTxt.textContent = ht;
+    if (el.detModeTxt.textContent !== ht) { el.detModeTxt.textContent = ht; fitLine(el.detModeTxt); }
     el.detMode.setAttribute('data-mode', demo ? 'demo' : m);
     el.detMode.setAttribute('data-obj', head ? head.obj : '');
     if (el.detModeM) {                                      // the Motor view's copy: the same state line, same colours
-      if (el.detModeTxtM.textContent !== ht) el.detModeTxtM.textContent = ht;
+      if (el.detModeTxtM.textContent !== ht) { el.detModeTxtM.textContent = ht; fitLine(el.detModeTxtM); }
       el.detModeTxtM.title = ht;
       el.detModeM.setAttribute('data-mode', demo ? 'demo' : m);
       el.detModeM.setAttribute('data-obj', head ? head.obj : '');

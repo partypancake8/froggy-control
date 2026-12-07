@@ -463,7 +463,7 @@ body[data-link="down"] .lamp,body[data-link="down"] .rtband{opacity:.45}
 .detbtns .lockbtn::before{display:none}
 .detbtns .demobtn[aria-checked="true"]{background:var(--go);color:var(--gofg);border:2px solid var(--gofg);font-weight:800}
 .detmode[data-mode="demo"] .detmodeh{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.detmode[data-mode="demo"][data-obj="gone"] .detmodeh{font-size:calc(var(--fs) * 0.95)}
+.detmode[data-mode="demo"][data-obj="gone"] .detmodeh{font-size:calc(var(--fs) * 0.8);letter-spacing:-0.2px}
 .detmode[data-mode="demo"]{border:2px solid var(--goline);background:var(--go);color:var(--gofg)}
 .detmode[data-mode="demo"][data-obj="gone"]{border-color:var(--goline);background:var(--stop);color:var(--stopfg)}
 .detbtns button[data-pending="1"]{outline:2px dashed var(--amber);outline-offset:-5px}
