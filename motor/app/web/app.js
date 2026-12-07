@@ -4,10 +4,14 @@
   'use strict';
   var $ = function (id) { return document.getElementById(id); };
   var S = null, polling = true, camOn = false, camRetry = null, drag = null;
+  // Status only: the mode and the detector are chosen on the motor control page (the app follows it). The words a
+  // person reads are Off, Auto (stops the drum) and Manual (shows and records; the operator stops the drum).
+  var WORD = { off: 'OFF', active: 'AUTO', shadow: 'MANUAL' };
   var HINT = {
-    off: 'Off: nothing is analysed. Use MARK SLIP on the motor page.',
-    shadow: 'Shadow: detects and records the slip. The motor is never stopped by this program.',
-    active: 'Active: when the slip is detected the machine starts its normal STOP deceleration. MARK SLIP still works.'
+    off: 'Off: not watching. Set on the motor control page.',
+    shadow: 'Manual: shows and records the slip; the operator stops the drum. Set on the motor control page.',
+    active: 'Auto: stops the drum when it sees the slip. Set on the motor control page.',
+    demo: 'Demo: stops the drum when the object on the top face is gone. Set on the motor control page.'
   };
   function fmt(v, d) { return v == null || !isFinite(v) ? '--' : Number(v).toFixed(d); }
   function msg(t) { $('msg').textContent = t || ''; }
@@ -23,11 +27,6 @@
     } catch (e) { msg('The detector program is not answering. Start it again (double-click Froggy Detector).'); return { ok: false }; }
   }
 
-  // ---------- mode ----------
-  $('modeseg').addEventListener('click', function (e) {
-    var b = e.target.closest('button'); if (!b) return;
-    post('/api/mode', { mode: b.dataset.mode });
-  });
 
   // ---------- frog box: drag to draw, drag inside to move, corner to resize ----------
   var layer = $('boxlayer'), opbox = $('opbox');
@@ -138,9 +137,18 @@
     }
     $('nomachine').hidden = m.state === 'found' || m.state === 'searching';
     $('tried').textContent = m.tried && m.tried.length ? 'Tried: ' + m.tried.join(', ') : '';
-    $('modeseg').querySelectorAll('button').forEach(function (b) { b.setAttribute('aria-checked', String(b.dataset.mode === s.mode)); });
-    $('modehint').textContent = HINT[s.mode] || '';
+    var pres = s.kind === 'presence';
+    $('modestate').textContent = pres ? (s.mode === 'off' ? 'DEMO, OFF' : 'DEMO') : (WORD[s.mode] || 'OFF');
+    $('modestate').setAttribute('data-obj', s.mode === 'off' ? 'none' : 'present');
+    $('modehint').textContent = HINT[pres ? 'demo' : s.mode] || '';
     renderCamera(s);
+    $('presbox').hidden = !pres;
+    if (pres) {
+      var dst = (s.detector || {}).state, obj = dst === 'present' ? 'present' : dst === 'gone' ? 'gone' : 'none';
+      $('objstate').setAttribute('data-obj', obj);
+      $('objstate').textContent = s.mode === 'off' ? 'OFF' : obj === 'present' ? 'PRESENT' : obj === 'gone' ? 'GONE' : 'NO OBJECT';
+      $('objnote').textContent = (s.detector || {}).note || '';
+    }
 
     // boxes: yours (solid) always wins; the automatic one (dashed) only shows when you drew none
     var d = s.detector || {}, fired = !!s.fired;
@@ -149,8 +157,15 @@
       opbox.classList.toggle('fired', fired && !!s.op_box);
     }
     var ab = $('autobox'), showAuto = !s.op_box && d.box && d.box_source === 'auto';
+    if (pres) {
+      opbox.hidden = true;
+      showAuto = !!d.box && s.mode !== 'off';
+      fired = d.state === 'gone';
+      ab.querySelector('.tag').textContent = fired ? 'GONE' : d.state === 'present' ? 'object, present' : 'object seen, hold still';
+    } else ab.querySelector('.tag').textContent = 'automatic';
     ab.hidden = !showAuto; if (showAuto) place(ab, d.box);
     ab.classList.toggle('fired', fired && showAuto);
+    ab.classList.toggle('present', pres && d.state === 'present');
     layer.classList.toggle('locked', locked());
     $('autobtn').disabled = locked() || !s.op_box;
     $('boxhint').textContent = locked() ? 'The frog box is locked while a trial runs.' : (s.op_box ?
@@ -177,10 +192,11 @@
       bn.classList.toggle('shadow', sl.mode !== 'active' || rep.acted === false);
       if (!sl.sent) txt = sl.error ? 'Could not tell the machine: ' + sl.error + '. Use STOP or MARK SLIP on the motor page.' : 'Telling the machine...';
       else if (rep.error) txt = 'The machine did not take it: ' + rep.error;
-      else if (sl.mode === 'active' && rep.acted) txt = 'Active mode: the machine is decelerating. Slip at ' + fmt(rep.rpm, 0) + ' rpm, ' + fmt(rep.g, 2) + ' g, ' + fmt(rep.t_s, 2) + ' s into the trial (frame ' + sl.fire_frame + ').';
-      else if (sl.mode === 'active') txt = 'Active mode, but the motor was not stopped (the run was ' + (rep.phase || 'not accelerating or holding') + '). Slip at ' + fmt(rep.rpm, 0) + ' rpm.';
-      else txt = 'Shadow mode: recorded only, the motor was not stopped. Slip at ' + fmt(rep.rpm, 0) + ' rpm, ' + fmt(rep.g, 2) + ' g, ' + fmt(rep.t_s, 2) + ' s into the trial.';
-      $('sliptitle').textContent = 'SLIP DETECTED (auto): frog ' + (sl.reason || 'moved');
+      else if (sl.mode === 'active' && rep.acted) txt = 'Auto: the machine is decelerating. Slip at ' + fmt(rep.rpm, 0) + ' rpm, ' + fmt(rep.g, 2) + ' g, ' + fmt(rep.t_s, 2) + ' s into the trial (frame ' + sl.fire_frame + ').';
+      else if (sl.mode === 'active') txt = 'Auto, but the motor was not stopped (the run was ' + (rep.phase || 'not accelerating or holding') + '). Slip at ' + fmt(rep.rpm, 0) + ' rpm.';
+      else txt = 'Manual: recorded only, the motor was not stopped. Slip at ' + fmt(rep.rpm, 0) + ' rpm, ' + fmt(rep.g, 2) + ' g, ' + fmt(rep.t_s, 2) + ' s into the trial.';
+      if (sl.detector === 'presence') txt = txt.replace(/Slip at/g, 'Gone at');
+      $('sliptitle').textContent = sl.detector === 'presence' ? 'OBJECT GONE (auto)' : 'SLIP DETECTED (auto): frog ' + (sl.reason || 'moved');
       $('sliptxt').textContent = txt;
     }
 

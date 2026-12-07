@@ -75,3 +75,8 @@ button,input{font:inherit;color:var(--fg)}
 .msgbox{margin:0 14px 14px;padding:6px 9px;border:1px solid var(--line);min-height:32px}
 .msgbox:empty{display:none}
 @media(max-width:860px){.panel{grid-template-columns:1fr}.reads{grid-template-columns:repeat(2,1fr)}}
+.radios.two{grid-template-columns:repeat(2,1fr)}
+.objstate{margin:10px 0 4px;padding:8px 10px;font-size:28px;font-weight:800;letter-spacing:.03em;text-align:center;border:2px dashed var(--btnline)}
+.objstate[data-obj="present"]{border:2px solid var(--ok);color:var(--ok)}
+.objstate[data-obj="gone"]{border:2px solid var(--bad);background:var(--alarmbg);color:var(--alarmfg)}
+.fbox.auto.present{border:3px solid var(--ok)}

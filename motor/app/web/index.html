@@ -58,14 +58,14 @@
   </section>
 
   <div class="colside">
-    <section class="grp" aria-label="Mode">
-      <h2 class="cap">Mode</h2>
-      <div class="radios three" role="radiogroup" aria-label="Detector mode" id="modeseg">
-        <button type="button" role="radio" data-mode="off" aria-checked="false">Off</button>
-        <button type="button" role="radio" data-mode="shadow" aria-checked="true">Shadow</button>
-        <button type="button" role="radio" data-mode="active" aria-checked="false">Active</button>
+    <section class="grp" aria-label="Detector">
+      <h2 class="cap">Detector</h2>
+      <p class="objstate" id="modestate" role="status" aria-live="polite" data-obj="none">OFF</p>
+      <p class="hint" id="modehint">Set on the motor control page: Off, Auto, Manual or Demo. This page only shows what the detector sees.</p>
+      <div id="presbox" hidden>
+        <p class="objstate" id="objstate" role="status" aria-live="polite" data-obj="none">NO OBJECT</p>
+        <p class="hint" id="objnote">Put the object on the top face with the drum stopped.</p>
       </div>
-      <p class="hint" id="modehint">Shadow: detects and records the slip. The motor is never stopped by this program.</p>
     </section>
 
     <section class="grp" aria-label="Slip meter">

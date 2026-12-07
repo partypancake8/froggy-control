@@ -6,10 +6,11 @@ then http://froggy.local, then the last address that worked, or one you type), r
 machine's camera hub (/stream.h264 on port 7885: the camera's own H.264, forwarded untouched), and opens a page
 in your browser at http://127.0.0.1:7896/ with the live picture, the frog box, the mode and the slip meter.
 
-Modes: off (nothing analysed), shadow (default: detects and records the slip, never touches the motor), active
-(detects the slip and asks the machine for its normal STOP deceleration). The mode can be set on this page or with
-the Off / Shadow / Active buttons on the machine's page (the request comes back with the heartbeat; the next heartbeat
-confirms it). MARK SLIP on the machine's page works in every mode. If this program or the Wi-Fi stops during a trial the motor simply keeps its programmed run.
+Modes, as a person reads them: Off (nothing analysed), Manual (wire value "shadow", the default: detects and records
+the slip, never touches the motor), Auto (wire value "active": detects the slip and asks the machine for its normal
+STOP deceleration). Demo (detector "presence", always Auto) watches an object on the top face and stops the drum when
+it is gone. All of them are chosen on the machine's control page only (the request comes back with the heartbeat;
+the next heartbeat confirms it); this program's own page only shows what it sees. MARK SLIP on the machine's page works in every mode. If this program or the Wi-Fi stops during a trial the motor simply keeps its programmed run.
 
     FroggyDetector                       normal start (opens the browser)
     FroggyDetector --self-test           headless check on a bundled clip and a fake machine; exit 0 = pass
@@ -38,12 +39,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BUNDLE = getattr(sys, "_MEIPASS", HERE)
 sys.path.insert(0, os.path.dirname(HERE))          # froggy_slip.py next to the motor code (source checkout)
 import froggy_slip as fs  # noqa: E402
+import froggy_presence as fp  # noqa: E402
 
-APP_VERSION = "1.2.1"   # this app (1.2.1: Off / Shadow / Active from the machine's page); the detector is fs.VERSION
+APP_VERSION = "1.3.0"   # this app (1.3.0: the Presence detector next to Slip); the detectors are fs.VERSION, fp.VERSION
+MODE_WORDS = {"off": "Off", "active": "Auto", "shadow": "Manual"}     # what a person reads; the wire keeps the values
 APP = "froggy-detector %s" % APP_VERSION
 DEFAULT_PORT = 7896
 CANDIDATES = ["http://10.42.0.1", "http://froggy.local", "http://10.42.0.1:7895", "http://froggy.local:7895"]
 MODES = ("off", "shadow", "active")
+KINDS = ("slip", "presence")     # slip: the frog slip detector (froggy_slip); presence: any object (froggy_presence)
 _no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # a laptop proxy must not eat local traffic
 
 
@@ -78,7 +82,7 @@ class Settings:
 
     def __init__(self, path=None):
         self.path = path
-        self.d = {"address": None, "mode": "shadow", "box": None, "detector": {}}
+        self.d = {"address": None, "mode": "shadow", "box": None, "detector": {}, "kind": "slip", "presence": {}}
         if path:
             try:
                 with open(path) as f:
@@ -89,6 +93,12 @@ class Settings:
                 pass
         if self.d.get("mode") not in MODES:
             self.d["mode"] = "shadow"
+        if self.d.get("kind") not in KINDS:
+            self.d["kind"] = "slip"
+        try:
+            fp.merge_params(self.d.get("presence") or {})
+        except (KeyError, ValueError, TypeError):
+            self.d["presence"] = {}
         if self.d.get("box") is not None and not fs.valid_box(self.d["box"]):
             self.d["box"] = None
         try:
@@ -150,6 +160,10 @@ class Core:
         self.mode = settings.d["mode"]
         self.box = settings.d["box"]
         self.params = fs.merge_params(settings.d.get("detector") or {})
+        self.kind = settings.d.get("kind", "slip")
+        self.pparams = fp.merge_params(settings.d.get("presence") or {})
+        self.pres = None                   # the Presence detector: runs all the time in presence (not only in trials)
+        self.trial_kind = None
         self.typed = None
         self.machine = None                # base URL of the motor program once found
         self.machine_state = "searching"
@@ -197,6 +211,40 @@ class Core:
                     self.det = fs.SlipDetector(self.params, self.box)
         self.s.d["mode"] = mode
         self.s.save()
+
+    def set_kind(self, kind):
+        """Slip (the frog slip detector) or presence (any object on the top face)."""
+        if kind not in KINDS:
+            raise ValueError("detector must be slip or presence")
+        with self.lock:
+            self.kind = kind
+            if self.trial_id:
+                self.trial_modes.append([round(time.time(), 3), "detector " + kind])
+                if kind == "slip" and self.det is None and self.mode != "off":
+                    self.det = fs.SlipDetector(self.params, self.box)
+        self.s.d["kind"] = kind
+        self.s.save()
+
+    def lock_on(self):
+        """Presence: Lock on the object now (also re-arms after GONE). The drum must be stopped."""
+        if self.kind != "presence":
+            raise RuntimeError("Lock on is for the Presence detector: pick Presence first")
+        if self._turning():
+            raise RuntimeError("Lock on needs the drum stopped")
+        with self.lock:
+            if self.pres is None:
+                self.pres = fp.PresenceDetector(self.pparams)
+            self.pres.lock_now()
+
+    def _turning(self):
+        """The machine says the drum is turning (commanded speed), or None when that is not known."""
+        st = self.status
+        if not st or self.machine is None:
+            return None
+        try:
+            return float(st.get("rpm_cmd") or 0.0) > 0.5 or abs(float(st.get("rpm_encoder") or 0.0)) > 2.0
+        except (TypeError, ValueError):
+            return None
 
     def set_box(self, box):
         if box is not None and not fs.valid_box(box):
@@ -288,10 +336,13 @@ class Core:
         with self.lock:
             self.trial_id, self.trial_start, self.trial_name = tid, None, None
             self.trial_modes = [[round(time.time(), 3), self.mode]]
-            self.det = fs.SlipDetector(self.params, self.box) if self.mode != "off" else None
+            self.trial_kind = self.kind
+            self.det = fs.SlipDetector(self.params, self.box) if self.mode != "off" and self.kind == "slip" else None
+            if self.pres is not None:
+                self.pres.new_trial()
             self.slip = None
             self.hist = []
-        self.log("trial %s started (mode %s)" % (tid, self.mode))
+        self.log("trial %s started (%s)" % (tid, "Demo" if self.kind == "presence" else MODE_WORDS.get(self.mode, self.mode)))
 
         def meta():
             try:
@@ -307,9 +358,12 @@ class Core:
     def _end_trial(self):
         with self.lock:
             tid, det, start, modes, slip = self.trial_id, self.det, self.trial_start, self.trial_modes, self.slip
+            pres = self.pres if (self.trial_kind == "presence" or self.kind == "presence") else None
             self.trial_id, self.det = None, None
         self.log("trial %s ended" % tid)
-        if det is None:
+        if pres is not None and (det is None or pres.trace):
+            summ = pres.summary(t_offset=start or 0.0)
+        elif det is None:
             summ = {"version": fs.VERSION, "fired": None, "note": "detector off for this trial"}
         else:
             summ = det.summary(t_offset=start or 0.0)
@@ -378,7 +432,7 @@ class Core:
 
     def consume(self, packets):
         """Decode and analyse framed pictures (live stream, or the self-test). Returns when the stream ends."""
-        dec = fs.H264Decoder(self.params["gap_s"])
+        dec = fs.H264Decoder(self.params["gap_s"], chroma=True)     # colour too: Presence and the page picture
         for payload, epoch, seq, flags in packets:
             if self.stop_ev.is_set():
                 return
@@ -386,11 +440,12 @@ class Core:
                 if self.last_frame_mono and time.monotonic() - self.last_frame_mono > 1.0:
                     self.video["state"] = "lost"
                 continue
-            for grey, t, s in dec.decode(payload, epoch, seq, bool(flags & fs.FRG_KEY)):
-                self._on_frame(grey, t, s, dec)
+            pics = dec.decode(payload, epoch, seq, bool(flags & fs.FRG_KEY))
+            for i, (grey, t, s) in enumerate(pics):
+                self._on_frame(grey, t, s, dec, dec.chroma_out[i] if i < len(dec.chroma_out) else None)
             self.decoder_dropped = dec.dropped
 
-    def _on_frame(self, grey, t, seq, dec):
+    def _on_frame(self, grey, t, seq, dec, uv=None):
         now = time.monotonic()
         self.last_frame_mono = now
         self.frame_times.append(now)
@@ -398,8 +453,20 @@ class Core:
             self.frame_times.pop(0)
         self.video.update(state="live", fps=round(len(self.frame_times) / 2.0, 1), error="")
         with self.lock:
-            det, mode, tid = self.det, self.mode, self.trial_id
-        if det is not None and mode != "off" and tid:
+            det, mode, tid, kind = self.det, self.mode, self.trial_id, self.kind
+            if kind == "presence" and mode != "off" and self.pres is None:
+                self.pres = fp.PresenceDetector(self.pparams)
+            pres = self.pres
+        if kind == "presence" and mode != "off" and pres is not None:
+            fr = fs.prepare(grey, self.pparams["scale"], self.pparams["rotate"])
+            cuv = fp.prepare_uv(uv[0], uv[1], fr.shape, self.pparams["rotate"]) if uv is not None else None
+            r = pres.process(fr, t, seq, self._turning(), cuv)
+            if r.get("fire"):
+                if tid:
+                    self._report_slip(tid, pres, mode)
+                else:
+                    self.log("OBJECT GONE (%s), no trial running: nothing sent to the machine" % MODE_WORDS.get(mode, mode))
+        elif det is not None and mode != "off" and tid and kind == "slip":
             r = det.process(fs.prepare(grey, self.params["scale"], self.params["rotate"]), t, seq)
             if not r.get("skipped"):
                 with self.lock:
@@ -411,21 +478,27 @@ class Core:
             if r.get("fire"):
                 self._report_slip(tid, det, mode)
         with self.pcond:
-            self.preview = (grey, seq)
+            self.preview = (grey, seq, uv)
             self.preview_seq += 1
             self.pcond.notify_all()
 
     def _report_slip(self, tid, det, mode):
         f = det.fired
         k = det.k()
+        kind = getattr(det, "KIND", "slip")
+        # the same report as a slip (the machine stops the drum the same way in Auto); "detector" tells a presence
+        # GONE apart in the trial record (an older machine ignores the field and records it as an auto slip)
         body = {"source": "auto", "mode": mode, "trial_id": tid, "onset_epoch": f["onset_t"], "fire_epoch": f["fire_t"],
                 "onset_frame": f["onset_seq"], "fire_frame": f["fire_seq"], "disp_px": f["disp_px"],
-                "thr_px": f["thr_px"], "score": f["score"], "reason": f["reason"]}
+                "thr_px": f["thr_px"], "score": f["score"], "reason": f["reason"], "detector": kind}
         rec = {"mode": mode, "reason": f["reason"], "fire_frame": f["fire_seq"], "sent": False, "reply": None,
-               "error": "", "t_detect_mono": time.monotonic(), "round_trip_ms": None, "k": k}
+               "error": "", "t_detect_mono": time.monotonic(), "round_trip_ms": None, "k": k, "detector": kind}
         with self.lock:
             self.slip = rec
-        self.log("SLIP DETECTED (%s): frog %s, frame %s" % (mode, f["reason"], f["fire_seq"]))
+        if kind == "presence":
+            self.log("OBJECT GONE (%s): frame %s, sent to the machine as an auto stop report" % (MODE_WORDS.get(mode, mode), f["fire_seq"]))
+        else:
+            self.log("SLIP DETECTED (%s): frog %s, frame %s" % (MODE_WORDS.get(mode, mode), f["reason"], f["fire_seq"]))
 
         def send():
             base = self.machine
@@ -458,7 +531,7 @@ class Core:
                 continue
             h = self.health()
             body = {"mode": self.mode, "app": APP, "state": h["state"], "note": h["note"][:160],
-                    "remote_mode": True, "request_seq": self.remote_seq,
+                    "remote_mode": True, "request_seq": self.remote_seq, "kind": self.kind, "remote_kind": True,
                     "video": self.video["state"] == "live", "fps": self.video.get("fps"),
                     "proc_ms": h.get("proc_ms_mean"), "box_source": h.get("box_source"), "trial_id": self.trial_id,
                     "box": [float(v) for v in h["box"]] if fs.valid_box(h.get("box")) else None}
@@ -480,8 +553,17 @@ class Core:
                 isinstance(req.get("seq"), bool) or req["seq"] == self.remote_seq:
             return False
         self.set_mode(req["mode"])
+        if req.get("kind") in KINDS and req["kind"] != self.kind:
+            self.set_kind(req["kind"])
+            self.log("%s from the machine's page" % ("Demo on" if req["kind"] == "presence" else "Demo off, slip detector"))
+        if req.get("lock") is True:
+            try:
+                self.lock_on()
+                self.log("Lock on from the machine's page")
+            except RuntimeError as e:
+                self.log("Lock on from the machine's page refused: %s" % e)
         self.remote_seq = req["seq"]
-        self.log("mode set to %s from the machine's page" % req["mode"])
+        self.log("mode set to %s from the machine's page" % MODE_WORDS.get(req["mode"], req["mode"]))
         return True
 
     # ----- what the page shows -----
@@ -499,6 +581,11 @@ class Core:
         if lost:
             return {"state": "lost video", "note": "detector lost video: " + (self.video.get("error") or "no camera picture"),
                     "box": self.box, "box_source": "operator" if self.box else None}
+        if self.kind == "presence":
+            if self.pres is None:
+                return {"state": "no object", "note": "starting the Presence detector", "box": None,
+                        "box_source": "presence"}
+            return self.pres.health()
         if not tid or det is None:
             return {"state": "ready", "note": "ready: starts with the next trial", "box": self.box,
                     "box_source": "operator" if self.box else None}
@@ -513,7 +600,12 @@ class Core:
             slip = None if self.slip is None else {k: v for k, v in self.slip.items() if k not in ("k",)}
             det = self.det
         tl = st.get("trial_lab") or {}
-        return {"app": APP, "mode": self.mode, "op_box": self.box,
+        pres = self.pres
+        return {"app": APP, "mode": self.mode, "kind": self.kind, "op_box": self.box,
+                "presence": None if pres is None else {
+                    "state": pres.state, "note": pres.note, "score": pres.score, "turning": pres.turning,
+                    "fired": None if pres.fired is None else dict(pres.fired), "box": pres.box_norm(),
+                    "auto_lock": pres.p["auto_lock"]},
                 "machine": {"state": self.machine_state, "url": self.machine, "tried": self.tried,
                             "typed": self.typed},
                 "status": {"trial_id": st.get("trial_id"), "phase": st.get("phase"), "rpm_cmd": st.get("rpm_cmd"),
@@ -535,7 +627,7 @@ TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=u
 
 
 class JpegMaker:
-    """Upright colour-free JPEG of the newest picture (the luma plane: the detector's own view)."""
+    """Upright JPEG of the newest picture, in colour when the colour planes are given (grey otherwise)."""
 
     def __init__(self, rotate=180):
         import av
@@ -543,17 +635,26 @@ class JpegMaker:
         self.av, self.np, self.rotate, self.enc = av, np, rotate, None
         self.n = 0
 
-    def make(self, grey):
+    def make(self, grey, uv=None):
         np = self.np
         g = grey[::-1, ::-1] if self.rotate == 180 else grey
         h, w = g.shape
+        if uv is not None and h % 2 == 0 and w % 2 == 0 and uv[0].shape == (h // 2, w // 2):
+            u, v = (c[::-1, ::-1] if self.rotate == 180 else c for c in uv)
+            f = self.av.VideoFrame.from_ndarray(np.concatenate([np.ascontiguousarray(g), np.ascontiguousarray(u)
+                                                                .reshape(h // 4, w), np.ascontiguousarray(v)
+                                                                .reshape(h // 4, w)]), format="yuv420p")
+            f = f.reformat(format="yuvj420p")
+        else:
+            f = None
         if self.enc is None or (self.enc.width, self.enc.height) != (w, h):
             self.enc = self.av.CodecContext.create("mjpeg", "w")
             self.enc.width, self.enc.height, self.enc.pix_fmt = w, h, "yuvj420p"
             self.enc.time_base = fractions.Fraction(1, 30)
             self.enc.bit_rate = 4_000_000
             self.enc.options = {"qmin": "3", "qmax": "9"}
-        f = self.av.VideoFrame.from_ndarray(np.ascontiguousarray(g), format="gray").reformat(format="yuvj420p")
+        if f is None:
+            f = self.av.VideoFrame.from_ndarray(np.ascontiguousarray(g), format="gray").reformat(format="yuvj420p")
         f.pts = self.n
         self.n += 1
         pk = self.enc.encode(f)
@@ -624,7 +725,7 @@ def make_page_server(core, port, host="127.0.0.1"):
                     if time.monotonic() - t_last < 1 / 15.0:      # 15 pictures a second is plenty to aim the box
                         continue
                     t_last = time.monotonic()
-                    jpg = jm.make(pv[0])
+                    jpg = jm.make(pv[0], pv[2] if len(pv) > 2 else None)
                     if jpg:
                         self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg))
                         self.wfile.write(jpg + b"\r\n")
@@ -648,6 +749,10 @@ def make_page_server(core, port, host="127.0.0.1"):
             try:
                 if path == "/api/mode":
                     core.set_mode(body.get("mode"))
+                elif path == "/api/kind":
+                    core.set_kind(body.get("kind"))
+                elif path == "/api/lock":
+                    core.lock_on()
                 elif path == "/api/box":
                     core.set_box(body.get("box"))
                 elif path == "/api/address":
