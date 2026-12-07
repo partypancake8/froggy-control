@@ -172,6 +172,17 @@ class Drum:
             stop_ev.wait(0.1)
 
 
+def live_scene(rng, f):
+    """Scene settings for the live camera. Smear, glints and water drops on the acrylic only for a wet frog (asked for
+    with --surface wet); the default frog is dry and its picture has none of them (frogsim.acrylic)."""
+    sc = {"seed": int(rng.integers(0, 2 ** 31)), "mm_per_px": float(rng.uniform(0.38, 0.5)),
+          "station_angle": float(rng.uniform(-0.6, 1.2)), "glints": int(rng.integers(0, 3)),
+          "smear": float(rng.uniform(0.0, 0.2)), "noise": 2.0, "flicker": 0.0, "light": 0.15,
+          "t_readout": 0.022, "t_exp": 0.012, "drop_frames": [], "late_frames": []}
+    sc.update(F.acrylic(f["surface"], sc["glints"], sc["smear"]))
+    return sc
+
+
 class LiveFrog:
     def __init__(self, a, rng):
         self.a, self.rng = a, rng
@@ -192,10 +203,7 @@ class LiveFrog:
             f["belly"]["adh_mN"] *= sc
         self.f = f
         self.sim = F.FrogSim(f, rng)
-        sc = {"seed": int(rng.integers(0, 2 ** 31)), "mm_per_px": float(rng.uniform(0.38, 0.5)),
-              "station_angle": float(rng.uniform(-0.6, 1.2)), "glints": int(rng.integers(0, 3)),
-              "smear": float(rng.uniform(0.0, 0.2)), "noise": 2.0, "flicker": 0.0, "light": 0.15,
-              "t_readout": 0.022, "t_exp": 0.012, "drop_frames": [], "late_frames": []}
+        sc = live_scene(rng, f)
         self.scene = F.Scene(f, sc, self.renderer)
         self.gone_since = None
         self.next_beh = 3.0
@@ -226,7 +234,8 @@ def main(argv=None):
     ap.add_argument("--rpm", type=float, default=60.0, help="drum speed without --status")
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--face", choices=["top", "wall"], default=None)
-    ap.add_argument("--surface", choices=["dry", "wet"], default=None)
+    ap.add_argument("--surface", choices=["dry", "wet"], default="dry",
+                    help="dry (default: a clean acrylic picture) or wet (a few water drops, a smear and glints)")
     ap.add_argument("--mode", choices=list(F.MODES), default=None)
     ap.add_argument("--length-cm", type=float, default=None)
     ap.add_argument("--mass-g", type=float, default=None)
@@ -268,8 +277,12 @@ def main(argv=None):
                         frog.new_frog()
                 else:
                     frog.gone_since = None
+            onset_before = frog.sim.events["t_slip_onset"]
             img = frog.step_frame(rpm, prev, dt)
             prev = rpm
+            if onset_before is None and frog.sim.events["t_slip_onset"] is not None:
+                # the physics' whole-body slip onset, on this computer's clock (the same clock as the page's trial)
+                log("frog slip onset (physics) at epoch %.3f, drum %.0f rpm" % (time.time(), rpm))
             data = enc.encode(img)
             if data:
                 key = b"\x00\x00\x00\x01\x67" in data[:64] or b"\x00\x00\x01\x67" in data[:64]

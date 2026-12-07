@@ -36,8 +36,8 @@ Three layers, usable on their own:
    shutter per sensor row. The drum's own parts (base, posts, slotted top, LED faceplate) are a CAD render through
    the same lens, in front of everything and still in the picture. The frog is placed by casting each pixel's ray
    onto the top disc's upper face or the tube's outer face, so its position, size and foreshortening follow the real
-   camera. Lighting on the frog that changes with the drum angle, smears, glints and droplets on the acrylic,
-   exposure noise and auto-exposure drift; then H.264 like the camera (640 x 480, 30 fps, baseline, keyframe every
+   camera. Lighting on the frog that changes with the drum angle; on wet trials only (--surface wet) a few small
+   water drops, a smear and glints on the acrylic (a dry trial, the default picture, has none of them); exposure noise and auto-exposure drift; then H.264 like the camera (640 x 480, 30 fps, baseline, keyframe every
    15, mounted upside down) with dropped and late frames. Assets: testdata/frog-assets/camera/ (SOURCES.txt there).
 
     python3 frogsim.py --demo out.h264             # one random trial, its truth next to it (out.json)
@@ -671,6 +671,15 @@ def simulate(f, rng, rpm_fn, duration, fps=FPS, behaviours=None, stop_after_gone
 # ------------------------------------------------------------------------------------------------------------------
 # Trials: a random speed profile, frog and behaviour, as the score tool and the demo use them
 # ------------------------------------------------------------------------------------------------------------------
+def acrylic(surface, glints=0, smear=0.0):
+    """What is on the acrylic in front of the frog. Dry (the default, and what the real camera sample shows): nothing,
+    a clean picture. Wet (only when asked for, --surface wet or the scorer's wet trials): a few small water drops
+    spread over the surface, with the smear and glints drawn for that trial. Nothing here is drawn on a dry trial."""
+    if surface != "wet":
+        return {"glints": 0, "smear": 0.0, "drops": 0}
+    return {"glints": int(glints), "smear": float(smear), "drops": 1}
+
+
 def make_trial(seed, kind=None, mode=None, face=None, surface=None):
     """kind: 'slip' (a failure mode) or 'noslip' (walking, repositioning, turning while held). Returns a dict with
     everything needed to rebuild the trial (it is deterministic in the seed)."""
@@ -741,7 +750,7 @@ def make_trial(seed, kind=None, mode=None, face=None, surface=None):
     scene = {"seed": int(rng.integers(0, 2 ** 31)), "mm_per_px": float(rng.uniform(0.36, 0.55)),
              "station_angle": float(rng.uniform(-0.6, 1.2)), "kbps": int(rng.choice([600, 1000, 1400, 1800, 1800])),
              "glints": int(rng.integers(0, 3)), "smear": float(rng.uniform(0.0, 0.25)),
-             "drops": [] if f["surface"] == "dry" else [], "noise": float(rng.uniform(1.2, 3.0)),
+             "drops": 0, "noise": float(rng.uniform(1.2, 3.0)),
              "flicker": float(rng.uniform(0.0, 0.08)), "light": float(rng.uniform(0.03, 0.12)),
              "t_readout": float(rng.uniform(0.015, 0.028)), "t_exp": float(rng.uniform(0.006, 0.02)),
              "drop_frames": [], "late_frames": []}
@@ -751,6 +760,7 @@ def make_trial(seed, kind=None, mode=None, face=None, surface=None):
         scene["drop_frames"] += list(range(a, a + int(rng.integers(1, 5))))
     for _ in range(int(rng.integers(0, 3))):
         scene["late_frames"].append(int(rng.integers(40, max(41, nfr - 5))))
+    scene.update(acrylic(f["surface"], scene["glints"], scene["smear"]))
     return {"seed": int(seed), "kind": kind, "noslip": noslip, "frog": f, "rpm0": rpm0, "rate": float(rate),
             "top_rpm": float(top), "t_lock": t_lock, "duration": float(duration), "behaviours": beh,
             "rpm_fail_pred": rpm_fail, "scene": scene}
@@ -1235,7 +1245,8 @@ class Scene:
         # about the picture's own at the frog, lets the renderer's cache work; capped at a 360 px render so a big frog
         # close to the lens still renders in a frame's time (Blender's cost grows with the sprite's area)
         self.sprite_ppu = round(min((frog["L"] / MODEL_SVL) * self.px_per_m, 360.0 / (2 * FrogRenderer.HALF)), 1)
-        # acrylic: a static smear field, glints that stay with the room, droplets on wet trials
+        # acrylic: a static smear field, glints that stay with the room, drops; all three only on a wet trial
+        # (see acrylic(): a dry scene has smear 0, no glints and no drops)
         from PIL import Image
         sm = rng.standard_normal((H // 24 + 2, W // 24 + 2)).astype(np.float32)
         sm = np.asarray(Image.fromarray(sm, mode="F").resize((W + 48, H + 48), Image.BICUBIC))[24:24 + H, 24:24 + W]
@@ -1247,30 +1258,63 @@ class Scene:
             self.glints.append((np.array([math.cos(a) * math.sin(el), math.sin(a) * math.sin(el), math.cos(el)]),
                                 rng.uniform(0, 2 * np.pi), rng.uniform(5, 16), rng.uniform(60, 170), rng.uniform(4, 12)))
         self.drops = None
-        if frog["surface"] == "wet":
-            n = int(rng.integers(12, 40))
-            mx = np.zeros((H, W), np.float32)
-            idx_y = yy.copy()
-            idx_x = xx.copy()
-            rim = np.zeros((H, W), np.float32)
-            for _ in range(n):
-                # droplets gather near the frog and anywhere on the acrylic in view
-                if rng.random() < 0.5:
-                    c = self.to_img(np.array([rng.normal(0, 0.6), rng.normal(0, 0.6)]) * frog["L"], 0.0)
-                else:
-                    c = p0 + np.array([rng.normal(0, 90), rng.normal(0, 70)])
-                rad = rng.uniform(2.5, 11)
-                d = np.hypot(xx - c[0], yy - c[1])
-                inside = d < rad
-                idx_x[inside] = (c[0] - (xx[inside] - c[0]) * 0.6)
-                idx_y[inside] = (c[1] - (yy[inside] - c[1]) * 0.6)
-                rim[inside] += np.clip((d[inside] / rad - 0.7) / 0.3, 0, 1) * 0.35
-                hl = np.hypot(xx - c[0] + 0.35 * rad, yy - c[1] + 0.35 * rad) < 0.22 * rad
-                mx[hl] = 1.0
-            self.drops = (np.clip(idx_y, 0, H - 1).astype(np.int32), np.clip(idx_x, 0, W - 1).astype(np.int32),
-                          rim, mx)
+        self.drop_list = []
+        if sc.get("drops"):
+            self.drops = self._make_drops(rng)
         self.ae = 1.0
         self.light_ph = rng.uniform(0, 2 * np.pi)
+
+    def _make_drops(self, rng):
+        """Wet trials only: a few small water drops (0.5 to 1.5 mm in radius) lying on the acrylic face the frog
+        sits on, spread over the part of it in view (not gathered on the frog). Each is a little circle on that face
+        drawn through the true camera projection (so it is foreshortened like the frog), refracting a small inverted
+        patch behind it, with a faint rim and a faint highlight. They turn with the drum, so they stay put in the
+        picture. Only on the real acrylic: inside the top plate's radius, or within the tube's height. Returns (row index, column index, rim, highlight) maps, or None if no drop landed in view."""
+        yy, xx = self.yy, self.xx
+        idx_y, idx_x = yy.copy(), xx.copy()
+        rim = np.zeros((H, W), np.float32)
+        hl = np.zeros((H, W), np.float32)
+        want = int(rng.integers(4, 11))
+        span = 0.08                                   # drops anywhere within 80 mm of the frog's station
+        for _ in range(60):
+            if len(self.drop_list) >= want:
+                break
+            c = np.array([rng.uniform(-span, span), rng.uniform(-span, span)])
+            r = float(rng.uniform(0.0005, 0.0015))
+            P = self.plane_to_drum(c, 0.0)
+            on_part = math.hypot(P[0], P[1]) < PLATE_R - 0.002 if self.f["face"] == "top" else 0.0562 < P[2] < 0.1922
+            if not on_part or not self.visible(c, 0.0):
+                continue
+            u0 = self.to_img(c, 0.0)
+            h = 1e-4
+            J = np.stack([(self.to_img(c + [h, 0.0], 0.0) - u0) / h, (self.to_img(c + [0.0, h], 0.0) - u0) / h], 1)
+            try:
+                Ji = np.linalg.inv(J)
+            except np.linalg.LinAlgError:
+                continue
+            ext = float(np.abs(J).sum(1).max()) * r + 2
+            x0, x1 = int(max(0, u0[0] - ext)), int(min(W, u0[0] + ext + 1))
+            y0, y1 = int(max(0, u0[1] - ext)), int(min(H, u0[1] + ext + 1))
+            if x1 <= x0 or y1 <= y0:
+                continue
+            dx, dy = xx[y0:y1, x0:x1] - u0[0], yy[y0:y1, x0:x1] - u0[1]
+            qx, qy = (Ji[0, 0] * dx + Ji[0, 1] * dy) / r, (Ji[1, 0] * dx + Ji[1, 1] * dy) / r
+            d = np.hypot(qx, qy)
+            inside = d < 1.0
+            if not inside.any():
+                continue
+            sub_x, sub_y = idx_x[y0:y1, x0:x1], idx_y[y0:y1, x0:x1]
+            sub_x[inside] = u0[0] - 0.5 * dx[inside]         # a water drop is a small lens: the patch behind, inverted
+            sub_y[inside] = u0[1] - 0.5 * dy[inside]
+            rim[y0:y1, x0:x1] += np.where(inside, np.clip((d - 0.55) / 0.45, 0, 1) * 0.4, 0).astype(np.float32)
+            hl[y0:y1, x0:x1] = np.maximum(hl[y0:y1, x0:x1], (np.exp(-((qx + 0.35) ** 2 + (qy + 0.35) ** 2) / 0.05)
+                                                              * inside * 0.35).astype(np.float32))
+            self.drop_list.append({"plane_m": [float(c[0]), float(c[1])], "radius_m": r,
+                                   "px": [float(u0[0]), float(u0[1])], "r_px": float(np.abs(J).sum(1).max() * r)})
+        if not self.drop_list:
+            return None
+        return (np.clip(np.round(idx_y), 0, H - 1).astype(np.int32), np.clip(np.round(idx_x), 0, W - 1).astype(np.int32),
+                np.clip(rim, 0, 0.5), hl)
 
     # --- the frog's plane <-> the drum <-> the picture ---
     def plane_to_drum(self, p, n=0.0):
@@ -1411,8 +1455,8 @@ class Scene:
         img = img * self.ae
         if st["phase"] != "gone" or (self.f["face"] == "wall" and st["n"] < 0.12):
             img = self.frog_layer(img, st, n_frame)
-        # acrylic (the tube and the top disc, in front of the frog): smears (haze), glints of the lab lights that
-        # stay with the room, droplets
+        # acrylic (the tube and the top disc, in front of the frog), wet trials only: smears (haze), glints of the
+        # lab lights that stay with the room, small water drops
         if self.sc.get("smear"):
             img = img * (1 - 0.5 * self.smear) + 120.0 * self.smear
         for (dl, ph, sz, amp, sharp) in self.glints:
@@ -1426,7 +1470,7 @@ class Scene:
                     img[y0:y1, x0:x1] += inten * np.exp(-((xx - gu) ** 2 + (yy - gv) ** 2) / (2 * sz * sz))
         if self.drops is not None:
             iy, ix, rim, hl = self.drops
-            img = img[iy, ix] * (1 - rim) + 255.0 * hl * 0.8
+            img = img[iy, ix] * (1 - rim) + 255.0 * hl
         # the drum's own parts (CAD, through the same lens), lit by the LED ring: they turn with the camera
         sa = self.B["salpha"]
         img = img * (1 - sa) + self.B["sval"] * sa

@@ -378,3 +378,68 @@ def test_frog_stays_put_in_the_picture_while_the_drum_turns(face):
     x, y = int(c[0]), int(c[1])
     core = (slice(y - 3, y + 4), slice(x - 3, x + 4))
     assert np.abs(a - b)[core].max() <= 2, (face, c)
+
+
+def _plain_frame(s, st):
+    """What a frame is with nothing on the acrylic: the room (times the auto exposure), the CAD drum parts, the lens
+    circle. Noise and flicker are off in these tests."""
+    th = st["theta"]
+    img = s.room_frame(th, st["omega"]) * (1.0 + 0.15 * 0.06 * math.sin(th + 1.3))
+    sa = s.B["salpha"]
+    img = (img * (1 - sa) + s.B["sval"] * sa) * s.B["circle"]
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
+def test_dry_frame_has_no_drops_smears_or_glints():
+    """The default (dry) picture: no droplet, smear or glint sprites on the acrylic, in the scored trials and in the
+    live camera froggy-sim runs (the round blobs seen on 2026-12-06 were invented drops: now wet trials only)."""
+    sys.path.insert(0, os.path.join(HERE, "tools"))
+    import frogsim_camera as FC
+    for seed in range(12):
+        tr = F.make_trial(seed, surface="dry")
+        sc = tr["scene"]
+        assert (sc["glints"], sc["smear"], sc["drops"]) == (0, 0.0, 0), sc
+        rng = np.random.default_rng(seed)
+        f = F.sample_frog(rng, surface="dry")
+        live = FC.live_scene(rng, f)
+        assert (live["glints"], live["smear"], live["drops"]) == (0, 0.0, 0), live
+    assert F.acrylic(None) == {"glints": 0, "smear": 0.0, "drops": 0}
+    # the camera's own default is dry
+    assert '"--surface", choices=["dry", "wet"], default="dry"' in open(FC.__file__).read()
+    tr = F.make_trial(3, surface="dry")
+    f, sc = tr["frog"], dict(tr["scene"], noise=0.0, shot=0.0, flicker=0.0)
+    s = F.Scene(f, sc, _NoFrog())
+    assert s.drops is None and s.drop_list == [] and s.glints == [] and float(s.smear.max()) == 0.0
+    st = F.FrogSim(f, np.random.default_rng(0), []).frame()
+    st["phase"] = "gone"
+    for th in (0.0, 1.1, 2.6):
+        got = s.render(dict(st, theta=th), 0).astype(int)
+        s.ae = 1.0
+        assert np.abs(got - _plain_frame(s, dict(st, theta=th)).astype(int)).max() <= 1, th
+
+
+def test_wet_drops_are_few_small_and_spread_over_the_acrylic():
+    """Wet trials only: a few small drops through the true projection, spread over the surface, not piled on the
+    frog; together they touch well under one percent of the picture."""
+    seen = 0
+    for seed in range(8):
+        tr = F.make_trial(seed, surface="wet")
+        assert tr["scene"]["drops"] == 1
+        f, sc = tr["frog"], dict(tr["scene"], noise=0.0, shot=0.0, flicker=0.0, smear=0.0, glints=0)
+        s = F.Scene(f, sc, _NoFrog())
+        d = s.drop_list
+        if not d:
+            continue
+        seen += 1
+        assert 1 <= len(d) <= 10, len(d)
+        assert all(x["r_px"] <= 6.0 and 0.0005 <= x["radius_m"] <= 0.0015 for x in d), d
+        iy, ix, rim, hl = s.drops
+        moved = (iy != s.yy.astype(np.int32)) | (ix != s.xx.astype(np.int32)) | (rim > 0) | (hl > 0)
+        assert moved.mean() < 0.01, moved.mean()
+        c = s.to_img(np.zeros(2), 0.0)
+        near = sum(1 for x in d if math.hypot(x["px"][0] - c[0], x["px"][1] - c[1]) < 25)
+        assert near <= max(1, len(d) // 3), (near, len(d))
+        if len(d) >= 3:
+            P = np.array([x["px"] for x in d])
+            assert np.ptp(P[:, 0]) + np.ptp(P[:, 1]) > 60, P
+    assert seen >= 6
