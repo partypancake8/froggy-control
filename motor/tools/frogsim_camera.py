@@ -15,6 +15,11 @@ physics runs in real time at the commanded speed, so the frog slips when the phy
 operator asks for. A new random frog sits down when the drum has stood still for 2 s after the last one left (or at
 a new trial with no frog). While held, it breathes, shifts, repositions a foot now and then, and sometimes walks a
 step or turns. Without --status the drum turns at --rpm.
+
+--object eraser|coin|tape|frog shows a plain object on the top face instead of the simulated frog (the Presence
+detector's demo): the top face is empty for --appear-s seconds, then the object is put down (a hand reaches in and
+leaves it); it lets go when the drum reaches --leave-rpm and slides off at --leave-speed (m/s); 3 s after it left and
+the drum has stopped, it is put down again. "frog" is the frog sprite as a toy frog (no frog physics).
 """
 from __future__ import annotations
 
@@ -226,6 +231,56 @@ class LiveFrog:
         return self.scene.render(st, 0)
 
 
+class LiveObject:
+    """A plain object on the top face (frogsim.TopObject), put down by a hand after the top was empty a while."""
+
+    def __init__(self, a, rng, renderer=None):
+        self.a, self.rng, self.renderer = a, rng, renderer
+        self.t = 0.0
+        self.n = 0
+        self.place_at = a.appear_s
+        self.sim = self                      # the main loop reads .sim.phase and .sim.events
+        self.new_object()
+
+    def new_object(self):
+        a, rng = self.a, self.rng
+        self.obj = F.TopObject(a.object, float(rng.uniform(0.012, 0.028)), a.leave_speed, a.leave_rpm,
+                               float(rng.uniform(-0.6, 0.6)))
+        self.scene = F.ObjectScene(self.obj, F.object_scene_settings(rng), self.renderer)
+        self.scene.hands = [(self.place_at - 0.7, self.place_at + 0.35)]
+        self.gone_since = None
+        self.events = {"t_slip_onset": None}
+        log("object: %s, lets go at %.0f rpm, slides off at %.2f m/s, put down at t = %.1f s" % (
+            a.object, a.leave_rpm, a.leave_speed, self.place_at))
+
+    @property
+    def phase(self):
+        if self.t < self.place_at:
+            return "empty"
+        return "off the top" if self.obj.gone() else ("sliding" if self.obj.t_release is not None else "resting")
+
+    def step_frame(self, rpm, prev_rpm, dt):
+        self.t += dt
+        self.n += 1
+        if self.t >= self.place_at:
+            self.obj.step(dt, rpm * 2 * math.pi / 60)
+        if self.obj.t_release is not None and self.events["t_slip_onset"] is None:
+            self.events["t_slip_onset"] = self.t
+        st = self.obj.state()
+        st["t"] = self.t
+        st["show"] = self.t >= self.place_at and not self.obj.gone()
+        st["phase"] = "resting"
+        if self.obj.gone():
+            if abs(rpm) < 1.0:
+                self.gone_since = self.gone_since or self.t
+                if self.t - self.gone_since > 3.0:          # put down again: the hand comes in from now
+                    self.place_at = self.t + 1.0
+                    self.new_object()
+            else:
+                self.gone_since = None
+        return self.scene.render(st, self.n)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Simulated drum camera (raw H.264 on TCP, like the camera Pi)")
     ap.add_argument("--port", type=int, default=8564)
@@ -241,6 +296,11 @@ def main(argv=None):
     ap.add_argument("--mass-g", type=float, default=None)
     ap.add_argument("--kbps", type=int, default=1800)
     ap.add_argument("--report-s", type=float, default=10.0, help="log the frame rate this often (seconds)")
+    ap.add_argument("--object", choices=list(F.OBJECT_KINDS), default=None,
+                    help="a plain object on the top face instead of the frog (Presence detector demo)")
+    ap.add_argument("--leave-rpm", type=float, default=180.0, help="--object: drum speed at which it lets go")
+    ap.add_argument("--leave-speed", type=float, default=0.6, help="--object: how fast it slides off, m/s")
+    ap.add_argument("--appear-s", type=float, default=3.0, help="--object: seconds of empty top face first")
     a = ap.parse_args(argv)
     signal.signal(signal.SIGTERM, lambda *_: stop_ev.set())
     signal.signal(signal.SIGINT, lambda *_: stop_ev.set())
@@ -248,7 +308,10 @@ def main(argv=None):
     # Blender renders new poses on a helper thread while frames go out (FrogRenderer live mode): 2 cores leave the
     # frame loop room (4 cores: a 9 cm wall frog took ~31 ms of work per frame, 2 cores: ~19 ms, both 30 fps)
     os.environ.setdefault("FROGSIM_BLENDER_THREADS", "2")
-    frog = LiveFrog(a, rng)
+    if a.object:
+        frog = LiveObject(a, rng, F.FrogRenderer(live=True) if a.object == "frog" else None)
+    else:
+        frog = LiveFrog(a, rng)
     hub = Hub()
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -283,7 +346,8 @@ def main(argv=None):
             if onset_before is None and frog.sim.events["t_slip_onset"] is not None:
                 # the physics' whole-body slip onset, on this computer's clock (the same clock as the page's trial)
                 log("frog slip onset (physics) at epoch %.3f, drum %.0f rpm" % (time.time(), rpm))
-            data = enc.encode(img)
+            ch = getattr(getattr(frog, "scene", None), "chroma", None)
+            data = enc.encode(img, ch() if ch else None)
             if data:
                 key = b"\x00\x00\x00\x01\x67" in data[:64] or b"\x00\x00\x01\x67" in data[:64]
                 hub.send(data, key)
@@ -303,7 +367,8 @@ def main(argv=None):
                 t_next = time.monotonic()
     finally:
         stop_ev.set()
-        frog.renderer.close()
+        if getattr(frog, "renderer", None) is not None:
+            frog.renderer.close()
         try:
             srv.close()
         except OSError:

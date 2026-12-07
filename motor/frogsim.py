@@ -1485,6 +1485,313 @@ class Scene:
 
 
 # ------------------------------------------------------------------------------------------------------------------
+# A generic object on the top face (for the Presence detector, froggy_presence.py): no adhesion physics
+# ------------------------------------------------------------------------------------------------------------------
+# Plain objects drawn from their shape (seen from below through the clear top, lit by the LED ring) and the frog
+# sprite as a toy frog. Sizes in metres (the object's footprint on the top face), grey levels 0..255.
+OBJECTS = {
+    # Sawyer's demo object: a 2 x 2 inch blue eraser, a flat solid block (blue is about 90 in the luma picture)
+    # (colour planes measured on the real camera with that eraser: U - 128 about +28, V - 128 about -16)
+    "blue51": {"shape": "rect", "size_m": (0.051, 0.051), "grey": 90.0, "band": 90.0, "uv": (28.0, -16.0)},
+    "eraser": {"shape": "rect", "size_m": (0.034, 0.020), "grey": 205.0, "band": 75.0},   # white eraser, dark sleeve
+    "coin": {"shape": "disc", "size_m": (0.0243, 0.0243), "grey": 150.0},                # a quarter
+    "tape": {"shape": "blob", "size_m": (0.030, 0.026), "grey": 115.0},                  # a crumpled ball of tape
+    "frog": {"shape": "frog", "size_m": (0.045, 0.045), "grey": 0.0},                    # the frog sprite, a toy frog
+}
+OBJECT_KINDS = tuple(OBJECTS)
+
+
+class TopObject:
+    """Anything resting on the drum's top face: a coin, an eraser, a ball of tape, or the frog sprite as a toy frog.
+    Not the frog physics: it sits still until it is released (at a drum speed, or when told), then slides radially
+    off the face at the chosen speed (reached within 50 ms), lagging the rotation a little. Plane coordinates as
+    Scene: x radial from its station, y along the clockwise tangent, metres."""
+
+    def __init__(self, kind="eraser", radius_m=0.030, leave_speed=0.6, leave_rpm=None, yaw=0.0):
+        if kind not in OBJECTS:
+            raise ValueError("object must be one of %s" % ", ".join(OBJECT_KINDS))
+        self.kind, self.spec = kind, OBJECTS[kind]
+        self.radius_m, self.leave_speed, self.leave_rpm, self.yaw = float(radius_m), float(leave_speed), leave_rpm, yaw
+        self.size = max(self.spec["size_m"])
+        self.p = np.zeros(2)
+        self.v = np.zeros(2)
+        self.t = 0.0
+        self.t_release = None
+        self.theta = 0.0
+        self.omega = 0.0
+
+    def release(self):
+        if self.t_release is None:
+            self.t_release = self.t
+
+    def step(self, dt, omega):
+        self.t += dt
+        self.omega = omega
+        self.theta += omega * dt
+        if self.t_release is None and self.leave_rpm is not None and abs(omega) * 60 / (2 * np.pi) >= self.leave_rpm:
+            self.release()
+        if self.t_release is not None:
+            s = self.leave_speed * min(1.0, (self.t - self.t_release) / 0.05)
+            self.v = np.array([s, -0.25 * s * (1.0 if omega >= 0 else -1.0)])
+            self.p = self.p + self.v * dt
+
+    def gone(self):
+        """Off the top face (well past the plate's edge)."""
+        return self.radius_m + float(self.p[0]) > PLATE_R + self.size
+
+    def state(self):
+        return {"t": round(self.t, 4), "p": [float(self.p[0]), float(self.p[1])], "v": [float(self.v[0]), float(self.v[1])],
+                "yaw": float(self.yaw), "n": 0.0, "theta": float(self.theta), "omega": float(self.omega),
+                "phase": "gone" if self.gone() else ("sliding" if self.t_release is not None else "resting")}
+
+
+def object_scene_settings(rng, station_angle=None):
+    """Scene settings for an object trial (dry, like the default live picture)."""
+    return {"seed": int(rng.integers(0, 2 ** 31)), "station_angle": float(rng.uniform(-0.2, 0.8) if station_angle is None
+                                                                            else station_angle),
+            "glints": 0, "smear": 0.0, "drops": 0, "noise": 2.0, "flicker": 0.0, "light": 0.15,
+            "t_readout": 0.022, "t_exp": 0.012}
+
+
+class ObjectScene(Scene):
+    """Scene with a TopObject instead of the simulated frog. The object is drawn through the same rays as the frog
+    (cast onto the top disc's upper face), lit the same way, motion blurred while it slides. visible_fraction()
+    is the ground truth of how much of it the camera can still see (not behind a drum part, inside the picture)."""
+
+    def __init__(self, obj, sc, renderer=None, rng=None):
+        f = {"face": "top", "radius_m": obj.radius_m, "L": obj.size, "surface": "dry"}
+        super().__init__(f, sc, renderer, rng)
+        self.obj = obj
+        self.hands = []                       # (t0, t1) times a hand reaches over the top face
+        r = np.random.default_rng(int(sc.get("seed", 0)) + 7)
+        tex = r.standard_normal((12, 12)).astype(np.float32)
+        from PIL import Image
+        self.tex = np.asarray(Image.fromarray(tex, mode="F").resize((48, 48), Image.BICUBIC), np.float32)
+        self.frog_pose = None
+        self.cover = []                      # this picture's coloured layers: (Y0, Y1, X0, X1, alpha, (U, V))
+        if obj.kind == "frog":
+            if renderer is None:
+                raise RuntimeError("the frog object needs a FrogRenderer (Blender)")
+            fr = sample_frog(np.random.default_rng(int(sc.get("seed", 0))), face="top", surface="dry", mode="clean",
+                             length_cm=4.5)
+            fr["radius_m"] = obj.radius_m
+            self.f = dict(fr)
+            self.frog_pose = FrogSim(fr, np.random.default_rng(1)).frame()
+        hw, hh = obj.spec["size_m"][0] / 2.0, obj.spec["size_m"][1] / 2.0
+        gx, gy = np.meshgrid(np.linspace(-hw, hw, 9), np.linspace(-hh, hh, 9))
+        keep = np.ones(gx.shape, bool) if obj.spec["shape"] == "rect" else (gx / hw) ** 2 + (gy / hh) ** 2 <= 1.0
+        self.footprint = np.stack([gx[keep], gy[keep]], -1)
+
+    def visible_fraction(self, st=None):
+        """Fraction of the object's footprint the camera sees (inside the lens circle, not behind a drum part)."""
+        p = np.array((st or self.obj.state())["p"])
+        c, s = math.cos(self.obj.yaw), math.sin(self.obj.yaw)
+        pts = p + np.stack([c * self.footprint[:, 0] - s * self.footprint[:, 1],
+                            s * self.footprint[:, 0] + c * self.footprint[:, 1]], -1)
+        u, v, th = project(self.plane_to_drum(pts, 0.0))
+        ok = (th < math.radians(100)) & (u >= 0) & (u < W) & (v >= 0) & (v < H)
+        ok &= np.hypot(u - W / 2.0, v - H / 2.0) < CIRCLE_PX[0]
+        ui, vi = np.clip(u.astype(int), 0, W - 1), np.clip(v.astype(int), 0, H - 1)
+        ok &= self.B["salpha"][vi, ui] < 0.5
+        return float(ok.mean())
+
+    def box_px(self, st=None):
+        """The object's box in the upright picture (x, y, w, h pixels) at its state."""
+        p = np.array((st or self.obj.state())["p"])
+        u, v, _ = project(self.plane_to_drum(p + self.footprint * 1.05, 0.0))
+        return [float(u.min()), float(v.min()), float(u.max() - u.min()), float(v.max() - v.min())]
+
+    def frog_layer(self, img, st, n_frame):
+        for hd in self.hands:
+            if hd[0] <= st["t"] < hd[1]:
+                img = self._hand_layer(img, st, hd)
+        if not st.get("show", True):
+            return img
+        if self.obj.kind == "frog":
+            fst = dict(self.frog_pose, p=st["p"], v=st["v"], yaw=self.frog_pose["yaw"], theta=st["theta"])
+            return Scene.frog_layer(self, img, fst, n_frame)
+        spec = self.obj.spec
+        p, vel = np.array(st["p"]), np.array(st["v"])
+        hw, hh = spec["size_m"][0] / 2.0, spec["size_m"][1] / 2.0
+        ext = max(hw, hh) * 1.3 + float(np.hypot(*vel)) * self.sc["t_exp"]
+        g = np.array([[a, b] for a in (-ext, 0.0, ext) for b in (-ext, 0.0, ext)]) + p
+        u, v, th = project(self.plane_to_drum(g, 0.0))
+        if np.all(th > math.radians(100)):
+            return img
+        X0, X1 = max(0, int(u.min()) - 3), min(W, int(u.max()) + 4)
+        Y0, Y1 = max(0, int(v.min()) - 3), min(H, int(v.max()) + 4)
+        if X1 <= X0 or Y1 <= Y0:
+            return img
+        pxm = self.local_scale(p, 0.0)
+        q, ok = self.rays_to_plane(pixel_rays()[Y0:Y1, X0:X1], 0.0)
+        qy = np.arange(Y0, Y1, dtype=np.float64)[:, None] + 0.0 * q[..., 0]
+        rs = (H - 1 - qy) / H - 0.5
+        c, s = math.cos(self.obj.yaw), math.sin(self.obj.yaw)
+        acc_a = np.zeros(q.shape[:2], np.float32)
+        acc_y = np.zeros(q.shape[:2], np.float32)
+        sub = 3 if float(np.hypot(*vel)) * pxm * self.sc["t_exp"] > 0.7 else 1
+        for k in range(sub):
+            tt = (k / max(1, sub - 1) - 0.5) * self.sc["t_exp"] if sub > 1 else 0.0
+            tau = tt + self.sc["t_readout"] * rs
+            dx = q[..., 0] - p[0] - vel[0] * tau
+            dy = q[..., 1] - p[1] - vel[1] * tau
+            lx, ly = c * dx + s * dy, -s * dx + c * dy
+            if spec["shape"] == "rect":
+                r = 0.25 * min(hw, hh)
+                ax, ay = np.maximum(np.abs(lx) - (hw - r), 0), np.maximum(np.abs(ly) - (hh - r), 0)
+                inner = np.minimum(np.maximum(np.abs(lx) - (hw - r), np.abs(ly) - (hh - r)), 0)
+                sd = np.hypot(ax, ay) + inner - r
+                shade = np.where(np.abs(lx) < 0.32 * hw, spec["band"], spec["grey"])
+            else:
+                rr = np.hypot(lx / hw, ly / hh)
+                ang = np.arctan2(ly, lx)
+                if spec["shape"] == "blob":
+                    rr = rr * (1.0 + 0.07 * np.sin(5 * ang + 1.0) + 0.04 * np.sin(9 * ang))
+                sd = (rr - 1.0) * min(hw, hh)
+                shade = np.full(rr.shape, spec["grey"])
+                if spec["shape"] == "disc":
+                    shade = shade + np.where(rr > 0.86, 45.0, 0.0) + 18.0 * np.cos(rr * 22.0)
+            ti = np.clip(((lx / (2 * hw) + 0.5) * 47).astype(np.int32), 0, 47)
+            tj = np.clip(((ly / (2 * hh) + 0.5) * 47).astype(np.int32), 0, 47)
+            tex = self.tex[tj, ti]
+            shade = shade * (1.0 + (0.18 if spec["shape"] == "blob" else 0.05) * tex)
+            shade = shade * (1.0 - 0.35 * np.exp(np.minimum(sd, 0) / max(0.0015, 0.12 * min(hw, hh))))  # rounded edge
+            a = np.clip(0.5 - sd * pxm, 0.0, 1.0) * ok
+            acc_a += a.astype(np.float32)
+            acc_y += (a * shade).astype(np.float32)
+        acc_a /= sub
+        acc_y /= sub
+        lighting = self._frog_light(st["theta"])
+        cimg = self.to_img(p, 0.0)
+        gq = lighting[0] + lighting[1] * ((self.xx[Y0:Y1, X0:X1] - cimg[0]) * math.cos(lighting[2]) +
+                                          (self.yy[Y0:Y1, X0:X1] - cimg[1]) * math.sin(lighting[2])) / max(8.0, X1 - X0)
+        img[Y0:Y1, X0:X1] = img[Y0:Y1, X0:X1] * (1 - acc_a) + acc_y * gq
+        if spec.get("uv"):
+            self.cover.append((Y0, Y1, X0, X1, acc_a.copy(), spec["uv"]))
+        return img
+
+    def _hand_layer(self, img, st, hd):
+        """A hand reaching over the top face (above the acrylic, out of focus): a soft skin-grey blob that comes in
+        over the object's station and goes again."""
+        t0, t1 = hd
+        f = (st["t"] - t0) / max(1e-3, t1 - t0)
+        c = self.to_img(np.zeros(2), 0.0)
+        reach = math.sin(math.pi * min(max(f, 0.0), 1.0))
+        cx, cy = c[0] + (1 - reach) * 260.0, c[1] - 20.0
+        d = np.hypot((self.xx - cx) / 95.0, (self.yy - cy) / 70.0)
+        a = np.clip((1.15 - d) / 0.3, 0, 1) * (1 - self.B["salpha"])
+        self.cover.append((0, H, 0, W, (0.9 * a).astype(np.float32), (-9.0, 14.0)))   # skin: a little red
+        return img * (1 - 0.9 * a) + 150.0 * a * (1.0 + 0.1 * np.sin(self.xx / 9.0))
+
+    def chroma(self):
+        """The colour planes of the last rendered picture (upright, full size, U - 128 and V - 128) or None when
+        nothing coloured is in it (the rest of the simulated picture is grey)."""
+        if not self.cover:
+            return None
+        U = np.zeros((H, W), np.float32)
+        V = np.zeros((H, W), np.float32)
+        for Y0, Y1, X0, X1, a, (u, v) in self.cover:
+            U[Y0:Y1, X0:X1] = U[Y0:Y1, X0:X1] * (1 - a) + u * a
+            V[Y0:Y1, X0:X1] = V[Y0:Y1, X0:X1] * (1 - a) + v * a
+        return U, V
+
+    def render(self, st, n_frame):
+        self.cover = []
+        st = dict(st)
+        if st.get("phase") == "gone":
+            st["phase"] = "resting"
+            st["show"] = False
+        return Scene.render(self, st, n_frame)
+
+
+def make_object_trial(seed, kind=None, leave=True, hand=False, rpm0=30.0, rate=None, leave_rpm=None,
+                      leave_speed=None, t_place=2.0, t_spin=4.5, duration=None, radius_m=None, hand_over=None):
+    """One object trial for the Presence detector: the top face is empty until t_place (a hand puts the object down
+    when hand=True), the drum stands still until t_spin, then ramps from rpm0 at rate rpm/s; the object lets go at
+    leave_rpm and slides off at leave_speed (m/s), or never (leave=False: the false-GONE runs). hand_over: (t0, t1)
+    a hand reaches over the object while the drum is still (it must never count as GONE). Deterministic in the
+    seed."""
+    rng = np.random.default_rng(seed)
+    kind = kind or str(rng.choice(["blue51", "eraser", "coin", "tape"]))
+    rate = float(rng.uniform(40, 120)) if rate is None else float(rate)
+    leave_rpm = float(rng.uniform(120, 260)) if leave_rpm is None else float(leave_rpm)
+    leave_speed = float(rng.uniform(0.3, 1.5)) if leave_speed is None else float(leave_speed)
+    t_leave = t_spin + max(0.0, leave_rpm - rpm0) / rate
+    if duration is None:
+        duration = (t_leave + 1.5) if leave else float(t_spin + rng.uniform(4.0, 6.0))
+    return {"seed": int(seed), "kind": kind, "leave": bool(leave), "hand": bool(hand),
+            "hand_over": None if hand_over is None else [float(hand_over[0]), float(hand_over[1])], "rpm0": float(rpm0),
+            "rate": rate, "leave_rpm": leave_rpm if leave else None, "leave_speed": leave_speed,
+            "t_place": float(t_place), "t_spin": float(t_spin), "duration": float(duration),
+            "radius_m": float(rng.uniform(0.012, 0.030)) if radius_m is None else float(radius_m),
+            "yaw": float(rng.uniform(-0.6, 0.6)), "scene": object_scene_settings(rng)}
+
+
+def object_trial_rpm(tr, t):
+    if t < tr["t_spin"]:
+        return 0.0
+    return min(600.0, tr["rpm0"] + tr["rate"] * (t - tr["t_spin"]))
+
+
+def render_object_trial(tr, renderer=None, keep_pictures=False):
+    """Object trial -> (sent pictures as (seq, t, payload, key), truth, upright grey pictures if keep_pictures).
+    Truth: when the object was put down, released, half out of view (visible < 50 % of its resting view) and out of
+    view (< 5 %), per frame its visible fraction and box, and the drum speed."""
+    sys.path.insert(0, HERE)
+    import froggy_slip as fs
+    obj = TopObject(tr["kind"], tr["radius_m"], tr["leave_speed"], tr["leave_rpm"], tr["yaw"])
+    scene = ObjectScene(obj, tr["scene"], renderer)
+    if tr.get("hand"):
+        scene.hands.append((tr["t_place"] - 0.7, tr["t_place"] + 0.35))
+    if tr.get("hand_over"):
+        scene.hands.append(tuple(tr["hand_over"]))
+    enc = Encoder(1800)
+    n = int(round(tr["duration"] * FPS))
+    dt = 1.0 / FPS
+    raw, pics, rows = [], [], []
+    vis0 = None
+    ev = {"t_place": tr["t_place"], "t_release": None, "t_half_gone": None, "t_out_of_view": None}
+    for i in range(n):
+        t = i * dt
+        rpm = object_trial_rpm(tr, t)
+        if i:
+            obj.step(dt, rpm * 2 * math.pi / 60)
+        st = obj.state()
+        st["t"] = t
+        shown = t >= tr["t_place"]
+        st["show"] = shown
+        vis = scene.visible_fraction(st) if shown and st["phase"] != "gone" else 0.0
+        if shown and vis0 is None:
+            vis0 = max(vis, 1e-6)
+        if obj.t_release is not None and ev["t_release"] is None:
+            ev["t_release"] = round(obj.t_release, 4)
+        if vis0 is not None and ev["t_release"] is not None:
+            if ev["t_half_gone"] is None and vis < 0.5 * vis0:
+                ev["t_half_gone"] = round(t, 4)
+            if ev["t_out_of_view"] is None and vis < 0.05 * vis0:
+                ev["t_out_of_view"] = round(t, 4)
+        g = scene.render(st, i)
+        if keep_pictures:
+            pics.append(g)
+        raw.append(enc.encode(g, scene.chroma()))
+        b = scene.box_px(st) if shown else None
+        rows.append([round(t, 4), round(rpm, 1), round(vis, 3), st["phase"] if shown else "empty",
+                     None if b is None else [round(x, 1) for x in b]])
+    data = b"".join(raw) + enc.close()
+    nals, _ = fs.split_nals(data + b"\x00\x00\x01")
+    sent = [(i, i / FPS, payload, key) for i, (payload, key) in enumerate(fs.pictures(nals))]
+    rb = scene.box_px(dict(obj.state(), p=[0.0, 0.0]))
+    truth = {"name": "object-%d" % tr["seed"], "object": tr["kind"], "leave": tr["leave"], "hand": tr["hand"],
+             "fps": FPS, "frames": n, "events": ev, "visible_at_rest": round(vis0 or 0.0, 3),
+             "object_box": [round(rb[0] / W, 4), round(rb[1] / H, 4), round(rb[2] / W, 4), round(rb[3] / H, 4)],
+             "trial": {k: v for k, v in tr.items() if k != "scene"}, "scene": tr["scene"],
+             "timing": [[i, round(i / FPS, 4)] for i in range(len(sent))],
+             "per_frame": {"columns": ["t_s", "rpm", "visible_fraction", "phase", "box_px"], "rows": rows},
+             "orientation": "camera (upside down); detector rotate = 180"}
+    return sent, truth, pics if keep_pictures else None
+
+
+# ------------------------------------------------------------------------------------------------------------------
 # H.264 like the camera
 # ------------------------------------------------------------------------------------------------------------------
 class Encoder:
@@ -1506,9 +1813,20 @@ class Encoder:
         self.cc = cc
         self.n = 0
 
-    def encode(self, grey_upright):
+    def encode(self, grey_upright, chroma=None):
+        """chroma: None (a grey picture) or the upright colour planes (U - 128, V - 128) at full size."""
         cam = np.ascontiguousarray(grey_upright[::-1, ::-1])
-        fr = self.av.VideoFrame.from_ndarray(cam, format="gray").reformat(format="yuv420p")
+        if chroma is None:
+            fr = self.av.VideoFrame.from_ndarray(cam, format="gray").reformat(format="yuv420p")
+        else:
+            y = np.clip(np.round(cam), 0, 255).astype(np.uint8)
+            uv = []
+            for c in chroma:
+                c = c[::-1, ::-1]
+                c = c[:H // 2 * 2, :W // 2 * 2].reshape(H // 2, 2, W // 2, 2).mean(axis=(1, 3))
+                uv.append(np.clip(np.round(c + 128.0), 0, 255).astype(np.uint8))
+            fr = self.av.VideoFrame.from_ndarray(np.concatenate([y, uv[0].reshape(H // 4, W), uv[1].reshape(H // 4, W)]),
+                                                 format="yuv420p")
         fr.pts = self.n
         self.n += 1
         return b"".join(bytes(p) for p in self.cc.encode(fr))

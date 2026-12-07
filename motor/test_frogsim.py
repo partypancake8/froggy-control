@@ -443,3 +443,59 @@ def test_wet_drops_are_few_small_and_spread_over_the_acrylic():
             P = np.array([x["px"] for x in d])
             assert np.ptp(P[:, 0]) + np.ptp(P[:, 1]) > 60, P
     assert seen >= 6
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# objects on the top face for the Presence detector (the Demo): the 51 mm blue eraser is the plain object
+# ------------------------------------------------------------------------------------------------------------------
+def test_blue_eraser_object_is_51_mm_square_and_blue_in_the_h264_colour_planes():
+    import numpy as np
+    import froggy_slip as fs
+    spec = F.OBJECTS["blue51"]
+    assert spec["shape"] == "rect" and spec["size_m"] == (0.051, 0.051) and spec["uv"][0] > 15
+    tr = F.make_object_trial(3, kind="blue51", leave=False, duration=3.0)
+    sent, truth, _ = F.render_object_trial(tr)
+    dec = fs.H264Decoder(10.0, chroma=True)
+    last = None
+    for seq, t, payload, key in sent:
+        pics = dec.decode(payload, t, seq, key)
+        if pics:
+            last = (pics[-1][0], dec.chroma_out[-1])
+    grey, (u, v) = last
+    x, y, w, h = truth["object_box"]          # upright, 0..1; the stream is upside down (camera orientation)
+    cx, cy = int((1 - (x + w / 2)) * 320), int((1 - (y + h / 2)) * 240)
+    du, dv = float(u[cy, cx]) - 128.0, float(v[cy, cx]) - 128.0
+    assert du > 15 and dv < -5, (du, dv)     # blue where the eraser is ...
+    assert abs(float(np.median(u)) - 128.0) < 3   # ... grey elsewhere
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_blue_eraser_leave_to_gone_and_no_false_gone(seed):
+    """The 51 mm blue square through the live code path (H.264 -> colour decode -> PresenceDetector): locked on by
+    itself while the drum stands, GONE within 0.25 s of leaving the view while the drum turns, and never GONE when it
+    stays on (the drum ramping the same way)."""
+    import json
+    import tempfile
+    import froggy_presence as fp
+    out = {}
+    for leave in (True, False):
+        tr = F.make_object_trial(seed, kind="blue51", leave=leave, leave_rpm=150.0, rate=60.0)
+        sent, truth, _ = F.render_object_trial(tr)
+        path = os.path.join(tempfile.mkdtemp(), "obj.h264")
+        with open(path, "wb") as f:
+            f.write(b"".join(p for _, _, p, _ in sent))
+        states = []
+        det = fp.run_file(path, None, timing=truth["timing"], turning=lambda t: F.object_trial_rpm(tr, t) > 0.5,
+                          on_frame=lambda r, t, s, d: states.append((t, r["state"], r["fire"])))
+        locked = [t for t, st, _ in states if st == "present"]
+        fired = [t for t, _, f in states if f]
+        assert locked and locked[0] < tr["t_spin"], (leave, locked[:3])
+        if leave:
+            ev = truth["events"]
+            assert fired, json.dumps(ev)
+            lat = fired[0] - ev["t_out_of_view"]
+            assert -0.15 <= lat <= 0.25, (fired[0], ev)
+            out[leave] = lat
+        else:
+            assert not fired, fired
+    print("leave to GONE (out of view to GONE) %.3f s" % out[True])
