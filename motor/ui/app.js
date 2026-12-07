@@ -1485,10 +1485,10 @@
   var MODE_WORD = { off: 'Off', active: 'Auto', shadow: 'Manual' };
   function modeWord(m) { return MODE_WORD[m] || String(m || '?'); }
   var DET_MODES = {
-    off: { t: 'SLIP DETECTION: OFF', ic: 'camera-off', w: 'OFF', d: 'Off: mark slips by hand with MARK SLIP.' },
-    paused: { t: 'SLIP DETECTION: OFF', ic: 'camera-off', w: 'OFF', d: 'Off: the detector app is connected but not watching.' },
-    shadow: { t: 'SLIP DETECTION: MANUAL', ic: 'movie', w: 'MANUAL', d: 'Manual: shows and records the slip; you stop the drum.' },
-    active: { t: 'SLIP DETECTION: AUTO', ic: 'alert-octagon', w: 'AUTO', d: 'Auto: stops the drum when it sees the slip.' }
+    off: { t: 'DETECTOR: OFF', ic: 'camera-off', w: 'OFF', d: 'Off: mark slips by hand with MARK SLIP.' },
+    paused: { t: 'DETECTOR: OFF', ic: 'camera-off', w: 'OFF', d: 'Off: the detector app is connected but not watching.' },
+    shadow: { t: 'DETECTOR: MANUAL', ic: 'movie', w: 'MANUAL', d: 'Manual: shows and records the slip; you stop the drum.' },
+    active: { t: 'DETECTOR: AUTO', ic: 'alert-octagon', w: 'AUTO', d: 'Auto: stops the drum when it sees the slip.' }
   };
   // ---------- Demo: the Presence detector watches an object on the top face (the blue eraser) ----------
   // Demo is on when the connected detector app reports kind "presence" (its heartbeat, never just the request). It
@@ -1502,7 +1502,10 @@
       .replace(/\bOBJECT\b/g, 'FROG').replace(/\bObject\b/g, 'Frog').replace(/\bobject\b/g, 'frog');
   }
   var lastDemo = null;
-  function demoOn(s) { var d = detLive(s); return !!(d && d.kind === 'presence'); }
+  function demoOn(s) { var d = detLive(s); return !!(d && d.kind === 'presence' && d.demo === true); }
+  // Sawyer 2026-12-07 "just remove auto and manual for now": the page offers Off and Demo only. Auto / Manual set
+  // from elsewhere (the app's API) are still shown truthfully in the state line.
+  var WATCH_WORD = { presence: 'BLUE FROG', slip: 'DETECTOR' };
   function demoReady(s) {
     var d = detLive(s);
     if (!d) return 'Demo needs the detector app running on the laptop.';
@@ -1531,7 +1534,7 @@
     var d = s.detector || {}, live = detLive(s), running = !!s.trial_id, a = d.auto_slip;
     var t, cls = '';
     if (live) {
-      t = 'connected, ' + (d.kind === 'presence' ? 'Demo' : modeWord(d.mode)) + (d.mode === 'active' ? ' (stops the drum)' : d.mode === 'shadow' ? ' (you stop the drum)' : ' (not watching)');
+      t = 'connected, ' + (d.demo === true ? 'Demo' : (d.kind === 'presence' ? 'blue frog, ' : '') + modeWord(d.mode)) + (d.mode === 'active' ? ' (stops the drum)' : d.mode === 'shadow' ? ' (you stop the drum)' : ' (not watching)');
       if (d.video === false) { t += ', no picture'; cls = 'amber'; } else cls = d.mode === 'off' ? '' : 'ok';
     } else if (d.connected) {
       t = 'last report too old, treated as not connected'; cls = 'amber';
@@ -1550,7 +1553,8 @@
     else if (live && d.state === 'detector error') { t = 'Detector: ' + frogWords(d.note || 'detector error'); cls = 'amber'; }
     else t = live && d.video !== false ? M.d : 'Slip detector: ' + x.t;
     el.labDet.textContent = t; el.labDet.className = 'detmoded' + (cls ? ' ' + cls : '') + (h ? ' wrap' : ''); el.labDet.title = t;
-    var head = demo ? demoHead(s) : null, ht = head ? head.t : M.t;
+    var kind = live && live.kind === 'presence' ? 'presence' : 'slip';
+    var head = demo ? demoHead(s) : null, ht = head ? head.t : (m === 'off' ? M.t : M.t.replace('DETECTOR', WATCH_WORD[kind]));
     if (el.detModeTxt.textContent !== ht) el.detModeTxt.textContent = ht;
     el.detMode.setAttribute('data-mode', demo ? 'demo' : m);
     el.detMode.setAttribute('data-obj', head ? head.obj : '');
@@ -1561,7 +1565,7 @@
       el.detModeM.setAttribute('data-obj', head ? head.obj : '');
     }
     setIc(el.detModeIc, demo ? (head.obj === 'gone' ? 'alert-octagon' : 'circle-check') : M.ic);
-    el.hdrDet.textContent = 'Detector: ' + (demo ? 'DEMO (stops when the frog is gone)' : m !== 'off' ? M.w + (m === 'active' ? ' (stops the drum)' : ' (you stop the drum)')
+    el.hdrDet.textContent = 'Detector: ' + (demo ? 'DEMO (stops when the frog is gone)' : m !== 'off' ? (kind === 'presence' ? 'BLUE FROG ' : '') + M.w + (m === 'active' ? ' (stops the drum)' : ' (you stop the drum)')
       : 'OFF, ' + (live ? 'detector connected' : s.trial_id && d.lost_in_trial ? 'DISCONNECTED' : 'no detector app'));
     el.hdrDet.className = 'sbp' + (x.cls ? ' ' + x.cls : '');
     renderDetButtons(live, m);
@@ -1581,13 +1585,13 @@
     if (!live.remote) return { t: 'Old detector app: update FroggyDetector to switch it from here.', cls: 'amber' };
     var rk = req && req.kind;
     if (req && (req.mode !== m || (rk && rk !== (live.kind || 'slip')))) {
-      var w = rk === 'presence' ? 'DEMO' : rk === 'slip' && live.kind === 'presence' ? 'end of Demo' : modeWord(req.mode).toUpperCase();
+      var w = req.demo ? 'DEMO' : (rk === 'presence' ? 'BLUE FROG ' : rk === 'slip' ? 'FROG SLIP ' : '') + modeWord(req.mode).toUpperCase();
       return { t: 'Requested ' + w + ', waiting for the detector app' + (req.age_s >= 3 ? ' (' + fmt(req.age_s, 0) + ' s)' : ''), cls: 'amber' };
     }
     return null;
   }
   function renderDetButtons(live, m) {
-    var req = live && live.request, remote = !!(live && live.remote), demo = !!(live && live.kind === 'presence');
+    var req = live && live.request, remote = !!(live && live.remote), demo = !!(live && live.kind === 'presence' && live.demo === true);
     var running = !!(state.st && state.st.trial_id);
     // Off / Auto / Manual / Demo are one choice, shown in the Lab AND the Motor view, always visible: the current one
     // is checked (in Demo only Demo); pressing Off, Auto or Manual while Demo is on leaves Demo for that mode
@@ -1613,15 +1617,12 @@
     if (!b || b.disabled) return;
     var body, live = detLive(state.st);
     var isDemo = b.classList.contains('demobtn');
-    if (isDemo && live && live.kind === 'presence') return;  // already in Demo: leave it with Off, Auto or Manual
+    if (isDemo && live && live.kind === 'presence' && live.demo === true) return;  // already in Demo: leave it with Off, Auto or Manual
     if (isDemo || b === el.lockBtn) {
       if (!live) { detAsk.err = 'Demo needs the detector app running on the laptop.'; detAsk.errT = Date.now(); if (state.st) renderDetector(state.st); return; }
-      if (b === el.lockBtn) body = { mode: 'active', kind: 'presence', lock: true };
-      else {
-        try { localStorage.setItem(DEMO_PREV, detMode(state.st)); } catch (err) { /* private mode */ }
-        body = { mode: 'active', kind: 'presence' };
-      }
-    } else body = live && live.kind === 'presence' ? { mode: b.dataset.det, kind: 'slip' } : { mode: b.dataset.det };
+      if (b === el.lockBtn) body = { mode: 'active', kind: 'presence', lock: true, demo: true };
+      else body = { mode: 'active', kind: 'presence', demo: true };
+    } else body = { mode: b.dataset.det, demo: false };   // Off: nothing watching (the detector kind is left alone)
     detAsk.busy = true; detAsk.err = '';
     if (state.st) renderDetector(state.st);
     try {
@@ -1647,6 +1648,8 @@
   function renderDetBox(s) {
     var d = detLive(s), b = d && d.box;
     var pic = el.camWrap.getAttribute('data-cam') === 'live' && !el.cam.hidden;
+    // never the slip detector's old hand-drawn box: the page only offers Off and Demo (Sawyer 2026-12-07)
+    if (d && d.box_source === 'operator') b = null;
     if (!d || !validBox(b) || !pic) { el.detBox.hidden = true; return; }
     var nw = el.cam.naturalWidth || 640, nh = el.cam.naturalHeight || 480;
     var W = el.camWrap.clientWidth, H = el.camWrap.clientHeight, k = Math.min(W / nw, H / nh), dw = nw * k, dh = nh * k;

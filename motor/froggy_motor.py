@@ -1392,8 +1392,9 @@ class DetectorLink:
         self.t = None
         self.req = None          # mode asked for on the page: {"mode", "seq", "t"} until the app's heartbeat confirms it
         self.seq = 0
+        self.demo = False        # Demo chosen on the page (Presence + Auto + the START gate); any other choice clears it
 
-    def request(self, mode, kind=None, lock=False):
+    def request(self, mode, kind=None, lock=False, demo=False):
         """The page asks the app for a mode (and, app 1.3.0 on, a detector kind or Lock on). It reaches the app in
         the reply to its next heartbeat; the app's following heartbeat confirms it (request_seq). Never moves the
         motor."""
@@ -1414,6 +1415,7 @@ class DetectorLink:
                 self.req["kind"] = kind
             if lock:
                 self.req["lock"] = True
+            self.demo = demo is True and mode == "active" and kind == "presence"
             return {k: v for k, v in self.req.items() if k != "t"}
 
     def pending(self):
@@ -1453,7 +1455,11 @@ class DetectorLink:
             req = self.pending()
             if req is not None:
                 req["age_s"] = round(self.clock() - self.req["t"], 1)
+                req["demo"] = self.demo
             d["request"] = req
+            # Demo is what the page chose AND what the app reports (Presence, Auto): Auto or Manual on the blue frog
+            # without Demo is not Demo (no START gate)
+            d["demo"] = self.demo and d.get("kind") == "presence" and d.get("mode") == "active"
         d.update(connected=age < self.TIMEOUT_S, seen=True, age_s=round(age, 1))
         if not d["connected"]:
             d["box"] = None                              # a stale detector's box is not shown
@@ -2039,7 +2045,7 @@ class Controller:
             self.trial = Trial(self, mode, rpm, accel_s, hold_s, decel_s, direction, continuous)
             self._next_sample_t = self.t()
             det = self.detector.snapshot()
-            if det.get("connected") and det.get("kind") == "presence":
+            if det.get("connected") and det.get("demo") is True:
                 self.trial.meta["demo"] = True   # started in Demo (Lab or Motor view): the Trials list says "demo"
             if lab is not None:
                 with self.trial.lock:
@@ -3774,6 +3780,7 @@ CAPTIVE_PROBES = {
 
 OPEN_POSTS = ("/api/stop", "/api/estop", "/api/pin", "/api/pin/forget", "/api/clock", "/api/detector/heartbeat",
               "/api/detector/trace")
+OPEN_POSTS += ("/api/detector/frames",)     # the app's frog gone pictures (froggy_snaps.py): records data only
 DETECTOR_TRACE_MAX_BYTES = 4_000_000
 
 
@@ -3912,6 +3919,8 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
                 if path.endswith(".json") or not path.endswith(".csv"):
                     return self._json(rows_)
                 self._csv(lab_csv(rows_), lab_trials_file_name())
+            elif path.startswith("/api/frames/"):
+                self._frames(path)
             elif path == "/stream.mjpg":
                 if camera is None:
                     return self._json({"error": "no camera on this controller (dry run, or camera = false)"}, 503)
@@ -4053,7 +4062,8 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
                                    "phase": ctl.phase, "request": req})
             if path == "/api/detector/mode":           # the page's Off / Auto / Manual and Demo: never moves the motor
                 try:
-                    req = ctl.detector.request(body.get("mode"), body.get("kind"), body.get("lock") is True)
+                    req = ctl.detector.request(body.get("mode"), body.get("kind"), body.get("lock") is True,
+                                               body.get("demo") is True)
                 except ValueError as e:
                     return refuse(400, str(e))
                 except RuntimeError as e:
@@ -4062,6 +4072,8 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
                 return self._json({"ok": True, "request": req})
             if path == "/api/detector/trace":
                 return self._detector_trace(body, len(raw), refuse)
+            if path == "/api/detector/frames":
+                return self._detector_frames(body, len(raw), refuse)
             if path == "/api/shutdown":
                 return self._shutdown()
             if path == "/api/hotspot/test":
@@ -4099,7 +4111,7 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
                 if kw["direction"] not in ("cw", "ccw"):
                     return self._json({"ok": False, "error": "dir must be cw or ccw"}, 400)
                 det = ctl.detector.snapshot()
-                demo_on = bool(det.get("connected")) and det.get("kind") == "presence"
+                demo_on = bool(det.get("connected")) and det.get("demo") is True
                 if demo_on or body.get("demo") is True:
                     # Demo is on (the detector app watches the top face): every start, from the Lab or the Motor
                     # view, needs the object locked on and live video, so the drum never spins unwatched in Demo
@@ -4173,6 +4185,49 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
             if path == "/api/lab/current" and "lab" in res:
                 reply["lab"] = res["lab"]
             self._json(reply, 200 if err is None else 409)
+
+        def _detector_frames(self, body, nbytes, refuse):
+            """POST /api/detector/frames {trial_id, frames: {present, gone}}: the app's frog gone pictures."""
+            try:
+                import froggy_snaps
+            except ImportError:
+                return refuse(404, "froggy_snaps.py is not installed next to froggy_motor.py")
+            if nbytes > froggy_snaps.MAX_BODY_BYTES:
+                return refuse(413, "frog pictures too large")
+            try:
+                m = froggy_snaps.store(ctl.trials.path, body, ctl.trial.id if ctl.trial is not None else None)
+            except ValueError as e:
+                return refuse(400, str(e))
+            except LookupError as e:
+                return refuse(404, str(e))
+            except OSError as e:
+                return refuse(500, "frog pictures not saved: %s" % e)
+            log("  -> frog pictures stored for %s (%s)" % (m["trial_id"], ", ".join(w for w in froggy_snaps.WHICH if w in m)))
+            return self._json({"ok": True, "trial_id": m["trial_id"]})
+
+        def _frames(self, path):
+            """GET /api/frames/<id>.json and /api/frames/<id>.<present|gone>.jpg: the frog gone pictures, read only."""
+            if not self._same_origin():
+                return self._json({"error": "cross-origin request"}, 403)
+            try:
+                import froggy_snaps
+            except ImportError:
+                return self._json({"error": "no frog pictures on this machine"}, 404)
+            r = froggy_snaps.route(path)
+            if r is None:
+                return self._json({"error": "not found"}, 404)
+            if r[1] is None:
+                m = froggy_snaps.info(ctl.trials.path, r[0])
+                return self._json(m) if m else self._json({"error": "no frog pictures for trial %s" % r[0]}, 404)
+            b = froggy_snaps.image(ctl.trials.path, r[0], r[1])
+            if b is None:
+                return self._json({"error": "no picture"}, 404)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
 
         def _detector_trace(self, body, nbytes, refuse):
             """POST /api/detector/trace {trial_id, detector}: the app's record of a finished trial."""

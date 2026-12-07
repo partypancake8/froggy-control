@@ -373,6 +373,8 @@ body[data-link="down"] .lamp,body[data-link="down"] .rtband{opacity:.45}
      summary keep to one line each (the full text is in their tooltip and in Diagnostics) */
   .lastrun{flex:1 1 0}
   .lastrun .lbox .pv{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .lastrun{gap:3px;min-height:0}.lastrun .verdict{min-height:1.5em;flex:0 1 auto}
+  .lastrun .clidle{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:none}
   .params,.io{flex:none}
   /* Lab view: the drum camera is the main group, bottom right, as large as the height allows at 4:3. The Trend
      strip and the trial log share the bottom left. Four columns so the log can be wider than the form column while
@@ -496,3 +498,4 @@ body.nopin .pinonly{display:none}
   #trials .tbtns{grid-template-columns:repeat(5,minmax(0,1fr))}
   #trials .tbtns .pb,#trials .tbtns #t_all,#trials .tbtns #t_show{grid-column:auto}
 }
+

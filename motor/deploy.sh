@@ -49,6 +49,7 @@ SCP=(scp -q -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o "Control
 "${SSH[@]}" 'mkdir -p ~/froggy-motor/debs ~/froggy-motor/logs' || exit 1
 # code, settings, ui/ (minus screenshots, tests, logs, caches) and pi/ in one tar stream; no temp folders
 PARTS=(froggy_motor.py motor.toml)
+[[ -f "$HERE/froggy_snaps.py" ]] && PARTS+=(froggy_snaps.py)     # frog gone pictures (Results view)
 [[ -f "$HERE/motor.local.toml" ]] && PARTS+=(motor.local.toml)   # the owner's own settings, never in the repo
 [[ -d "$HERE/ui" ]] && PARTS+=(ui)
 [[ -d "$HERE/pi" ]] && PARTS+=(pi)

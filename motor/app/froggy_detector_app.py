@@ -40,6 +40,10 @@ BUNDLE = getattr(sys, "_MEIPASS", HERE)
 sys.path.insert(0, os.path.dirname(HERE))          # froggy_slip.py next to the motor code (source checkout)
 import froggy_slip as fs  # noqa: E402
 import froggy_presence as fp  # noqa: E402
+try:
+    import froggy_snaps as fsn  # noqa: E402  (frog gone pictures for the Results view; optional)
+except ImportError:
+    fsn = None
 
 APP_VERSION = "1.3.0"   # this app (1.3.0: the Presence detector next to Slip); the detectors are fs.VERSION, fp.VERSION
 MODE_WORDS = {"off": "Off", "active": "Auto", "shadow": "Manual"}     # what a person reads; the wire keeps the values
@@ -210,8 +214,11 @@ class Core:
             self.mode = mode
             if self.trial_id:
                 self.trial_modes.append([round(time.time(), 3), mode])
-                if mode != "off" and self.det is None:
-                    self.det = fs.SlipDetector(self.params, self.box)
+                if mode != "off" and self.det is None and self.kind == "slip":
+                    try:
+                        self.det = fs.SlipDetector(self.params, self.box)
+                    except Exception as e:      # no slip box yet: the mode still changes, the slip detector waits
+                        self.log("slip detector not started: %s" % e)
         self.s.d["mode"] = mode
         self.s.save()
 
@@ -343,6 +350,7 @@ class Core:
             self.det = fs.SlipDetector(self.params, self.box) if self.mode != "off" and self.kind == "slip" else None
             if self.pres is not None:
                 self.pres.new_trial()
+            self.snaps = fsn.GoneSnaps(self.pparams.get("rotate", 180)) if fsn is not None else None
             self.slip = None
             self.hist = []
         self.log("trial %s started (%s)" % (tid, "Demo" if self.kind == "presence" else MODE_WORDS.get(self.mode, self.mode)))
@@ -374,6 +382,40 @@ class Core:
                     reported_slip=slip, time_base="t_s = camera hub clock minus the trial start (same Pi clock)"
                     if start else "t_s = camera hub clock (trial start unknown)")
         threading.Thread(target=self._upload, args=(tid, summ), daemon=True).start()
+        snaps, self.snaps = getattr(self, "snaps", None), None
+        if snaps is not None and snaps.gone is not None:
+            threading.Thread(target=self._upload_snaps, args=(tid, snaps, start), daemon=True).start()
+
+    def _upload_snaps(self, tid, snaps, start):
+        """The frog gone pictures (froggy_snaps.py) to POST /api/detector/frames. An older machine answers 404 "not
+        found": nothing more is sent. Never retried for long: the pictures are a nice-to-have."""
+        try:
+            frames = snaps.payload(t_offset=start or 0.0)
+        except Exception as e:
+            self.log("frog pictures for trial %s not made: %s" % (tid, e))
+            return
+        if not frames:
+            return
+        base = self.machine
+        for _ in range(10):
+            if self.stop_ev.is_set() or not base:
+                return
+            try:
+                code, j = http_json(base + "/api/detector/frames", {"trial_id": tid, "app": APP, "detector": "presence",
+                                                                   "frames": frames}, timeout=5.0)
+                if code == 200 and j.get("ok"):
+                    self.log("frog pictures stored with trial %s" % tid)
+                    return
+                if code == 404 and (j or {}).get("error") == "not found":
+                    self.log("frog pictures not sent: the machine's software does not take them yet")
+                    return
+                if code in (400, 401, 403, 413):
+                    self.log("frog pictures refused: %s" % (j or {}).get("error"))
+                    return
+            except Exception:
+                pass
+            self.stop_ev.wait(1.0)
+            base = self.machine or base
 
     def _upload(self, tid, summ):
         rec = {"trial_id": tid, "ok": False, "tries": 0, "error": ""}
@@ -471,6 +513,9 @@ class Core:
                 with self.lock:
                     if self.pres is pres:
                         self.pres = None            # a fresh detector from the next picture on
+            snaps = getattr(self, "snaps", None)
+            if snaps is not None and tid:
+                snaps.note(grey, uv, t, seq, pres, r)   # the last picture with the frog on, and the GONE picture
             if r.get("fire"):
                 if tid:
                     self._report_slip(tid, pres, mode)
@@ -597,7 +642,7 @@ class Core:
         self.set_mode(req["mode"])
         if req.get("kind") in KINDS and req["kind"] != self.kind:
             self.set_kind(req["kind"])
-            self.log("%s from the machine's page" % ("Demo on" if req["kind"] == "presence" else "Demo off, slip detector"))
+            self.log("watching %s, from the machine's page" % ("the blue frog" if req["kind"] == "presence" else "for a frog slip"))
         if req.get("lock") is True:
             try:
                 self.lock_on()

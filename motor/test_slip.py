@@ -621,6 +621,17 @@ def test_presence_gone_manual_records_only_auto_stops_and_demo_start_needs_prese
     _post(s.base + "/api/detector/heartbeat", dict(hb, kind="slip", state="ready"))
     r = _post(s.base + "/api/speed", {"rpm": 120, "accel_s": 0.6, "dir": "cw", "lab": demo_lab, "demo": True})
     assert not r["ok"] and "not switched on" in r["error"]
+    # Auto on the blue frog WITHOUT Demo: no START gate (Demo is a choice of its own on the page)
+    _post(s.base + "/api/detector/heartbeat", dict(hb, state="no object"))
+    assert _post(s.base + "/api/detector/mode", {"mode": "active", "kind": "presence", "demo": False})["ok"]
+    assert s.st()["detector"]["demo"] is False
+    r = _post(s.base + "/api/speed", {"rpm": 60, "accel_s": 0.6, "dir": "cw"})
+    assert r["ok"], r
+    assert _post(s.base + "/api/stop")["ok"]
+    s.wait(lambda st: st["trial_id"] is None and st["rpm_cmd"] == 0, what="stopped")
+    # Demo chosen on the page: now every START needs the frog locked on
+    assert _post(s.base + "/api/detector/mode", {"mode": "active", "kind": "presence", "demo": True})["ok"]
+    assert s.st()["detector"]["demo"] is True
     _post(s.base + "/api/detector/heartbeat", dict(hb, state="no object"))
     r = _post(s.base + "/api/speed", {"rpm": 120, "accel_s": 0.6, "dir": "cw", "lab": demo_lab, "demo": True})
     assert not r["ok"] and "FROG ON" in r["error"]

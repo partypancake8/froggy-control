@@ -1314,10 +1314,10 @@ def test_real_machine_page_has_no_simulation(browser, site, api):
         _close_routed(p)
 
 
-DET_TXT = {"off": "SLIP DETECTION: OFF",
-           "paused": "SLIP DETECTION: OFF",
-           "shadow": "SLIP DETECTION: MANUAL",
-           "active": "SLIP DETECTION: AUTO"}
+DET_TXT = {"off": "DETECTOR: OFF",
+           "paused": "DETECTOR: OFF",
+           "shadow": "DETECTOR: MANUAL",
+           "active": "DETECTOR: AUTO"}
 DET_IC = {"off": "#ti-camera-off", "shadow": "#ti-movie", "active": "#ti-alert-octagon"}
 
 
@@ -1578,31 +1578,27 @@ def test_detection_mode_buttons_switch_the_running_detector_app(browser, site, a
                                timeout=8000)
         assert page.evaluate("document.getElementById('labdet').scrollWidth <= document.getElementById('labdet').clientWidth")
         assert p.text("#detmodetxt") == DET_TXT["off"]
-        assert checked() == "off:true:true active:false:true shadow:false:true", checked()
+        assert checked() == "off:true:true", checked()                # only Off (and Demo) on the page now
         settings = tmp_path / "detector-settings.json"
         settings.write_text(json.dumps({"mode": "shadow"}))
         log = open(str(tmp_path / "detector.log"), "w")
         proc = subprocess.Popen([sys.executable, os.path.join(MOTOR, "app", "froggy_detector_app.py"), "--address", api,
                                  "--port", str(det_port), "--no-browser", "--no-search", "--settings", str(settings)],
                                 cwd=MOTOR, stdout=log, stderr=subprocess.STDOUT)
+        # an app left in Manual (set elsewhere) is still shown truthfully; no button is checked for it
         page.wait_for_function("document.getElementById('detmode').getAttribute('data-mode') === 'shadow'", timeout=20000)
         assert app_mode() == "shadow"
-        assert checked() == "off:false:false active:false:false shadow:true:false", checked()
-        assert p.text("#labdet") == "Slip detector: connected, Manual (you stop the drum), no picture"
-        for want in ("active", "off", "shadow"):
-            page.click("#detbtns button[data-det=%s]" % want)
-            wait_for(lambda: app_mode() == want, timeout=8, what="the app in %s" % want)
-            page.wait_for_function("document.querySelector('#detbtns button[data-det=%s]').getAttribute('aria-checked') "
-                                   "=== 'true'" % want, timeout=6000)
-            page.wait_for_function("document.getElementById('detmode').getAttribute('data-mode') === %r" % want,
-                                   timeout=6000)
-            assert p.text("#detmodetxt") == DET_TXT["paused" if want == "off" else want]
-            assert get_json(api + "/api/status")["detector"]["request"] is None
-            if want == "active":
-                page.locator("#detmode").screenshot(path=os.path.join(SHOTS, "detector-buttons-active.png"))
-        assert p.text("#hdrdet") == "Detector: MANUAL (you stop the drum)"
-        sent = [b["mode"] for x, b in p.posts if x == "/api/detector/mode"]
-        assert sent == ["active", "off", "shadow"], p.posts
+        assert checked() == "off:false:false", checked()
+        assert p.text("#detmodetxt") == DET_TXT["shadow"]
+        page.click("#detbtns button[data-det=off]")
+        wait_for(lambda: app_mode() == "off", timeout=8, what="the app in off")
+        page.wait_for_function("document.querySelector('#detbtns button[data-det=off]').getAttribute('aria-checked') "
+                               "=== 'true'", timeout=6000)
+        assert p.text("#detmodetxt") == DET_TXT["paused"]
+        assert get_json(api + "/api/status")["detector"]["request"] is None
+        page.locator("#detmode").screenshot(path=os.path.join(SHOTS, "detector-buttons-off.png"))
+        sent = [b for x, b in p.posts if x == "/api/detector/mode"]
+        assert sent == [{"mode": "off", "demo": False}], p.posts                  # never a kind: no slip detector
         assert not [x for x, _ in p.posts if x in MOVE_CALLS]
         assert get_json(api + "/api/status")["rpm_cmd"] == 0
         proc.terminate()
@@ -1610,18 +1606,17 @@ def test_detection_mode_buttons_switch_the_running_detector_app(browser, site, a
         proc = None
         page.wait_for_function("document.getElementById('labdet').textContent.indexOf('No detector app: froggy-sim starts it.') === 0",
                                timeout=8000)
-        assert checked() == "off:true:true active:false:true shadow:false:true", checked()
+        assert checked() == "off:true:true", checked()
         # a request the app has not confirmed yet: outlined, and said in words; an old app: disabled with the reason
         det = {"detector": {"connected": True, "seen": True, "mode": "shadow", "age_s": 0.2, "video": True,
-                            "remote": True, "request": {"mode": "active", "seq": 9, "age_s": 4.0}}}
+                            "remote": True, "request": {"mode": "off", "seq": 9, "age_s": 4.0}}}
         _patch_status(page, lambda: det)
-        page.wait_for_function("document.getElementById('labdet').textContent.indexOf('Requested AUTO, waiting') === 0",
+        page.wait_for_function("document.getElementById('labdet').textContent.indexOf('Requested OFF, waiting') === 0",
                                timeout=5000)
-        assert _det_btn(page, "active", "getAttribute('data-pending')") == "1"
-        assert checked() == "off:false:false active:false:false shadow:true:false", checked()
+        assert _det_btn(page, "off", "getAttribute('data-pending')") == "1"
         det["detector"] = dict(det["detector"], remote=False, request=None)
         page.wait_for_function("document.getElementById('labdet').textContent.indexOf('Old detector app: update FroggyDetector to switch it from here.') === 0", timeout=5000)
-        assert checked() == "off:false:true active:false:true shadow:true:true", checked()
+        assert checked() == "off:false:true", checked()
     finally:
         if proc is not None:
             proc.terminate()
@@ -1912,9 +1907,8 @@ def test_demo_end_to_end_with_the_detector_app(browser, tmp_path):
         # the app's own heartbeat switches the page to Demo (never just the request); Off / Auto / Manual stay
         # visible and usable, only Demo is checked
         page.wait_for_function("document.getElementById('detmode').getAttribute('data-mode') === 'demo'", timeout=20000)
-        for d in ("off", "active", "shadow"):
-            assert page.locator("#detbtns button[data-det=%s]" % d).is_visible()
-            assert page.get_attribute("#detbtns button[data-det=%s]" % d, "aria-checked") == "false"
+        assert page.locator("#detbtns button[data-det=off]").is_visible()
+        assert page.get_attribute("#detbtns button[data-det=off]", "aria-checked") == "false"
         assert page.get_attribute("#demobtn", "aria-checked") == "true"
         st = _status(page_port)["detector"]
         assert st["kind"] == "presence" and st["mode"] == "active"
@@ -1958,7 +1952,7 @@ def test_demo_end_to_end_with_the_detector_app(browser, tmp_path):
         assert row["frog_id"] == "DEMO" and row["notes"].startswith("[demo]") and "object" not in row["species"].lower() and row["outcome"] == "slipped"
         assert abs(float(row["slip_rpm"]) - rpm) < 1.0 and row["slip_source"] == "auto"
         assert p.text("#detmodetxt").startswith("Frog gone at ")              # stays shown until the next START
-        # the Motor view has the same choice, Demo checked there too; Manual there leaves Demo for the slip detector
+        # the Motor view has the same choice, Demo checked there too; Off there leaves Demo
         page.click(".titlebar button[data-view=motor]")
         page.wait_for_selector("#detbtnsm", state="visible", timeout=5000)
         assert page.get_attribute("#detbtnsm .demobtn", "aria-checked") == "true"
@@ -1966,18 +1960,21 @@ def test_demo_end_to_end_with_the_detector_app(browser, tmp_path):
         assert page.get_attribute("#detmodem", "data-mode") == "demo"
         page.screenshot(path=os.path.join(SHOTS, "demo-gone-motor-1280x860.png"))
         assert page.evaluate("document.documentElement.scrollHeight <= 860"), "the Motor view must fit 1280 x 860"
-        page.click("#detbtnsm button[data-det=shadow]")
-        page.wait_for_function("document.querySelector('#detbtnsm button[data-det=shadow]').getAttribute('aria-checked') "
+        page.click("#detbtnsm button[data-det=off]")
+        page.wait_for_function("document.querySelector('#detbtnsm button[data-det=off]').getAttribute('aria-checked') "
                                "=== 'true'", timeout=20000)
         assert page.get_attribute("#detbtnsm .demobtn", "aria-checked") == "false"
-        page.wait_for_function("document.getElementById('detmodetxtm').textContent === 'SLIP DETECTION: MANUAL'",
-                               timeout=20000)
-        assert page.get_attribute("#detbtns button[data-det=shadow]", "aria-checked") == "true"
+        page.wait_for_function("document.getElementById('detmodetxtm').textContent === 'DETECTOR: OFF'", timeout=20000)
+        assert page.get_attribute("#detbtns button[data-det=off]", "aria-checked") == "true"
         page.click(".titlebar button[data-view=lab]")
-        page.wait_for_function("document.getElementById('detmodetxt').textContent === 'SLIP DETECTION: MANUAL'",
-                               timeout=20000)
+        page.wait_for_function("document.getElementById('detmodetxt').textContent === 'DETECTOR: OFF'", timeout=20000)
         st = _status(page_port)["detector"]
-        assert st["kind"] == "slip" and st["mode"] == "shadow"
+        # Off never switches the app to the slip detector (Sawyer 2026-12-07): it stays on the blue frog, not watching
+        assert st["kind"] == "presence" and st["mode"] == "off" and st["demo"] is False
+        # only Off and Demo on the page, in both views
+        for sel in ("#detbtns", "#detbtnsm"):
+            assert page.evaluate("[].map.call(document.querySelectorAll('%s button:not([hidden])'), function (b) "
+                                 "{ return b.textContent.trim() }).join(' ')" % sel) == "Off Demo"
         assert not any(x == "/api/pin" for x, _ in p.posts)
     finally:
         try:

@@ -1,0 +1,96 @@
+/* Results view (ui/results.js): pick a saved trial, see its holding force and speed graphs. Same flat panel style
+   as app.css (1 px borders, titled group boxes, theme colours from its variables); only text in var(--fg), never a
+   grey. Nothing here touches the Motor or Lab layout: every rule is scoped to #respanel or the Results entry. */
+
+/* the Results entry in the view switch: an <a> drawn exactly like the Motor and Lab radio buttons */
+/* tighter insets than Motor and Lab (about 16 px): the 1440 px title bar keeps to one line */
+.viewseg a.resview{display:flex;align-items:center;gap:4px;flex:none;min-height:26px;margin-left:-1px;padding:2px 4px 2px 4px;font-size:13px;
+  background:var(--btn);border:1px solid var(--btnline);border-radius:0;color:var(--btnfg);text-decoration:none;cursor:pointer}
+.viewseg a.resview::before{content:"";flex:none;box-sizing:border-box;width:13px;height:13px;border-radius:50%;background:var(--field);border:1px solid var(--btnline)}
+.viewseg a.resview[aria-checked="true"]{background:var(--sel);color:var(--selfg);font-weight:700}
+.viewseg a.resview[aria-checked="true"]::before{border:2px solid var(--selfg);padding:2px;background:var(--selfg);background-clip:content-box}
+
+#respanel{flex:1 1 auto;display:flex;flex-direction:column;gap:14px;padding:14px 10px 10px;min-width:0;min-height:0;background:var(--face);color:var(--fg)}
+#respanel .resside{display:flex;flex-direction:column;gap:14px;min-width:0;min-height:0}
+#respanel .resleft{display:flex;flex-direction:column;gap:14px;min-width:0;min-height:0}
+#respanel .resleft .respick{flex:1 1 0;min-height:0}
+#respanel .resleft .resinfo{flex:none}
+
+/* trial picker */
+#respanel .respick{display:flex;flex-direction:column;gap:8px}
+#respanel .rstbl{font-size:14px}
+#respanel .rstbl th{color:var(--fg);font-size:13px}
+#respanel .rstbl td{padding:4px 6px;vertical-align:top}
+#respanel .rstbl tbody tr:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+#respanel .rswhen{display:block;font-weight:700}
+#respanel .rsid{display:block;font-size:12px;font-weight:600;white-space:normal;overflow-wrap:anywhere}
+#respanel .rsbtns{display:flex;gap:8px}
+#respanel .rsbtns .pb{flex:1;min-height:34px}
+
+/* numbers */
+#respanel .resnums{display:flex;flex-direction:column;gap:8px}
+#respanel .rsin{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;grid-template-rows:auto auto;column-gap:14px;row-gap:2px;align-items:center}
+#respanel .rsf{display:grid;grid-template-columns:auto minmax(4em,1fr);align-items:center;gap:8px;grid-row:1}
+#respanel .rsf .flbl{white-space:nowrap}
+#respanel .rsfrom{grid-row:2;font:600 13px/1.2 var(--sans);color:var(--fg);padding-left:2px}
+#respanel #rs_csv{grid-row:1 / span 2;grid-column:3;min-height:40px;white-space:nowrap}
+#respanel .rsgrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+#respanel .rstile{display:flex;flex-direction:column;min-width:0;border:1px solid var(--fieldline);background:var(--m-face);color:var(--m-fg);padding:4px 8px 5px}
+#respanel .rslbl{font:700 var(--fs)/1.25 var(--sans);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#respanel .rsval{display:flex;align-items:baseline;justify-content:flex-end;gap:6px;min-width:0;white-space:nowrap}
+#respanel .rsval b{font:700 clamp(24px,2.2vw,42px)/1.1 var(--sans);font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis}
+#respanel .rsunit{font:700 16px/1 var(--sans)}
+#respanel .rssub{font:600 13px/1.25 var(--sans);text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:1.25em}
+#respanel .rstile.force{grid-column:span 2;border:2px solid var(--m-fg)}
+#respanel .rstile.force .rsval b{font-size:clamp(34px,3.4vw,60px)}
+#respanel .rstile.force .rsval2 b{font-size:clamp(20px,1.7vw,30px)}
+#respanel .rstile.need .rsval b{font-size:clamp(18px,1.5vw,26px);color:var(--m-amber)}
+#respanel .rstile.peak .rslbl{color:var(--m-amber)}
+#respanel .rsformula{margin:0;font:600 14px/1.3 var(--sans)}
+#respanel #rs_rpms{white-space:normal}
+
+/* graphs */
+#respanel .resgraphs{display:flex;flex-direction:column;gap:6px}
+#respanel .rshead{display:flex;align-items:center;font-weight:700}
+#respanel .rslegend{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font:700 14px/1.2 var(--sans)}
+#respanel .sw.rel{background:none;border-top:2px dashed var(--bad);height:0}
+#respanel .rschart{position:relative;flex:1 1 0;min-height:0;border:1px solid var(--line);overflow:hidden}
+#respanel .rschart .uplot{position:absolute;inset:0}
+
+/* trial details */
+#respanel .resinfo{display:flex;flex-direction:column}
+#respanel .resinfo dl{flex:0 1 auto;min-height:0;overflow:auto;grid-template-columns:auto minmax(0,1fr)}
+
+/* frog gone pictures: before (frog on, green box) over after (frog gone, red box), as large as the column allows */
+#respanel .resshots{flex:1 1 0;min-height:0;display:flex;flex-direction:column}
+#respanel .rsshots{flex:1 1 0;min-height:0;display:flex;flex-direction:column;gap:8px}
+#respanel .rsshot{flex:1 1 0;min-height:0;margin:0;display:flex;flex-direction:column;gap:2px}
+#respanel .rsshot img{flex:1 1 0;min-height:0;width:100%;object-fit:contain;object-position:center top;background:var(--cam-bg);border:1px solid var(--line)}
+#respanel .rsshot figcaption{display:flex;flex-wrap:wrap;gap:0 8px;font:600 14px/1.25 var(--sans)}
+#respanel .rsnoshot{margin:0;font:600 14px/1.3 var(--sans)}
+#respanel .resinfo dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 10px;margin:0;font-size:14px}
+#respanel .resinfo dt{font-weight:700}
+#respanel .resinfo dd{margin:0;overflow-wrap:anywhere}
+#respanel .rsmsg{margin:8px 0 0;font-weight:600;overflow-wrap:anywhere}
+
+/* desktop: fixed grid filling the window, the same columns as the Motor view (picker | numbers and graphs | E-STOP) */
+@media (min-width:1100px) and (min-height:840px){
+  #respanel{display:grid;grid-template-columns:minmax(330px,24fr) minmax(0,53fr) var(--side);
+    grid-template-rows:auto minmax(0,1fr);grid-template-areas:"pick nums side" "pick graphs side"}
+  #respanel .resleft{grid-area:pick}
+  #respanel .resnums{grid-area:nums}
+  #respanel .resgraphs{grid-area:graphs;min-height:0}
+  #respanel .resside{grid-area:side}
+}
+/* stacked: the page scrolls, the charts get a fixed height */
+@media not all and (min-width:1100px) and (min-height:840px){
+  #respanel .respick .tblwrap{max-height:18em}
+  #respanel .resleft .respick{flex:none}
+  #respanel .rsshot img{flex:none;height:auto;aspect-ratio:4 / 3}
+  #respanel .resshots,#respanel .rsshots,#respanel .rsshot{flex:none}
+  #respanel .rschart{flex:none;height:240px}
+  #respanel .rsgrid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  #respanel .rsin{grid-template-columns:minmax(0,1fr);grid-template-rows:none}
+  #respanel .rsf,#respanel .rsfrom,#respanel #rs_csv{grid-row:auto;grid-column:auto}
+}
+#respanel .rstile.need .rsunit{display:none}

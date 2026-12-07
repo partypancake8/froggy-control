@@ -2426,6 +2426,7 @@ def test_detector_link_demo_kind_and_lock():
     assert req["kind"] == "presence" and req["lock"] is True and req["mode"] == "active"
     with link.lock:
         assert link.pending() == req
+    assert link.demo is False                         # Demo only when the page asks for it
     reply = link.beat({"mode": "active", "kind": "presence", "state": "present", "remote_mode": True,
                        "remote_kind": True, "request_seq": req["seq"], "video": True})
     assert reply is None

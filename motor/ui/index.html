@@ -8,6 +8,7 @@
 <script>/* night is the default; only a saved toggle (not the OS preference) picks day */try{var t=localStorage.getItem('froggy-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
 <link rel="stylesheet" href="vendor/uplot/uPlot.min.css">
 <link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="results.css">
 </head>
 <body class="nopin">
 <header class="titlebar">
@@ -85,11 +86,9 @@
     <p class="hint" id="modehint">Ramps to the speed and holds until you press STOP.</p>
 
     <div class="detmodem" id="detmodem" data-mode="off" role="group" aria-label="Detector">
-      <span class="detmodemh" id="detmodetxtm" role="status" aria-live="polite">SLIP DETECTION: OFF</span>
-      <div class="detbtns" id="detbtnsm" role="radiogroup" aria-label="Detector (switches the detector app on the laptop)">
+      <span class="detmodemh" id="detmodetxtm" role="status" aria-live="polite">DETECTOR: OFF</span>
+      <div class="detbtns" id="detbtnsm" role="radiogroup" aria-label="Detector: Off or Demo (switches the detector app on the laptop)">
         <button type="button" role="radio" data-det="off" aria-checked="true" disabled>Off</button>
-        <button type="button" role="radio" data-det="active" aria-checked="false" disabled>Auto</button>
-        <button type="button" role="radio" data-det="shadow" aria-checked="false" disabled>Manual</button>
         <button type="button" role="radio" class="demobtn" aria-checked="false" title="Demo: watch the frog on the drum (the blue eraser) and stop the drum when it is gone">Demo</button>
       </div>
     </div>
@@ -230,11 +229,9 @@
     </div>
     <div class="frow" id="labnotesrow"><label class="flbl" for="lab_notes">Notes</label><div class="txtf"><input id="lab_notes" type="text" autocomplete="off"></div></div>
     <div class="detmode" id="detmode" data-mode="off" role="group" aria-label="Automatic slip detection">
-      <svg class="ic s30" id="detmodeic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-circle-x"></use></svg><span class="detmodeh" id="detmodetxt" role="status" aria-live="polite">SLIP DETECTION: OFF</span><span class="detmoded" id="labdet" role="status" aria-live="polite">Slip detector: not connected</span>
-      <div class="detbtns" id="detbtns" role="radiogroup" aria-label="Slip detection (switches the detector app on the laptop)">
+      <svg class="ic s30" id="detmodeic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-circle-x"></use></svg><span class="detmodeh" id="detmodetxt" role="status" aria-live="polite">DETECTOR: OFF</span><span class="detmoded" id="labdet" role="status" aria-live="polite">Slip detector: not connected</span>
+      <div class="detbtns" id="detbtns" role="radiogroup" aria-label="Detector: Off or Demo (switches the detector app on the laptop)">
         <button type="button" role="radio" data-det="off" aria-checked="true" disabled>Off</button>
-        <button type="button" role="radio" data-det="active" aria-checked="false" disabled>Auto</button>
-        <button type="button" role="radio" data-det="shadow" aria-checked="false" disabled>Manual</button>
         <button type="button" role="radio" class="demobtn" id="demobtn" aria-checked="false" title="Demo: watch the frog on the drum (the blue eraser) and stop the drum when it is gone">Demo</button>
         <button type="button" class="lockbtn" id="lockbtn" hidden title="Take the frog on the drum now">Lock on</button>
       </div>
@@ -423,5 +420,6 @@
 <script src="vendor/uplot/uPlot.iife.min.js"></script>
 <script src="vendor/jspdf/jspdf.umd.min.js"></script>
 <script src="app.js"></script>
+<script src="results.js"></script>
 </body>
 </html>
