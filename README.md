@@ -22,15 +22,13 @@ You need: the machine, its label (it lists the Wi-Fi password), a Windows 10 or 
    - A black window opens and stays open. That window is the app: leave it open (minimise it if you like). Closing it quits the detector.
    - Its own page opens in your browser at `http://127.0.0.1:7896/`. You should not get a Windows Firewall question, because the app only talks to the machine and to your own browser; if one appears anyway, either answer is fine.
    - When it has found the machine, the top right says "Machine: 10.42.0.1", the camera picture is live, and the Camera reading shows a frame rate. If it says "Cannot find the Froggy machine", check you are still on `froggy`, then press Try again (or type `10.42.0.1` in the Address box and press Connect).
-8. **Set the frog box** (on the detector page). With the frog sitting in the drum, drag on the camera picture to draw a box around the frog; you can drag inside the box to move it, or drag its corner to resize. If you skip this, "Use automatic box" finds the frog by itself once the drum turns. The detector page only shows what the app sees. Everything else is picked on the control page, in the slip detection box right above START:
-   - **Manual** (the default): the app shows and records the slip, and you stop the drum yourself. Start here.
-   - **Auto**: when it detects the slip, the machine starts its normal STOP slow-down.
-   - **Off**: no detection; you mark the slip by hand.
+8. **Pick the detector mode** (on the control page). For now the control page has two buttons, in the detector box right above START in both the Lab and the Motor view (Auto and Manual are off the page for now):
+   - **Off**: nothing watches the drum; you mark the slip by hand with MARK SLIP.
    - **Demo**: see "Demo with the blue eraser" below.
-   - The app picks the change up within about a second, and the box only shows the new choice once the app confirms it (until then it says "waiting for the detector app"). If no detector app is running, the buttons are greyed out and the box says how to start it.
+   - The app picks the change up within about a second, and the box only shows the new choice once the app confirms it (until then it says "waiting for the detector app"). If no detector app is running, the buttons are greyed out and the box says how to start it. The detector page only shows what the app sees.
 9. **Run one trial** (on the control page). Click "Lab" at the top.
    1. Fill in **1 Subject** (Species, Frog ID, Mass, Operator) and **2 Conditions** (Surface, Temperature, Humidity, Radius from axis, which starts at 76.2 mm). Fields with a star are required; the line under START says what is still missing.
-   2. In **3 Trial**, check Target RPM (300 to start) and Ramp time (30 s), and that the band right above START shows the slip detection you want, in words, icon and colour: **OFF** (mark slips by hand), **MANUAL** (shows and records the slip, you stop the drum) or **AUTO** (stops the drum on a slip). The line under it says what the choice does, or whether the app is running at all. It drops back to OFF by itself if the detector app stops reporting for 3 seconds.
+   2. In **3 Trial**, check Target RPM (300 to start) and Ramp time (30 s), and that the band right above START says **DETECTOR: OFF** (mark slips by hand). The line under it says whether the app is running at all. It drops back to OFF by itself if the detector app stops reporting for 3 seconds.
    3. Press **START**. The first time, confirm "Yes, spin the motor".
    4. The drum ramps up to the target speed and holds it. While the detector follows the frog, the Camera picture on the control page shows its box around the frog in green ("FROG, tracking"); the box turns red and says SLIP when the detector fires. When the frog slips, the detector shows "SLIP DETECTED" on both pages; press **MARK SLIP** on the control page too if you saw it yourself (it always works, in every mode, and starts the normal slow-down). If the frog never slips, press **STOP**. STOP and the red EMERGENCY STOP button always work.
    5. When the drum is at rest, **4 Outcome** appears: pick slipped, held to max, aborted or invalid, then press **SAVE TRIAL**. The next START waits until this is saved.
@@ -41,12 +39,12 @@ You need: the machine, its label (it lists the Wi-Fi password), a Windows 10 or 
 
 For showing the machine without a frog. A 2 x 2 inch blue eraser stands in for the frog. The detector app watches the frog (the eraser, which it finds by its colour) on the drum and stops the drum when the frog flies off.
 
-1. Start the detector app on the laptop as in step 7. Open the control page, click "Lab".
-2. In the slip detection box, press **Demo**. The box turns green and the Off / Auto / Manual buttons go away.
+1. Start the detector app on the laptop as in step 7 and open the control page.
+2. In the detector box (Lab or Motor view), press **Demo**. The box turns green and Demo is checked.
 3. With the drum stopped, put the eraser on the top face, near the middle, and take your hand away. After about a second the box says **DEMO: FROG ON, ready** and the camera picture shows a FROG box around it.
 4. Set Target RPM and Ramp time as usual and press **START**. You don't need the frog fields: the trial is saved with DEMO placeholders and a `[demo]` note, so it never mixes with frog data. START stays grey until the eraser is locked on and the camera picture is live. While Demo is on, the Motor view's START is held back the same way.
 5. When the eraser leaves the top face the drum stops like a slip stop, and the box says **Frog gone at N rpm, stopped**. That speed is saved as the trial's slip speed.
-6. Put the eraser back to go again. Press **Demo** again to go back to the frog slip detector.
+6. Put the eraser back to go again. Press **Off** to leave Demo.
 
 ### If something is wrong
 
