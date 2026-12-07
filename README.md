@@ -26,9 +26,10 @@ You need: the machine, its label (it lists the Wi-Fi password and the 4-digit co
    - **Shadow** (the default): the app detects and records the slip but never stops the motor. Start here.
    - **Active**: when it detects the slip, the machine starts its normal STOP slow-down.
    - **Off**: no detection; you mark the slip by hand.
+   - You can also switch the mode from the control page: the slip detection box right above START has **Off**, **Shadow** and **Active** buttons. The app picks the change up within about a second and the box only shows the new mode once the app confirms it (until then it says "waiting for the detector app"). Off there pauses the app but keeps it connected, so you can turn it back on from the page. If no detector app is running, the buttons are greyed out and the box says how to start it.
 9. **Run one trial** (on the control page). Click "Lab" at the top.
    1. Fill in **1 Subject** (Species, Frog ID, Mass, Operator) and **2 Conditions** (Surface, Temperature, Humidity, Radius from axis, which starts at 76.2 mm). Fields with a star are required; the line under START says what is still missing.
-   2. In **3 Trial**, check Target RPM (300 to start) and Ramp time (30 s), and that "Slip detector" says "connected, shadow" (or "active"). The big band right above START shows the auto slip detection mode in words, icon and colour: **OFF** (mark slips by hand), **SHADOW** (records the slip, does not stop the drum) or **ACTIVE** (stops the drum on a slip). It drops back to OFF by itself if the detector app stops reporting for 3 seconds.
+   2. In **3 Trial**, check Target RPM (300 to start) and Ramp time (30 s), and that "Slip detector" says "connected, shadow" (or "active"). The big band right above START shows the auto slip detection mode in words, icon and colour: **OFF** (mark slips by hand), **SHADOW** (records the slip, does not stop the drum) or **ACTIVE** (stops the drum on a slip). OFF says whether the app is connected and paused or not running at all. It drops back to OFF by itself if the detector app stops reporting for 3 seconds.
    3. Press **START**. The first time, confirm "Yes, spin the motor", then type the control PIN from the label and press Unlock. The PIN is asked once per browser.
    4. The drum ramps up to the target speed and holds it. While the detector follows the frog, the Camera picture on the control page shows its box around the frog in green ("FROG, tracking"); the box turns red and says SLIP when the detector fires. When the frog slips, the detector shows "SLIP DETECTED" on both pages; press **MARK SLIP** on the control page too if you saw it yourself (it always works, in every mode, and starts the normal slow-down). If the frog never slips, press **STOP**. STOP and the red EMERGENCY STOP button always work, with no PIN.
    5. When the drum is at rest, **4 Outcome** appears: pick slipped, held to max, aborted or invalid, then press **SAVE TRIAL**. The next START waits until this is saved.
@@ -112,6 +113,8 @@ In a dry run the page shows a **SIMULATION** band under the title bar, so nobody
 
 `motor/frogsim.py` simulates a tree frog on the drum so the slip detector can be tested without a frog. The physics follows the commanded drum speed (centripetal force, gravity on the tube wall, Coriolis, toe pad adhesion and friction from literature ranges) and picks a failure: partial slip, creep, stick-slip, clean slide or fly-off, or a frog that never slips but breathes, repositions a foot, walks a step or turns. The picture is rendered headless in Blender through the camera pose and fisheye lens of the V12.8 CAD model, with the drum's own parts and the room behind them, then encoded as H.264 like the camera Pi. `tools/frogsim_camera.py` serves that picture on a TCP port exactly like the camera Pi, so the dry-run page, the camera hub and the detector app all see the simulated frog.
 
+A dry frog is the default and its picture is clean: nothing is drawn on the acrylic. Only a wet frog (`--surface wet`, and the wet trials in the scorer) gets a few small water drops (0.5 to 1.5 mm, spread over the acrylic and drawn through the real camera projection), a light smear and glints. Earlier versions put large made-up drops on every wet frog's picture; they are gone.
+
 To score the detector (needs Blender, numpy, PyAV and Pillow; at most 4 worker processes):
 
 ```sh
@@ -127,8 +130,10 @@ Results on 200 random trials per row, with the corrected camera view:
 | 1.2.0 | 1 | 135 of 137 | 0 | 2 | 1.6 % | 100 ms | 467 ms |
 | old (1.0.0) | 2 | 6 of 140 | 130 | | 8.3 % | 104 ms | 199 ms |
 | 1.2.0 | 2 | 140 of 140 | 0 | 0 | 0 % | 92 ms | 438 ms |
+| 1.2.0, clean dry picture (Dec 6) | 1 | 136 of 137 | 0 | 1 | 3.2 % | 96 ms | 434 ms |
+| 1.2.0, clean dry picture (Dec 6) | 2 | 138 of 140 | 1 | 1 | 0 % | 92 ms | 396 ms |
 
-These are simulation numbers only. They have not been measured on the real machine with a real frog yet, and the 200 ms target for p95 latency is not met (1.2.0 is at 438 to 467 ms).
+The last two rows are the same detector on the same frogs and drum speeds, with the made-up drops, smears and glints taken off the dry pictures and the wet ones redrawn as a few small drops. These are simulation numbers only. They have not been measured on the real machine with a real frog yet, and the 200 ms target for p95 latency is not met (1.2.0 is at 396 to 467 ms).
 
 The frog model is "Frog" by Quaternius (CC0), from poly.pizza. Its skin is cropped from the photo "Tree frog underside" by Bubba73 on Wikimedia Commons (CC BY-SA 3.0). The room behind the drum comes from a real frame of the drum camera, and the drum parts from the V12.8 CAD render. Details and every other candidate model are in `motor/testdata/frog-assets/SOURCES.txt` and [THIRD-PARTY.md](THIRD-PARTY.md).
 
