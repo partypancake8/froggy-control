@@ -1073,11 +1073,28 @@ class TrialStore:
         return removed
 
 
+def trial_demo(m):
+    """A Demo run: started in Demo, a demo lab trial, or stopped by the frog watcher (older files say only that)."""
+    a = m.get("auto_slip") if isinstance(m.get("auto_slip"), dict) else {}
+    lab = m.get("lab") if isinstance(m.get("lab"), dict) else {}
+    return bool(m.get("demo") or lab.get("demo") or a.get("detector") == "presence" or a.get("reason") == "object gone")
+
+
+def trial_stop_label(m):
+    """What stopped the run, for a person: "frog gone" (the Demo frog watcher stopped the drum), "slip" (the slip
+    detector stopped it), else the saved stop cause ("stop" for the STOP button, "estop", "complete", ...)."""
+    a = m.get("auto_slip") if isinstance(m.get("auto_slip"), dict) else {}
+    if a.get("acted"):
+        return "frog gone" if a.get("detector") == "presence" or a.get("reason") == "object gone" else "slip"
+    return m.get("stop_cause")
+
+
 def trial_list_entry(m, size):
     s = m.get("summary") or {}
     return {"id": m["id"], "start": m.get("start"), "start_epoch": m.get("start_epoch"),
             "duration_s": m.get("duration_s"), "mode": m.get("mode"), "rpm": m.get("rpm"), "dir": m.get("dir"),
-            "stop_cause": m.get("stop_cause"), "max_rpm_cmd": s.get("max_rpm_cmd"),
+            "stop_cause": m.get("stop_cause"), "stop_label": trial_stop_label(m), "demo": trial_demo(m),
+            "max_rpm_cmd": s.get("max_rpm_cmd"),
             "max_rpm_encoder": s.get("max_rpm_encoder"), "dry_run": m.get("dry_run"), "size_bytes": size,
             **({"lab": lab_summary(m["lab"])} if isinstance(m.get("lab"), dict) else {})}
 
@@ -1453,7 +1470,7 @@ def demo_not_ready(det):
     if det.get("video") is not True:
         return "Demo: the detector app has no camera picture."
     if det.get("state") != "present":
-        return "Demo: put the object on the top face and wait for PRESENT before START."
+        return "Demo: put the frog on the drum and wait for FROG ON before START."
     return None
 
 
@@ -2021,6 +2038,9 @@ class Controller:
         if self.trial is None:
             self.trial = Trial(self, mode, rpm, accel_s, hold_s, decel_s, direction, continuous)
             self._next_sample_t = self.t()
+            det = self.detector.snapshot()
+            if det.get("connected") and det.get("kind") == "presence":
+                self.trial.meta["demo"] = True   # started in Demo (Lab or Motor view): the Trials list says "demo"
             if lab is not None:
                 with self.trial.lock:
                     lab = dict(lab)
@@ -2217,7 +2237,7 @@ class Controller:
         if out is not None:
             out.update(auto_slip=dict(rec), trial_id=tr.id)
         if acted and rec["detector"] == "presence":
-            self.last_stop_reason = "Demo: object gone from the top face, the detector stopped the drum: normal deceleration."
+            self.last_stop_reason = "Demo: frog gone from the drum, the detector stopped the drum: normal deceleration."
             self._trial_event("stop", cause="stop", source="auto presence")
             self._start_decel(self.cfg["stop_decel_s"], "stopping")
         elif acted:
@@ -4078,6 +4098,14 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
                     return self._json({"ok": False, "error": "bad numbers"}, 400)
                 if kw["direction"] not in ("cw", "ccw"):
                     return self._json({"ok": False, "error": "dir must be cw or ccw"}, 400)
+                det = ctl.detector.snapshot()
+                demo_on = bool(det.get("connected")) and det.get("kind") == "presence"
+                if demo_on or body.get("demo") is True:
+                    # Demo is on (the detector app watches the top face): every start, from the Lab or the Motor
+                    # view, needs the object locked on and live video, so the drum never spins unwatched in Demo
+                    why = demo_not_ready(det)
+                    if why:
+                        return refuse(409, why)
                 if body.get("lab") is not None:
                     try:
                         lab = lab_fields(body["lab"])
@@ -4091,10 +4119,7 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
                         return refuse(409, "Save the outcome of %s first" % (pend.get("name") or pend["id"]))
                     if ctl.trial is not None:
                         return refuse(409, "a run is already in progress: stop it first")
-                    if body.get("demo") is True:
-                        why = demo_not_ready(ctl.detector.snapshot())
-                        if why:
-                            return refuse(409, why)
+                    if body.get("demo") is True or demo_on:
                         lab["demo"] = True         # a Presence demo run (an object, not a frog): never frog data
                     lab["trial_number"] = lab_trial_number(ctl.trials, lab["frog_id"])
                     kw["lab"] = lab

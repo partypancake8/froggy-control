@@ -57,7 +57,7 @@
     offDlg: $('offdlg'), offTxt: $('offtxt'), offBig: $('offbig'),
     labDet: $('labdet'), hdrDet: $('hdrdet'),
     simBand: $('simband'), simSkip: $('simskip'), detMode: $('detmode'), detModeIc: $('detmodeic'), detModeTxt: $('detmodetxt'),
-    detBtns: $('detbtns'), demoBtn: $('demobtn'), lockBtn: $('lockbtn'),
+    detBtns: $('detbtns'), detBtnsM: $('detbtnsm'), detModeM: $('detmodem'), detModeTxtM: $('detmodetxtm'), demoBtn: $('demobtn'), lockBtn: $('lockbtn'),
     detBox: $('detbox'), detBoxTag: $('detboxtag'), camVid: $('camvid'), camVidTxt: $('camvidtxt')
   };
   var NOLINK = 'Server not reachable. Check that the machine is on and this device is on the same Wi-Fi.';
@@ -144,7 +144,7 @@
     var b = e.target.closest('button'); if (!b || b.disabled) return;
     state.mode = b.dataset.mode; setSeg(el.modeSeg, 'mode', state.mode);
     document.querySelectorAll('.extra').forEach(function (f) { f.hidden = f.dataset.for.split(' ').indexOf(state.mode) < 0; });
-    el.hint.textContent = MODES[state.mode].hint;
+    el.hint.textContent = el.hint.title = MODES[state.mode].hint;
     hideConfirm(); renderButtons();
   });
   el.dirSeg.addEventListener('click', function (e) {
@@ -869,10 +869,10 @@
       tr.setAttribute('aria-selected', String(r.id === trials.sel));
       tr.title = r.id;
       cell(tr, hhmmss(r.start_epoch));
-      cell(tr, r.mode || '--');
+      cell(tr, r.demo ? 'demo' : r.mode || '--');
       cell(tr, r.rpm == null ? '--' : fmt(r.rpm, 0) + (r.dir ? ' ' + String(r.dir).toUpperCase() : ''), 'n');
       cell(tr, r.rec ? 'rec' : fmt(r.duration_s, 1), 'n');
-      cell(tr, r.stop_cause || '--');
+      cell(tr, r.stop_label || r.stop_cause || '--');      // "frog gone" / "slip": the detector stopped the drum
       cell(tr, r.max_rpm_encoder == null ? '--' : fmt(r.max_rpm_encoder, 0), 'n');
       body.appendChild(tr);
     });
@@ -1299,9 +1299,9 @@
   function simSkip() { return isDry() && el.simSkip.checked; }
   // Demo: the subject and conditions are not asked for; clear DEMO placeholders go with the trial, which the server
   // marks demo (lab.demo true) so it never mixes with frog data
-  var DEMO_FILL = { species: 'DEMO object', frog_id: 'DEMO', mass_g: '0', operator: 'demo', surface: 'DEMO top face',
+  var DEMO_FILL = { species: 'DEMO frog', frog_id: 'DEMO', mass_g: '0', operator: 'demo', surface: 'DEMO top face',
                     temp_c: '22', humidity_pct: '50', radius_mm: '76.2' };
-  var DEMO_NOTE = '[demo] Presence demo with an object, not frog data';
+  var DEMO_NOTE = '[demo] Demo run, not real frog data';
   function demoMode() { return demoOn(state.st); }
   function renderSim(s) {
     var on = !!(s && s.dry_run === true);
@@ -1446,10 +1446,10 @@
     el.labSum.title = el.labSum.textContent;              // shown in at most three lines (app.css); all of it here
     var line, cls;
     if (ph === 'outcome') { line = 'Save the outcome of ' + (pend.name || pend.id) + ' first'; cls = ''; }
-    else if (ph === 'running') { line = tl && demoMode() ? 'Demo running: the drum stops when the object is gone' : tl ? 'Running: press MARK SLIP the moment the frog slips' : 'The motor is running from the Motor view'; cls = 'run'; }
+    else if (ph === 'running') { line = tl && demoMode() ? 'Demo running: the drum stops when the frog is gone' : tl ? 'Running: press MARK SLIP the moment the frog slips' : 'The motor is running from the Motor view'; cls = 'run'; }
     else if (miss.length) { line = 'Missing: ' + miss.join(', '); cls = ''; }
     else if (demoMode() && demoReady(s)) { line = demoReady(s); cls = ''; }
-    else if (demoMode()) { line = 'Ready (Demo: stops when the object is gone)'; cls = 'ok'; }
+    else if (demoMode()) { line = 'Ready (Demo: stops when the frog is gone)'; cls = 'ok'; }
     else if (simSkip()) { line = rawMissing().length ? 'Ready (simulation, SIM placeholders)' : 'Ready (simulation, marked SIM)'; cls = 'ok'; }
     else { line = 'Ready'; cls = 'ok'; }
     el.labMissing.textContent = line;
@@ -1495,6 +1495,12 @@
   // always runs as Auto: when the object is gone the drum stops like a slip stop. START is refused (here and on the
   // server) unless the app reports PRESENT with live video.
   var DEMO_PREV = 'froggy-demo-prev-mode';
+  // Sawyer 2026-12-07: "change object to frog". The thing on the drum is called the frog wherever a person reads it;
+  // the wire keeps its values (state "no object", reason "object gone"). A detector note is shown through this too.
+  function frogWords(t) {
+    return String(t || '').replace(/\b(an|the|any) object\b/gi, 'the frog').replace(/\bobjects\b/gi, 'frogs')
+      .replace(/\bOBJECT\b/g, 'FROG').replace(/\bObject\b/g, 'Frog').replace(/\bobject\b/g, 'frog');
+  }
   var lastDemo = null;
   function demoOn(s) { var d = detLive(s); return !!(d && d.kind === 'presence'); }
   function demoReady(s) {
@@ -1502,7 +1508,7 @@
     if (!d) return 'Demo needs the detector app running on the laptop.';
     if (d.kind !== 'presence' || d.mode !== 'active') return 'Switching the detector app to Demo...';
     if (d.video === false) return 'Demo: the detector app has no camera picture.';
-    if (d.state !== 'present') return 'Demo: put the object on the top face, drum stopped, and wait for PRESENT.';
+    if (d.state !== 'present') return 'Demo: put the frog on the drum, drum stopped, and wait for FROG ON.';
     return '';
   }
   function demoGone(s) {
@@ -1514,11 +1520,12 @@
   }
   function demoHead(s) {
     var d = detLive(s), g = demoGone(s);
-    if (g) return { t: 'GONE at ' + fmt(g.rpm, 0) + ' rpm' + (g.stopped ? ', stopped' : ''), obj: 'gone' };
+    if (g) return { t: 'Frog gone at ' + fmt(g.rpm, 0) + ' rpm' + (g.stopped ? ', stopped' : ''), obj: 'gone' };
     if (!d || d.kind !== 'presence') return { t: 'DEMO: switching the detector app', obj: 'none' };
-    if (d.state === 'present') return { t: s.trial_id ? 'DEMO: OBJECT ON, watching' : 'DEMO: OBJECT ON, ready', obj: 'present' };
-    if (d.state === 'gone') return { t: 'DEMO: OBJECT GONE', obj: 'gone' };
-    return { t: 'DEMO: NO OBJECT', obj: 'none' };
+    if (d.state === 'detector error') return { t: 'DEMO: DETECTOR ERROR', obj: 'gone' };
+    if (d.state === 'present') return { t: s.trial_id ? 'DEMO: FROG ON, watching' : 'DEMO: FROG ON, ready', obj: 'present' };
+    if (d.state === 'gone') return { t: 'DEMO: FROG GONE', obj: 'gone' };
+    return { t: 'DEMO: NO FROG', obj: 'none' };
   }
   function detectorText(s) {
     var d = s.detector || {}, live = detLive(s), running = !!s.trial_id, a = d.auto_slip;
@@ -1531,7 +1538,7 @@
     } else if (running && d.lost_in_trial) {
       t = 'DISCONNECTED (motor runs on: MARK SLIP)'; cls = 'amber';
     } else t = 'not connected';
-    if (running && a) t += (a.detector === 'presence' ? '; object gone ' : '; auto slip ') + fmt(a.rpm, 0) + ' rpm at ' + fmt(a.t_s, 2) + ' s' + (a.acted ? ', stopping' : '');
+    if (running && a) t += (a.detector === 'presence' ? '; frog gone ' : '; auto slip ') + fmt(a.rpm, 0) + ' rpm at ' + fmt(a.t_s, 2) + ' s' + (a.acted ? ', stopping' : '');
     return { t: t, cls: cls };
   }
   function renderDetector(s) {
@@ -1539,15 +1546,22 @@
     var M = DET_MODES[m === 'off' && live ? 'paused' : m], h = detHint(live, m, d, s), cls = h ? h.cls : x.cls;
     var demo = demoOn(s), t;
     if (h) t = h.t;                                          // a hint (under the buttons) is a sentence of its own
-    else if (demo) { t = d.note ? 'Detector: ' + d.note : 'Demo: stops the drum when the object is gone.'; cls = d.video === false ? 'amber' : 'ok'; }
+    else if (demo) { t = d.note ? 'Detector: ' + frogWords(d.note) : 'Demo: stops the drum when the frog is gone.'; cls = d.video === false || d.state === 'detector error' ? 'amber' : 'ok'; }
+    else if (live && d.state === 'detector error') { t = 'Detector: ' + frogWords(d.note || 'detector error'); cls = 'amber'; }
     else t = live && d.video !== false ? M.d : 'Slip detector: ' + x.t;
     el.labDet.textContent = t; el.labDet.className = 'detmoded' + (cls ? ' ' + cls : '') + (h ? ' wrap' : ''); el.labDet.title = t;
     var head = demo ? demoHead(s) : null, ht = head ? head.t : M.t;
     if (el.detModeTxt.textContent !== ht) el.detModeTxt.textContent = ht;
     el.detMode.setAttribute('data-mode', demo ? 'demo' : m);
     el.detMode.setAttribute('data-obj', head ? head.obj : '');
+    if (el.detModeM) {                                      // the Motor view's copy: the same state line, same colours
+      if (el.detModeTxtM.textContent !== ht) el.detModeTxtM.textContent = ht;
+      el.detModeTxtM.title = ht;
+      el.detModeM.setAttribute('data-mode', demo ? 'demo' : m);
+      el.detModeM.setAttribute('data-obj', head ? head.obj : '');
+    }
     setIc(el.detModeIc, demo ? (head.obj === 'gone' ? 'alert-octagon' : 'circle-check') : M.ic);
-    el.hdrDet.textContent = 'Detector: ' + (demo ? 'DEMO (stops when the object is gone)' : m !== 'off' ? M.w + (m === 'active' ? ' (stops the drum)' : ' (you stop the drum)')
+    el.hdrDet.textContent = 'Detector: ' + (demo ? 'DEMO (stops when the frog is gone)' : m !== 'off' ? M.w + (m === 'active' ? ' (stops the drum)' : ' (you stop the drum)')
       : 'OFF, ' + (live ? 'detector connected' : s.trial_id && d.lost_in_trial ? 'DISCONNECTED' : 'no detector app'));
     el.hdrDet.className = 'sbp' + (x.cls ? ' ' + x.cls : '');
     renderDetButtons(live, m);
@@ -1575,33 +1589,39 @@
   function renderDetButtons(live, m) {
     var req = live && live.request, remote = !!(live && live.remote), demo = !!(live && live.kind === 'presence');
     var running = !!(state.st && state.st.trial_id);
-    el.detBtns.setAttribute('data-demo', demo ? '1' : '0');
-    el.demoBtn.setAttribute('aria-pressed', String(demo));
-    el.demoBtn.textContent = demo ? 'Demo on' : 'Demo';
-    el.demoBtn.disabled = detAsk.busy || running;
+    // Off / Auto / Manual / Demo are one choice, shown in the Lab AND the Motor view, always visible: the current one
+    // is checked (in Demo only Demo); pressing Off, Auto or Manual while Demo is on leaves Demo for that mode
     el.lockBtn.hidden = !demo || (live.state === 'present') || running;
     el.lockBtn.disabled = detAsk.busy;
-    el.detBtns.querySelectorAll('button[data-det]').forEach(function (b) {
-      b.setAttribute('aria-checked', String(b.dataset.det === m));
-      b.disabled = !remote || detAsk.busy;
-      if (req && req.mode === b.dataset.det && req.mode !== m) b.setAttribute('data-pending', '1'); else b.removeAttribute('data-pending');
+    [el.detBtns, el.detBtnsM].forEach(function (g) {
+      if (!g) return;
+      g.setAttribute('data-demo', demo ? '1' : '0');
+      g.querySelectorAll('.demobtn').forEach(function (b) {
+        b.setAttribute('aria-checked', String(demo));
+        b.disabled = detAsk.busy || running || !live;
+      });
+      g.querySelectorAll('button[data-det]').forEach(function (b) {
+        b.setAttribute('aria-checked', String(!demo && b.dataset.det === m));
+        b.disabled = !remote || detAsk.busy;
+        if (req && req.mode === b.dataset.det && (req.mode !== m || req.kind === 'slip' && demo)) b.setAttribute('data-pending', '1');
+        else b.removeAttribute('data-pending');
+      });
     });
   }
-  el.detBtns.addEventListener('click', async function (e) {
+  async function detClick(e) {
     var b = e.target.closest('button');
     if (!b || b.disabled) return;
     var body, live = detLive(state.st);
-    if (b === el.demoBtn || b === el.lockBtn) {
+    var isDemo = b.classList.contains('demobtn');
+    if (isDemo && live && live.kind === 'presence') return;  // already in Demo: leave it with Off, Auto or Manual
+    if (isDemo || b === el.lockBtn) {
       if (!live) { detAsk.err = 'Demo needs the detector app running on the laptop.'; detAsk.errT = Date.now(); if (state.st) renderDetector(state.st); return; }
       if (b === el.lockBtn) body = { mode: 'active', kind: 'presence', lock: true };
-      else if (live.kind === 'presence') {                 // Demo off: back to the frog slip detector as it was
-        var prev = null; try { prev = localStorage.getItem(DEMO_PREV); } catch (err) { /* private mode */ }
-        body = { mode: MODE_WORD[prev] ? prev : 'off', kind: 'slip' };
-      } else {
+      else {
         try { localStorage.setItem(DEMO_PREV, detMode(state.st)); } catch (err) { /* private mode */ }
         body = { mode: 'active', kind: 'presence' };
       }
-    } else body = { mode: b.dataset.det };
+    } else body = live && live.kind === 'presence' ? { mode: b.dataset.det, kind: 'slip' } : { mode: b.dataset.det };
     detAsk.busy = true; detAsk.err = '';
     if (state.st) renderDetector(state.st);
     try {
@@ -1610,7 +1630,9 @@
     } catch (err) { detAsk.err = NOLINK; detAsk.errT = Date.now(); }
     detAsk.busy = false;
     if (state.st) renderDetector(state.st);
-  });
+  }
+  el.detBtns.addEventListener('click', detClick);
+  if (el.detBtnsM) el.detBtnsM.addEventListener('click', detClick);
 
   // Detector box over the drum picture. Data shape: status.detector.box = [x, y, w, h], normalised 0..1 on the
   // UPRIGHT picture (froggy_slip.box_norm and the detector app's operator box; the camera hangs upside down and the
@@ -1635,7 +1657,7 @@
     if (d.kind === 'presence') {
       var gone = d.state === 'gone' || slip;
       kind = gone ? 'slip' : d.state === 'present' ? 'track' : 'frog';
-      tag = gone ? 'OBJECT GONE' : d.state === 'present' ? 'OBJECT' : 'object seen, hold still';
+      tag = gone ? 'FROG GONE' : d.state === 'present' ? 'FROG' : 'frog seen, hold still';
     } else {
       kind = slip ? 'slip' : d.state === 'tracking' ? 'track' : 'frog';
       tag = (slip ? 'SLIP' : d.state === 'tracking' ? 'FROG, tracking' : 'FROG box') +
@@ -1717,7 +1739,7 @@
     }
     if (!state.confirmed) {
       el.confirmTxt.textContent = (sim ? 'Simulation (dry run): ' : state.st && state.st.dry_run ? 'Dry run: ' : 'This spins the REAL motor: ') + (demo ? 'DEMO, ramp to ' +
-        p.rpm + ' RPM ' + p.dir.toUpperCase() + ' over ' + p.accel_s + ' s; the drum stops when the object is gone (or at STOP). Area clear?' : 'lab trial ' +
+        p.rpm + ' RPM ' + p.dir.toUpperCase() + ' over ' + p.accel_s + ' s; the drum stops when the frog is gone (or at STOP). Area clear?' : 'lab trial ' +
         el.labName.textContent + ', ramp to ' + p.rpm + ' RPM ' + p.dir.toUpperCase() + ' over ' + p.accel_s + ' s, hold until MARK SLIP or STOP. Area clear?');
       el.confirm.hidden = false; el.yes.focus();
       labSay('Confirm in the dialog to start the trial.');
@@ -1737,7 +1759,7 @@
         labState.sel = null; markSel();
         if (p.lab && simNoted(p.lab.notes)) el.labNotes.value = p.lab.notes;     // the trial's notes, [sim] marker included
         var tl = j.status && j.status.trial_lab;
-        msg(p.demo ? 'Demo started: ramping to ' + p.rpm + ' RPM. The drum stops when the object is gone.' :
+        msg(p.demo ? 'Demo started: ramping to ' + p.rpm + ' RPM. The drum stops when the frog is gone.' :
           'Trial ' + (tl ? tl.name : '') + ' started: ramping to ' + p.rpm + ' RPM. Press MARK SLIP when the frog slips.');
       } else labSay(j.error || 'The server refused the trial.');
       if (j.status) render(j.status);

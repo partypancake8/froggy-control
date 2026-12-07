@@ -8,7 +8,7 @@ in your browser at http://127.0.0.1:7896/ with the live picture, the frog box, t
 
 Modes, as a person reads them: Off (nothing analysed), Manual (wire value "shadow", the default: detects and records
 the slip, never touches the motor), Auto (wire value "active": detects the slip and asks the machine for its normal
-STOP deceleration). Demo (detector "presence", always Auto) watches an object on the top face and stops the drum when
+STOP deceleration). Demo (detector "presence", always Auto) watches the frog on the drum (the blue eraser) and stops the drum when
 it is gone. All of them are chosen on the machine's control page only (the request comes back with the heartbeat;
 the next heartbeat confirms it); this program's own page only shows what it sees. MARK SLIP on the machine's page works in every mode. If this program or the Wi-Fi stops during a trial the motor simply keeps its programmed run.
 
@@ -174,6 +174,9 @@ class Core:
         self.frame_times = []
         self.last_frame_mono = None
         self.preview = None                # latest decoded PyAV frame (for the page picture)
+        self.det_error = None              # {"t", "msg"}: the last detector exception (shown for 3 s)
+        self.det_errors_seen = set()       # each kind of error is logged once
+        self.det_error_stop = None         # the trial a detector error stopped (once per trial)
         self.preview_seq = 0
         self.pcond = threading.Condition()
         self.trial_id = None
@@ -458,16 +461,27 @@ class Core:
                 self.pres = fp.PresenceDetector(self.pparams)
             pres = self.pres
         if kind == "presence" and mode != "off" and pres is not None:
-            fr = fs.prepare(grey, self.pparams["scale"], self.pparams["rotate"])
-            cuv = fp.prepare_uv(uv[0], uv[1], fr.shape, self.pparams["rotate"]) if uv is not None else None
-            r = pres.process(fr, t, seq, self._turning(), cuv)
+            try:
+                fr = fs.prepare(grey, self.pparams["scale"], self.pparams["rotate"])
+                cuv = fp.prepare_uv(uv[0], uv[1], fr.shape, self.pparams["rotate"]) if uv is not None else None
+                r = pres.process(fr, t, seq, self._turning(), cuv)
+            except Exception as e:                  # a detector bug must never take the video down with it
+                r = {}
+                self._detector_failed(e, mode, tid)
+                with self.lock:
+                    if self.pres is pres:
+                        self.pres = None            # a fresh detector from the next picture on
             if r.get("fire"):
                 if tid:
                     self._report_slip(tid, pres, mode)
                 else:
-                    self.log("OBJECT GONE (%s), no trial running: nothing sent to the machine" % MODE_WORDS.get(mode, mode))
+                    self.log("FROG GONE (%s), no trial running: nothing sent to the machine" % MODE_WORDS.get(mode, mode))
         elif det is not None and mode != "off" and tid and kind == "slip":
-            r = det.process(fs.prepare(grey, self.params["scale"], self.params["rotate"]), t, seq)
+            try:
+                r = det.process(fs.prepare(grey, self.params["scale"], self.params["rotate"]), t, seq)
+            except Exception as e:                  # a detector bug must never take the video down with it
+                r = {"skipped": True}
+                self._detector_failed(e, mode, tid)
             if not r.get("skipped"):
                 with self.lock:
                     if r.get("disp") is not None:
@@ -481,6 +495,34 @@ class Core:
             self.preview = (grey, seq, uv)
             self.preview_seq += 1
             self.pcond.notify_all()
+
+    def _detector_failed(self, e, mode, tid):
+        """A detector raised: logged once per kind of error, shown on both pages for a few seconds as "detector
+        error", and the video and the app carry on (the Presence detector is rebuilt from the next picture). In Auto
+        (and so in Demo), during a trial, with the drum turning, the drum is stopped with a normal STOP: nothing would
+        see the object leave or the frog slip, so the run must not go on unwatched."""
+        msg = "%s: %s" % (e.__class__.__name__, str(e)[:160])
+        now = time.monotonic()
+        first = msg not in self.det_errors_seen
+        if first:
+            self.det_errors_seen.add(msg)
+            import traceback
+            self.log("DETECTOR ERROR (carrying on with a fresh detector): %s" % msg)
+            for line in traceback.format_exc().strip().splitlines()[-6:]:
+                self.log("    " + line)
+        self.det_error = {"t": now, "msg": msg}
+        if mode == "active" and tid and self._turning() and self.det_error_stop != tid:
+            self.det_error_stop = tid
+            self.log("DETECTOR ERROR in Auto with the drum turning: asking the machine for a normal STOP")
+            base = self.machine
+
+            def stop():
+                try:
+                    http_json(base + "/api/stop", {}, timeout=2.0)
+                except Exception as ex:
+                    self.log("STOP after the detector error not sent: %s" % ex)
+            if base:
+                threading.Thread(target=stop, daemon=True).start()
 
     def _report_slip(self, tid, det, mode):
         f = det.fired
@@ -496,7 +538,7 @@ class Core:
         with self.lock:
             self.slip = rec
         if kind == "presence":
-            self.log("OBJECT GONE (%s): frame %s, sent to the machine as an auto stop report" % (MODE_WORDS.get(mode, mode), f["fire_seq"]))
+            self.log("FROG GONE (%s): frame %s, sent to the machine as an auto stop report" % (MODE_WORDS.get(mode, mode), f["fire_seq"]))
         else:
             self.log("SLIP DETECTED (%s): frog %s, frame %s" % (MODE_WORDS.get(mode, mode), f["reason"], f["fire_seq"]))
 
@@ -581,9 +623,15 @@ class Core:
         if lost:
             return {"state": "lost video", "note": "detector lost video: " + (self.video.get("error") or "no camera picture"),
                     "box": self.box, "box_source": "operator" if self.box else None}
+        de = self.det_error
+        if de and time.monotonic() - de["t"] < 3.0:
+            stopped = self.det_error_stop is not None and self.det_error_stop == tid
+            return {"state": "detector error", "note": "detector error, restarting it" + (
+                    ": the drum was stopped" if stopped else "") + " (" + de["msg"][:80] + ")",
+                    "box": None, "box_source": "presence" if self.kind == "presence" else None}
         if self.kind == "presence":
             if self.pres is None:
-                return {"state": "no object", "note": "starting the Presence detector", "box": None,
+                return {"state": "no object", "note": "starting the frog watcher", "box": None,
                         "box_source": "presence"}
             return self.pres.health()
         if not tid or det is None:

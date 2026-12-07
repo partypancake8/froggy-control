@@ -8,7 +8,6 @@
 <script>/* night is the default; only a saved toggle (not the OS preference) picks day */try{var t=localStorage.getItem('froggy-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
 <link rel="stylesheet" href="vendor/uplot/uPlot.min.css">
 <link rel="stylesheet" href="app.css">
-<link rel="stylesheet" href="results.css">
 </head>
 <body class="nopin">
 <header class="titlebar">
@@ -84,6 +83,16 @@
     </div>
 
     <p class="hint" id="modehint">Ramps to the speed and holds until you press STOP.</p>
+
+    <div class="detmodem" id="detmodem" data-mode="off" role="group" aria-label="Detector">
+      <span class="detmodemh" id="detmodetxtm" role="status" aria-live="polite">SLIP DETECTION: OFF</span>
+      <div class="detbtns" id="detbtnsm" role="radiogroup" aria-label="Detector (switches the detector app on the laptop)">
+        <button type="button" role="radio" data-det="off" aria-checked="true" disabled>Off</button>
+        <button type="button" role="radio" data-det="active" aria-checked="false" disabled>Auto</button>
+        <button type="button" role="radio" data-det="shadow" aria-checked="false" disabled>Manual</button>
+        <button type="button" role="radio" class="demobtn" aria-checked="false" title="Demo: watch the frog on the drum (the blue eraser) and stop the drum when it is gone">Demo</button>
+      </div>
+    </div>
 
     <div class="actions">
       <button type="button" class="pb go" id="start"><svg class="ic s18" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-player-play"></use></svg><span id="startlbl">START</span></button>
@@ -170,11 +179,11 @@
         </table>
       </div>
       <div class="tbtns">
-        <button type="button" class="pb" id="t_csv" disabled><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-file-type-csv"></use></svg>Export CSV</button>
-        <button type="button" class="pb" id="t_pdf" disabled><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-file-type-pdf"></use></svg>Export PDF</button>
-        <button type="button" class="pb" id="t_vid" disabled><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-movie"></use></svg>Video</button>
-        <button type="button" class="pb" id="t_all"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-table"></use></svg>All trials CSV</button>
-        <button type="button" class="pb" id="t_show" disabled><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-chart-line"></use></svg>Show</button>
+        <button type="button" class="pb" id="t_csv" title="Export the selected trial as CSV" disabled><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-file-type-csv"></use></svg>CSV</button>
+        <button type="button" class="pb" id="t_pdf" title="Export the selected trial as PDF" disabled><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-file-type-pdf"></use></svg>PDF</button>
+        <button type="button" class="pb" id="t_vid" title="Video of the selected trial" disabled><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-movie"></use></svg>Video</button>
+        <button type="button" class="pb" id="t_all" title="All trials as one CSV"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-table"></use></svg>All CSV</button>
+        <button type="button" class="pb" id="t_show" title="Show the selected trial in the Trend" disabled><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/tabler-icons/sprite.svg#ti-chart-line"></use></svg>Show</button>
       </div>
       <p class="tmsg" id="tmsg" role="status" aria-live="polite"></p>
       <a id="t_dl" hidden></a>
@@ -226,8 +235,8 @@
         <button type="button" role="radio" data-det="off" aria-checked="true" disabled>Off</button>
         <button type="button" role="radio" data-det="active" aria-checked="false" disabled>Auto</button>
         <button type="button" role="radio" data-det="shadow" aria-checked="false" disabled>Manual</button>
-        <button type="button" class="demobtn" id="demobtn" aria-pressed="false" title="Demo: watch an object on the top face (the blue eraser) and stop the drum when it is gone">Demo</button>
-        <button type="button" class="lockbtn" id="lockbtn" hidden title="Take the object on the top face now">Lock on</button>
+        <button type="button" role="radio" class="demobtn" id="demobtn" aria-checked="false" title="Demo: watch the frog on the drum (the blue eraser) and stop the drum when it is gone">Demo</button>
+        <button type="button" class="lockbtn" id="lockbtn" hidden title="Take the frog on the drum now">Lock on</button>
       </div>
     </div>
     <div class="actions">
@@ -414,6 +423,5 @@
 <script src="vendor/uplot/uPlot.iife.min.js"></script>
 <script src="vendor/jspdf/jspdf.umd.min.js"></script>
 <script src="app.js"></script>
-<script src="results.js"></script>
 </body>
 </html>

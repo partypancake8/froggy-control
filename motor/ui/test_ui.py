@@ -24,7 +24,21 @@ HERE_DIR = os.path.dirname(UI)
 MOTOR = os.path.dirname(UI)
 SHOTS = os.path.join(UI, "screenshots")
 os.makedirs(SHOTS, exist_ok=True)   # not in the repo (ignored): a fresh checkout has no screenshots folder
-API_PORT = 7998      # dry-run API server for these tests (7999 belongs to the orchestrator)
+def _pick_api_port():
+    """A free local port for this run's dry-run API server (two test runs at once never share one; FROGGY_UI_TEST_PORT
+    picks one by hand). Never a port of the real machine or of a page someone runs."""
+    if os.environ.get("FROGGY_UI_TEST_PORT"):
+        return int(os.environ["FROGGY_UI_TEST_PORT"])
+    while True:
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        p = s.getsockname()[1]
+        s.close()
+        if p not in (7885, 7887, 7895, 7896, 7897, 7898, 7999, 8554, 8564):
+            return p
+
+
+API_PORT = _pick_api_port()      # dry-run API server for these tests
 MOVE_CALLS = ("/api/arm", "/api/speed", "/api/ramp", "/api/cltest", "/api/enable")
 
 
@@ -1047,6 +1061,36 @@ def _estop_on_top(page):
         return pts.every(([x, y]) => e.contains(document.elementFromPoint(r.left + x * r.width, r.top + y * r.height))); }""")
 
 
+TBTN_JS = """() => [].map.call(document.querySelectorAll('#trials .tbtns button'), function (b) {
+    var r = b.getBoundingClientRect(), g = document.createRange(); g.selectNodeContents(b);
+    var c = g.getBoundingClientRect(), vis = getComputedStyle(b).display !== 'none';
+    return {id: b.id, vis: vis, l: r.left, t: r.top, r: r.right, b: r.bottom, cl: c.left, cr: c.right,
+            over: b.scrollWidth > b.clientWidth + 0.5}; })"""
+
+
+@pytest.mark.parametrize("w,h", [(1280, 860), (1440, 960), (1512, 945), (1728, 1080), (2400, 1300), (1024, 768), (390, 844)])
+def test_trials_buttons_fit_inside_their_borders(browser, site, api, w, h):
+    """Sawyer 2026-12-07: "All trials CSV" stuck out of its button and the row wrapped raggedly. Every Trials button's
+    content stays inside its own border, and the five buttons sit in one row."""
+    p = _fresh(browser, site, w, h, "dark", "/index.html?view=motor")
+    page = p.page
+    page.wait_for_timeout(300)
+    bs = [b for b in page.evaluate(TBTN_JS) if b["vis"]]
+    assert len(bs) == 5, bs
+    for b in bs:
+        assert not b["over"], (w, h, b)
+        assert b["cl"] >= b["l"] - 0.5 and b["cr"] <= b["r"] + 0.5, (w, h, b)        # icon and label inside the border
+    rows = sorted(set(round(b["t"]) for b in bs))
+    assert len(rows) <= 2, (w, h, bs)
+    for t in rows:                                    # no ragged wrap: every row spans the whole button area
+        rb = [b for b in bs if round(b["t"]) == t]
+        assert abs(min(b["l"] for b in rb) - min(b["l"] for b in bs)) < 1 and abs(max(b["r"] for b in rb) - max(b["r"] for b in bs)) < 1, (w, h, bs)
+    if _box(page, "#trials")["r"] - _box(page, "#trials")["l"] >= 500:
+        assert len(rows) == 1, (w, h, bs)             # a wide box: all five in one row
+    trials = _box(page, "#trials")
+    assert all(b["l"] >= trials["l"] - 0.5 and b["r"] <= trials["r"] + 0.5 for b in bs), (w, h, bs, trials)
+
+
 @pytest.mark.parametrize("w,h", [(1280, 860), (1440, 960), (1024, 768), (390, 844), (1440, 1080)])
 def test_estop_and_trend_clear_of_other_groups(browser, site, api, w, h):
     grid = w >= 1100 and h >= 840                         # the fixed desktop grid; otherwise stacked with a docked E-STOP bar
@@ -1847,7 +1891,7 @@ def test_demo_end_to_end_with_the_detector_app(browser, tmp_path):
     """Sawyer 2026-12-07: "a demo option that looks for that eraser, you can start at ramp time and max rpm as
     normal and stops when box is gone". Demo is switched on the control page only (the app follows); START waits for
     PRESENT; the trial needs no frog fields and is saved marked demo; the drum stops when the object is gone and the
-    page says "GONE at N rpm, stopped" in large text; Demo off returns the app to the slip detector in its old mode. No PIN,
+    page says "Frog gone at N rpm, stopped" in large text; Demo off returns the app to the slip detector in its old mode. No PIN,
     and the words Shadow / Active are never shown."""
     page_port, det_port, procs, trials = _demo_rig(str(tmp_path))
     p = _ctx_page(browser, 1280, 860)
@@ -1865,19 +1909,23 @@ def test_demo_end_to_end_with_the_detector_app(browser, tmp_path):
         page.fill("#labrpm", "300")
         page.fill("#labramp", "6")
         page.click("#demobtn")
-        # the app's own heartbeat switches the page to Demo (never just the request); the mode buttons go away
+        # the app's own heartbeat switches the page to Demo (never just the request); Off / Auto / Manual stay
+        # visible and usable, only Demo is checked
         page.wait_for_function("document.getElementById('detmode').getAttribute('data-mode') === 'demo'", timeout=20000)
-        assert page.locator("#detbtns button[data-det=active]").is_hidden()
+        for d in ("off", "active", "shadow"):
+            assert page.locator("#detbtns button[data-det=%s]" % d).is_visible()
+            assert page.get_attribute("#detbtns button[data-det=%s]" % d, "aria-checked") == "false"
+        assert page.get_attribute("#demobtn", "aria-checked") == "true"
         st = _status(page_port)["detector"]
         assert st["kind"] == "presence" and st["mode"] == "active"
         # the eraser is put down after 2 s and locked on by itself: PRESENT, START enabled, the box on the picture
         h_off = _box(page, "#detmode")
-        page.wait_for_function("document.getElementById('detmodetxt').textContent === 'DEMO: OBJECT ON, ready'",
+        page.wait_for_function("document.getElementById('detmodetxt').textContent === 'DEMO: FROG ON, ready'",
                                timeout=40000)
         page.wait_for_function("!document.getElementById('labstart').disabled", timeout=10000)
-        assert p.text("#labmissing") == "Ready (Demo: stops when the object is gone)"
+        assert p.text("#labmissing") == "Ready (Demo: stops when the frog is gone)"
         page.wait_for_function("!document.getElementById('detbox').hidden", timeout=10000)
-        assert p.text("#detboxtag") == "OBJECT"
+        assert p.text("#detboxtag") == "FROG"
         page.screenshot(path=os.path.join(SHOTS, "demo-ready-lab-1280x860.png"))
         one = "(function (e) { return e.scrollWidth <= e.clientWidth && e.getBoundingClientRect().height < 30 })(%s)"
         assert page.evaluate(one % "document.getElementById('detmodetxt')"), "the Demo heading must stay one line"
@@ -1886,11 +1934,11 @@ def test_demo_end_to_end_with_the_detector_app(browser, tmp_path):
         assert page.evaluate("document.documentElement.scrollHeight <= 860"), "the Lab view must fit 1280 x 860"
         page.click("#labstart")
         page.wait_for_selector("#confirm:not([hidden])", timeout=5000)
-        assert "DEMO" in p.text("#confirmtxt") and "object is gone" in p.text("#confirmtxt")
+        assert "DEMO" in p.text("#confirmtxt") and "frog is gone" in p.text("#confirmtxt")
         page.click("#confirmyes")
         wait_for(lambda: _status(page_port).get("trial_id"), 10, what="the demo trial started")
         # the object lets go at 150 rpm: GONE, the drum stops like a slip stop, the page says so in large text
-        page.wait_for_function("document.getElementById('detmodetxt').textContent.indexOf('GONE at ') === 0",
+        page.wait_for_function("document.getElementById('detmodetxt').textContent.indexOf('Frog gone at ') === 0",
                                timeout=40000)
         assert page.evaluate(one % "document.getElementById('detmodetxt')")
         h_g = _box(page, "#detmode")
@@ -1907,11 +1955,25 @@ def test_demo_end_to_end_with_the_detector_app(browser, tmp_path):
         with urllib.request.urlopen("http://127.0.0.1:%d/api/lab/trials" % page_port, timeout=3) as r:
             rows = json.loads(r.read())
         row = rows[0]
-        assert row["frog_id"] == "DEMO" and row["notes"].startswith("[demo]") and row["outcome"] == "slipped"
+        assert row["frog_id"] == "DEMO" and row["notes"].startswith("[demo]") and "object" not in row["species"].lower() and row["outcome"] == "slipped"
         assert abs(float(row["slip_rpm"]) - rpm) < 1.0 and row["slip_source"] == "auto"
-        assert p.text("#detmodetxt").startswith("GONE at ")              # stays shown until the next START
-        # Demo off: back to the slip detector in its old mode (Manual)
-        page.click("#demobtn")
+        assert p.text("#detmodetxt").startswith("Frog gone at ")              # stays shown until the next START
+        # the Motor view has the same choice, Demo checked there too; Manual there leaves Demo for the slip detector
+        page.click(".titlebar button[data-view=motor]")
+        page.wait_for_selector("#detbtnsm", state="visible", timeout=5000)
+        assert page.get_attribute("#detbtnsm .demobtn", "aria-checked") == "true"
+        assert p.text("#detmodetxtm").startswith("Frog gone at ")       # the big frog state line, in Motor too
+        assert page.get_attribute("#detmodem", "data-mode") == "demo"
+        page.screenshot(path=os.path.join(SHOTS, "demo-gone-motor-1280x860.png"))
+        assert page.evaluate("document.documentElement.scrollHeight <= 860"), "the Motor view must fit 1280 x 860"
+        page.click("#detbtnsm button[data-det=shadow]")
+        page.wait_for_function("document.querySelector('#detbtnsm button[data-det=shadow]').getAttribute('aria-checked') "
+                               "=== 'true'", timeout=20000)
+        assert page.get_attribute("#detbtnsm .demobtn", "aria-checked") == "false"
+        page.wait_for_function("document.getElementById('detmodetxtm').textContent === 'SLIP DETECTION: MANUAL'",
+                               timeout=20000)
+        assert page.get_attribute("#detbtns button[data-det=shadow]", "aria-checked") == "true"
+        page.click(".titlebar button[data-view=lab]")
         page.wait_for_function("document.getElementById('detmodetxt').textContent === 'SLIP DETECTION: MANUAL'",
                                timeout=20000)
         st = _status(page_port)["detector"]
@@ -1941,6 +2003,6 @@ def test_demo_start_refused_on_the_server_unless_present(api):
     det.update(kind="presence", video=False)
     assert "no camera picture" in fm.demo_not_ready(det)
     det.update(video=True, state="no object")
-    assert "PRESENT" in fm.demo_not_ready(det)
+    assert "FROG ON" in fm.demo_not_ready(det)
     det.update(state="present")
     assert fm.demo_not_ready(det) is None

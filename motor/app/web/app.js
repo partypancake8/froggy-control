@@ -11,8 +11,13 @@
     off: 'Off: not watching. Set on the motor control page.',
     shadow: 'Manual: shows and records the slip; the operator stops the drum. Set on the motor control page.',
     active: 'Auto: stops the drum when it sees the slip. Set on the motor control page.',
-    demo: 'Demo: stops the drum when the object on the top face is gone. Set on the motor control page.'
+    demo: 'Demo: stops the drum when the frog is gone. Set on the motor control page.'
   };
+  // the thing on the drum is "the frog" wherever a person reads it (wire values unchanged)
+  function frogWords(t) {
+    return String(t || '').replace(/\b(an|the|any) object\b/gi, 'the frog').replace(/\bobjects\b/gi, 'frogs')
+      .replace(/\bOBJECT\b/g, 'FROG').replace(/\bObject\b/g, 'Frog').replace(/\bobject\b/g, 'frog');
+  }
   function fmt(v, d) { return v == null || !isFinite(v) ? '--' : Number(v).toFixed(d); }
   function msg(t) { $('msg').textContent = t || ''; }
 
@@ -146,8 +151,8 @@
     if (pres) {
       var dst = (s.detector || {}).state, obj = dst === 'present' ? 'present' : dst === 'gone' ? 'gone' : 'none';
       $('objstate').setAttribute('data-obj', obj);
-      $('objstate').textContent = s.mode === 'off' ? 'OFF' : obj === 'present' ? 'PRESENT' : obj === 'gone' ? 'GONE' : 'NO OBJECT';
-      $('objnote').textContent = (s.detector || {}).note || '';
+      $('objstate').textContent = s.mode === 'off' ? 'OFF' : obj === 'present' ? 'PRESENT' : obj === 'gone' ? 'GONE' : 'NO FROG';
+      $('objnote').textContent = frogWords((s.detector || {}).note || '');
     }
 
     // boxes: yours (solid) always wins; the automatic one (dashed) only shows when you drew none
@@ -161,7 +166,7 @@
       opbox.hidden = true;
       showAuto = !!d.box && s.mode !== 'off';
       fired = d.state === 'gone';
-      ab.querySelector('.tag').textContent = fired ? 'GONE' : d.state === 'present' ? 'object, present' : 'object seen, hold still';
+      ab.querySelector('.tag').textContent = fired ? 'GONE' : d.state === 'present' ? 'FROG' : 'frog seen, hold still';
     } else ab.querySelector('.tag').textContent = 'automatic';
     ab.hidden = !showAuto; if (showAuto) place(ab, d.box);
     ab.classList.toggle('fired', fired && showAuto);
@@ -173,8 +178,8 @@
       'Drag on the picture to draw a box around the frog before START. Without one, the frog is found automatically once the drum turns.');
 
     var hl = $('health'), st = d.state || '';
-    hl.textContent = 'Detector: ' + (d.note || st) + (d.proc_ms_mean != null ? ' (' + fmt(d.proc_ms_mean, 1) + ' ms per picture)' : '');
-    hl.className = 'health ' + (st === 'lost video' || st === 'no machine' || st === 'fired' ? 'bad' : st === 'tracking' ? 'ok' : st === 'no frog' ? 'amber' : '');
+    hl.textContent = 'Detector: ' + frogWords(d.note || st) + (d.proc_ms_mean != null ? ' (' + fmt(d.proc_ms_mean, 1) + ' ms per picture)' : '');
+    hl.className = 'health ' + (st === 'lost video' || st === 'no machine' || st === 'fired' || st === 'detector error' ? 'bad' : st === 'tracking' ? 'ok' : st === 'no frog' ? 'amber' : '');
 
     var last = s.hist && s.hist.length ? s.hist[s.hist.length - 1] : null;
     $('r_disp').textContent = last ? fmt(last[1], 1) : '--';
@@ -196,7 +201,7 @@
       else if (sl.mode === 'active') txt = 'Auto, but the motor was not stopped (the run was ' + (rep.phase || 'not accelerating or holding') + '). Slip at ' + fmt(rep.rpm, 0) + ' rpm.';
       else txt = 'Manual: recorded only, the motor was not stopped. Slip at ' + fmt(rep.rpm, 0) + ' rpm, ' + fmt(rep.g, 2) + ' g, ' + fmt(rep.t_s, 2) + ' s into the trial.';
       if (sl.detector === 'presence') txt = txt.replace(/Slip at/g, 'Gone at');
-      $('sliptitle').textContent = sl.detector === 'presence' ? 'OBJECT GONE (auto)' : 'SLIP DETECTED (auto): frog ' + (sl.reason || 'moved');
+      $('sliptitle').textContent = sl.detector === 'presence' ? 'FROG GONE (auto)' : 'SLIP DETECTED (auto): frog ' + (sl.reason || 'moved');
       $('sliptxt').textContent = txt;
     }
 

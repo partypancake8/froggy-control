@@ -52,7 +52,7 @@ import numpy as np
 
 import froggy_slip as fs
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 KIND = "presence"
 
 # Pixel values are in "reference pixels" of a 320 x 240 working picture, as in froggy_slip.
@@ -114,6 +114,31 @@ DEFAULTS = {
     "blue_full": 0.75,        # a followed blob this big (fraction of the object's full area) is a good view: the
                               # box is updated from it; smaller views (blur, a light streak, shadow) only prove
                               # presence and the box holds still
+    "top_cx": 320.0,          # the top face as the real camera sees it (inside the dark ring), measured on real
+    "top_cy": 70.0,           # frames: an ellipse in the upright 640 x 480 picture (centre, half axes). A blue blob
+    "top_ax": 215.0,          # counts only when most of it is inside: the room below the ring (monitors, blue
+    "top_ay": 172.0,          # things on desks) never does
+    "blue_max_y": 140.0,      # mean brightness (0..255) of a blue blob at most this (glare with a blue cast is
+                              # brighter; the real eraser measured 55 to 108, lit or backlit)
+    "top_in": 0.7,            # fraction of the blob's pixels that must be inside the top face (else: the side)
+    "side": True,             # also an object on the SIDE wall (seen outside the top face, through the wall)
+    "side_fill": 0.35,        # side: seen at a slant through the curved wall, so any shape that is not a thin line
+    "side_aspect": 3.5,
+    "side_min": 30.0,         # side: mean blueness at least this to LOCK; measured: the eraser on the wall about
+                              # 40 (clear tape; seen straight through the wall, close), blue things in the room 26
+                              # or less. Once locked it is followed by its place staying blue (side_hold)
+    "side_min_area": 0.015,   # side: blob at least this fraction of the picture (eraser on the wall about 0.04;
+                              # the room's blue things 0.01 or less)
+    "side_present": 0.5,      # side: a followed blob must keep this fraction of its locked area (blue tape left
+                              # on the wall measured 0.28 of the eraser: never the frog)
+    "side_hold": 0.55,        # side: still there while at least this fraction of its locked box is blue (the
+                              # eraser keeps 0.82 to 0.88 while spinning; blue tape left behind 0.24 to 0.41) ...
+    "side_hold_rel": 0.3,     # ... (at least this fraction of the blueness it was locked with)
+    "side_lock_s": 0.3,       # side: taken only with the drum stopped and the blob in the same place this long;
+                              # never newly taken while the drum turns
+    "blue_turn_lock": 5,      # while the drum turns a NEW blue object is only taken after this many frames in a row
+                              # in the same place (it rests on the top: it stays still in the picture; the room
+                              # sweeps past)
     "blue_smooth": 0.25,      # box update weight per good frame while the drum turns (stopped: twice this)
 }
 
@@ -228,7 +253,7 @@ class PresenceDetector:
         self.gaps = []
         self.proc_ms = collections.deque(maxlen=300)
         self.n_in = self.n_done = 0
-        self.Y = None
+        self.Y = self.fn = None
         self.reset()
 
     # ----- setup -----
@@ -263,6 +288,10 @@ class PresenceDetector:
         self.chue = None             # (U, V) unit vector of the object's colour, its strength, its pixel count
         self.csat = self.cn0 = None
         self.cue = None              # "colour" or "brightness": what the object was locked on by
+        self.bcand, self.bcand_n = None, 0     # a blue blob seen while turning, and for how many frames
+        self.scand, self.scand_t = None, None  # a blue blob on the side seen with the drum stopped, since when
+        self.where = None                      # "top" or "side": where the locked blue object is
+        self.bblue = None
 
     def new_trial(self):
         """A new trial starts: a latched GONE is cleared (the next object must be put down and locked on again);
@@ -272,7 +301,7 @@ class PresenceDetector:
         self.n_in = self.n_done = 0
         self.proc_ms.clear()
         if self.gone:
-            self._unlock("GONE cleared for the new trial: put the object on the top face")
+            self._unlock("GONE cleared for the new trial: put the frog on the top face")
         self.fired = None
 
     def lock_now(self):
@@ -313,7 +342,7 @@ class PresenceDetector:
         return None
 
     # ----- blue (the frame alone) -----
-    def _blue_blobs(self, region=None):
+    def _blue_blobs(self, region=None, tracking=False):
         """Compact saturated blue blobs in this frame (inside region (x0, y0, x1, y1) when given), biggest first:
         [dict(area, box (x0, y0, w, h) working px, blue)]. Uses only the frame's colour planes."""
         U, V = self.uv[0], self.uv[1]
@@ -355,12 +384,20 @@ class PresenceDetector:
                 continue
             x0, x1, y0, y1 = 2 * int(xs.min()), 2 * int(xs.max()) + 2, 2 * int(ys.min()), 2 * int(ys.max()) + 2
             bw, bh = x1 - x0, y1 - y0
-            if area < p["blue_fill"] * bw * bh or max(bw, bh) > p["blue_aspect"] * min(bw, bh):
+            where = "top" if self.topm[Y0 + 2 * ys, X0 + 2 * xs].mean() >= p["top_in"] else "side"
+            if where == "side" and not p["side"]:
+                continue                     # not on the top face: the room seen past it
+            fill, asp = (p["blue_fill"], p["blue_aspect"]) if where == "top" else (p["side_fill"], p["side_aspect"])
+            if where == "side" and not tracking and area < p["side_min_area"] * N:
+                continue
+            if area < fill * bw * bh or max(bw, bh) > asp * min(bw, bh):
                 continue
             sub = m[y0:y1, x0:x1]
             blue = float(B[y0:y1, x0:x1][sub].mean()) if sub.any() else 0.0
-            if blue < p["blue_min"]:
+            if blue < (p["blue_min"] if (where == "top" or tracking) else p["side_min"]):
                 continue
+            if self.Y is not None and float(self.Y[Y0:Y1, X0:X1][y0:y1, x0:x1][sub].mean()) > p["blue_max_y"]:
+                continue                     # a bright glare with a blue cast (the eraser is mid-dark: under 110)
             reach = max(2, int(round(p["blue_reach"] * max(bw, bh) / 2.0)))
             cy0, cy1 = max(0, y0 // 2 - reach), min(h // 2, y1 // 2 + reach)
             cx0, cx1 = max(0, x0 // 2 - reach), min(w // 2, x1 // 2 + reach)
@@ -375,23 +412,26 @@ class PresenceDetector:
             ey, ex = np.nonzero(cur)
             ex0, ex1 = 2 * (cx0 + int(ex.min())), 2 * (cx0 + int(ex.max())) + 2
             ey0, ey1 = 2 * (cy0 + int(ey.min())), 2 * (cy0 + int(ey.max())) + 2
-            if max(ex1 - ex0, ey1 - ey0) <= p["blue_aspect"] * min(ex1 - ex0, ey1 - ey0):
+            if max(ex1 - ex0, ey1 - ey0) <= asp * min(ex1 - ex0, ey1 - ey0):
                 x0, x1, y0, y1 = ex0, ex1, ey0, ey1
-            out.append({"area": area, "box": (X0 + x0, Y0 + y0, x1 - x0, y1 - y0), "blue": blue})
+            out.append({"area": area, "box": (X0 + x0, Y0 + y0, x1 - x0, y1 - y0), "blue": blue, "where": where})
         out.sort(key=lambda c: -c["area"])
         return out
 
     def _blue_note(self, c):
         H, W = self.size
+        on = "on the side" if (self.where or c.get("where")) == "side" else "on the top"
         if self._cut_edge(c["box"]) and c["area"] < self.p["blue_half"] * H * W:
-            return "blue object less than half in view: move it toward the middle of the top face"
+            return "blue frog %s, less than half in view: move it toward the middle" % on
         if self._cut_edge(c["box"]):
-            return "blue object locked on (partly out of view): it is watched while the drum turns"
-        return "blue object locked on: it is watched while the drum turns"
+            return "blue frog locked on (%s, partly out of view): it is watched while the drum turns" % on
+        return "blue frog locked on (%s): it is watched while the drum turns" % on
 
     def _lock_blue(self, c, t, seq, fn):
         self.box0 = c["box"]
         self.barea = c["area"]
+        self.where = c.get("where", "top")
+        self.bblue = c.get("blue", 0.0)
         x0, y0, bw, bh = c["box"]
         self.bref = [float(x0), float(y0), float(x0 + bw), float(y0 + bh)]
         x0, y0, bw, bh = c["box"]
@@ -409,6 +449,19 @@ class PresenceDetector:
         self.state = "present"
         self.note = self._blue_note(c)
 
+    def _blue_frac(self):
+        """Fraction of the locked box that is still blue (at least side_hold_rel of the blueness it was locked with)."""
+        U, V = self.uv[0], self.uv[1]
+        x0, y0, x1, y1 = [int(round(v)) for v in self.bref]
+        H, W = self.size
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(W, x1), min(H, y1)
+        if x1 - x0 < 2 or y1 - y0 < 2:
+            return 0.0
+        u, v = U[y0:y1, x0:x1], V[y0:y1, x0:x1]
+        B = 0.85 * u - 0.53 * v - 0.5 * np.abs(0.53 * u + 0.85 * v)
+        thr = max(self.p["blue_floor"], self.p["side_hold_rel"] * (self.bblue or 0.0))
+        return float((B >= thr).mean())
+
     def _track_blue(self):
         """The locked blue object near its last place: (found, score). The camera turns with the drum, so the object
         stays still in the picture: every frame only its presence is proven again (a blue blob overlapping its box);
@@ -420,16 +473,34 @@ class PresenceDetector:
         bw, bh = bx1 - bx0, by1 - by0
         g = max(int(round(p["search_px"] * self.k())), int(0.5 * max(bw, bh)))
         cs = self._blue_blobs((max(0, int(bx0) - g), max(0, int(by0) - g), min(W, int(bx1) + g),
-                               min(H, int(by1) + g)))
+                               min(H, int(by1) + g)), tracking=self.where == "side")
 
         def ov(c):
             a0, b0, a1, b1 = c["box"][0], c["box"][1], c["box"][0] + c["box"][2], c["box"][1] + c["box"][3]
             return max(0.0, min(a1, bx1) - max(a0, bx0)) * max(0.0, min(b1, by1) - max(b0, by0))
+        cs = [c2 for c2 in cs if c2["where"] == self.where or self.where == "top"]
         c = max(cs, key=ov) if cs else None
+        if c is not None and self.where == "side" and self.turning:
+            # on the side the object must stay put while the drum turns: anything that moves is the room sweeping
+            ix = ov(c)
+            if ix < 0.3 * (c["box"][2] * c["box"][3] + bw * bh - ix):
+                c = None
+        if self.where == "side" and (c is None or ov(c) <= 0 or
+                                     c["area"] / float(max(1, self.barea)) < p["side_present"]):
+            # on the side, seen through the clear wall with the room sweeping behind it: the blue may dim, blur or
+            # be cut by a post; it is still there while enough of its locked place stays blue. Only when the blue
+            # has really gone from there is it missing (then GONE after confirm_s)
+            frac = self._blue_frac()
+            if frac >= p["side_hold"]:
+                self.box0 = (int(round(bx0)), int(round(by0)), int(round(bw)), int(round(bh)))
+                return True, round(frac, 3)
+            if self.turning:
+                return False, round(frac, 3)
         if c is None or ov(c) <= 0:
             if not self.turning:
                 # drum stopped: it may have been moved; take it where it is now if a full-size blob is there
-                cs = [c2 for c2 in self._blue_blobs() if c2["area"] >= p["blue_full"] * self.barea]
+                cs = [c2 for c2 in self._blue_blobs() if c2["area"] >= p["blue_full"] * self.barea and
+                      c2["where"] == self.where]
                 if cs:
                     c = cs[0]
                     x0, y0, w0, h0 = c["box"]
@@ -439,22 +510,43 @@ class PresenceDetector:
                     return True, min(1.0, round(c["area"] / float(max(1, self.barea)), 3))
             return False, 0.0
         score = min(1.0, c["area"] / float(max(1, self.barea)))
-        if score < p["blue_present"]:
+        if score < (p["blue_present"] if self.where != "side" else p["side_present"]) or \
+                (self.where == "side" and c["area"] < 0.75 * p["side_min_area"] * H * W):
+            # on the side: leftover tape or a corner peeking past a post is not the frog
             return False, round(score, 3)
         x0, y0, w0, h0 = c["box"]
         nb = [float(x0), float(y0), float(x0 + w0), float(y0 + h0)]
-        if c["area"] >= p["blue_full"] * self.barea:
+        ratio = (nb[2] - nb[0]) * (nb[3] - nb[1]) / max(1.0, bw * bh)
+        out = max(bx0 - nb[0], nb[2] - bx1, by0 - nb[1], nb[3] - by1)
+        if self.turning and ratio <= 1.25 and out > 0.08 * max(bw, bh):
+            # part of it is now outside the box: it slid (on its way off the top); follow it at once. A view made
+            # smaller by a light streak or blur stays inside the box and never moves it
+            self.bref = [0.25 * o + 0.75 * n for o, n in zip(self.bref, nb)]
+        elif c["area"] >= p["blue_full"] * self.barea:
             ix = max(0.0, min(nb[2], bx1) - max(nb[0], bx0)) * max(0.0, min(nb[3], by1) - max(nb[1], by0))
             jou = ix / max(1.0, (nb[2] - nb[0]) * (nb[3] - nb[1]) + bw * bh - ix)
             # drum stopped: the box is where the object is; turning: smoothed, but a real slide (the object
             # creeping off the top, a whole good view clearly elsewhere yet still overlapping) is followed at once
-            a = 1.0 if not self.turning else (p["blue_smooth"] if jou >= 0.7 else 0.75)
+            ratio = (nb[2] - nb[0]) * (nb[3] - nb[1]) / max(1.0, bw * bh)
+            if not self.turning:
+                a = 1.0
+            elif ratio > 1.25:
+                a = 0.0                      # bigger than the object: a light's bloom joined it; the box holds
+            elif jou < 0.7 and ratio >= 0.8:
+                a = 0.75                     # the same size somewhere else: it slid; follow it
+            else:
+                a = p["blue_smooth"]
             self.bref = [(1.0 - a) * o + a * n for o, n in zip(self.bref, nb)]
             if not self._cut_edge(c["box"]):
                 self.barea = max(0.9 * self.barea + 0.1 * c["area"], min(c["area"], 1.5 * self.barea)) \
                     if c["area"] > self.barea else 0.95 * self.barea + 0.05 * c["area"]
         self.box0 = (int(round(self.bref[0])), int(round(self.bref[1])), int(round(self.bref[2] - self.bref[0])),
                      int(round(self.bref[3] - self.bref[1])))
+        if not self.turning and c["area"] >= p["blue_full"] * self.barea and self.fn is not None:
+            x0, y0, w0, h0 = self.box0
+            self.T = self.fn[y0:y0 + h0, x0:x0 + w0].copy()
+            self.M = np.ones_like(self.T, bool)
+            self.tex = float(self.T.std()) if self.T.size else 0.0
         self.note = self._blue_note(dict(c, box=self.box0, area=max(c["area"], int(self.barea))))
         return True, round(score, 3)
 
@@ -561,7 +653,7 @@ class PresenceDetector:
         self.miss_since = None
         self.lock_t = t
         self.state = "present"
-        self.note = "object locked on by its colour: it is watched while the drum turns"
+        self.note = "frog locked on by its colour: it is watched while the drum turns"
 
     def _match_colour(self):
         """(found fraction of the locked colour pixels near the last place). Moves the box onto them."""
@@ -606,7 +698,7 @@ class PresenceDetector:
         self.miss_since = None
         self.lock_t = t
         self.state = "present"
-        self.note = "object locked on: it is watched while the drum turns"
+        self.note = "frog locked on: it is watched while the drum turns"
 
     def _unlock(self, note):
         self.locked = self.gone = False
@@ -679,7 +771,17 @@ class PresenceDetector:
     def process(self, frame, t, seq=None, turning=None, uv=None):
         """frame: upright float32 working picture. t: seconds (one clock). turning: True / False from the machine's
         commanded speed, or None to judge it from the picture. uv: the colour planes from prepare_uv (or None: grey
-        only). Returns {'state', 'fire', 'score', ...}."""
+        only). Returns {'state', 'fire', 'score', ...}. Never raises: a fault in one frame is counted and that frame
+        is skipped (the video keeps going)."""
+        try:
+            return self._process(frame, t, seq, turning, uv)
+        except Exception as e:          # never take the video down
+            self.errors = getattr(self, "errors", 0) + 1
+            self.last_error = "%s: %s" % (type(e).__name__, e)
+            return {"state": self.state, "fire": False, "score": self.score, "turning": self.turning,
+                    "error": self.last_error}
+
+    def _process(self, frame, t, seq=None, turning=None, uv=None):
         t0 = time.perf_counter()
         self.n_in += 1
         if self.size is None or self.size != frame.shape:
@@ -696,8 +798,12 @@ class PresenceDetector:
             hh, ww = frame.shape
             yy, xx = np.mgrid[0:hh, 0:ww]
             self.lens = np.hypot((xx + 0.5) * 640.0 / ww - 320.0, (yy + 0.5) * 480.0 / hh - 240.0) < 330.0
+            pp = self.p
+            self.topm = (((xx + 0.5) * 640.0 / ww - pp["top_cx"]) / pp["top_ax"]) ** 2 + \
+                (((yy + 0.5) * 480.0 / hh - pp["top_cy"]) / pp["top_ay"]) ** 2 < 1.0
             self.reset()
         self.Y = frame
+        self.fn = None
         if uv is not None and self.p["colour"] and uv[0].shape == frame.shape:
             self.uv = (uv[0], uv[1], np.hypot(uv[0], uv[1]))
         else:
@@ -715,6 +821,7 @@ class PresenceDetector:
         if self.g0 is None:
             self.g0 = g
         fn = frame * (self.g0 / g)          # grey levels as at the first frame, brightness drift divided out
+        self.fn = fn
         # steadiness (frame to frame) inside the window; the drum's turning from the room outside it
         ch = None
         if self.prev is not None:
@@ -738,7 +845,8 @@ class PresenceDetector:
         if self.locked:
             if self.cue == "blue":
                 ok, frac = self._track_blue() if self.uv is not None else (False, 0.0)
-                if not ok and self.T is not None and not self.turning:
+                if not ok and self.T is not None and not self.turning and \
+                        self.T.shape == (self.box0[3], self.box0[2]):
                     # drum stopped: a blue gone grey in the light (backlit) is still the eraser if its brightness
                     # pattern is still there. While turning only the blue counts (the room sweeps behind it).
                     lf, ox, oy, ncc = self._match(fn)
@@ -771,7 +879,7 @@ class PresenceDetector:
                 self.miss_since = None
                 self.state = "present"
                 if self.cue != "blue":
-                    self.note = "object locked on%s: it is watched while the drum turns" % (
+                    self.note = "frog locked on%s: it is watched while the drum turns" % (
                         " by its colour" if self.cmode else "")
             else:
                 self.miss_since = self.miss_since if self.miss_since is not None else t
@@ -781,15 +889,15 @@ class PresenceDetector:
                     fire = True
                 elif not self.turning:
                     if missing >= p["lost_s"]:
-                        self._unlock("the object was taken away: put it back on the top face")
+                        self._unlock("the frog was taken away: put it back on the top face")
                     else:
                         self.state = "no object"
-                        self.note = "object not seen where it was locked (drum stopped: never a stop)"
+                        self.note = "frog not seen where it was locked (drum stopped: never a stop)"
                 elif self.cue == "blue":
                     # not seen in this frame while turning: not GONE yet (one bad frame never stops the drum), but
                     # not claimed as present either
                     self.state = "no object"
-                    self.note = "blue object not seen in this frame (GONE if it stays away for %.2f s)" % p["confirm_s"]
+                    self.note = "blue frog not seen in this frame (GONE if it stays away for %.2f s)" % p["confirm_s"]
                 else:
                     self.state = "present"           # a frame or two not found while turning: not yet GONE
         elif not self.locked:
@@ -807,13 +915,51 @@ class PresenceDetector:
             # the blue object: this frame alone decides (taken at once, also while the drum turns; after GONE
             # only with the drum stopped, i.e. it was put back)
             bb = self._blue_blobs()
+            sides = [c for c in bb if c["where"] == "side"]
+            bb = [c for c in bb if c["where"] == "top"]
+            if not bb and sides and not self.turning:
+                c = sides[0]
+                x0, y0, w0, h0 = c["box"]
+                pc = self.scand
+                same = False
+                if pc is not None:
+                    ix = max(0, min(x0 + w0, pc[0] + pc[2]) - max(x0, pc[0])) * \
+                        max(0, min(y0 + h0, pc[1] + pc[3]) - max(y0, pc[1]))
+                    same = ix >= 0.6 * (w0 * h0 + pc[2] * pc[3] - ix)
+                if not same:
+                    self.scand_t = t
+                self.scand = c["box"]
+                if t - self.scand_t >= p["side_lock_s"]:
+                    self.want_lock = False
+                    self.scand = None
+                    self._lock_blue(c, t, seq, fn)
+                    return
+            elif not sides:
+                self.scand = None
+            if bb and self.turning:
+                # turning: take it only when it stays put for a few frames (an object resting on the top does;
+                # anything in the room sweeps past)
+                x0, y0, w0, h0 = bb[0]["box"]
+                pc = self.bcand
+                same = False
+                if pc is not None:
+                    ix = max(0, min(x0 + w0, pc[0] + pc[2]) - max(x0, pc[0])) * \
+                        max(0, min(y0 + h0, pc[1] + pc[3]) - max(y0, pc[1]))
+                    same = ix >= 0.6 * (w0 * h0 + pc[2] * pc[3] - ix)
+                self.bcand_n = self.bcand_n + 1 if same else 1
+                self.bcand = bb[0]["box"]
+                if self.bcand_n < p["blue_turn_lock"]:
+                    bb = []
+            else:
+                self.bcand, self.bcand_n = None, 0
             if bb:
                 self.want_lock = False
+                self.bcand, self.bcand_n = None, 0
                 self._lock_blue(bb[0], t, seq, fn)
                 return
         if self.turning:
             if not self.gone:
-                self.state, self.note = "no object", "no object locked on (drum turning)"
+                self.state, self.note = "no object", "no frog locked on (drum turning)"
             self.want_lock = False
             return
         if self.uv is not None and self.want_lock:
@@ -830,7 +976,7 @@ class PresenceDetector:
                     self.want_lock = False
                     if not self.gone:
                         self.state = "no object"
-                        self.note = "object partly out of view: move it toward the middle of the top face"
+                        self.note = "frog partly out of view: move it toward the middle of the top face"
                     return
                 if self.want_lock or (p["auto_lock"] and ready):
                     self.want_lock = False
@@ -838,20 +984,20 @@ class PresenceDetector:
                     return
                 if not self.gone:
                     self.state = "no object"
-                    self.note = "coloured object seen: hold still" + (", it locks on by itself" if p["auto_lock"]
+                    self.note = "coloured frog seen: hold still" + (", it locks on by itself" if p["auto_lock"]
                                                                       else ", then press Lock on")
                 return
         if self.ref is None or self.spun:
             if steady_for >= p["ref_s"]:
                 self.ref, self.ref_t, self.spun = fn.copy(), t, False
                 if not self.gone:
-                    self.state, self.note = "no object", "put an object on the top face (drum stopped)"
+                    self.state, self.note = "no object", "put the frog on the drum (drum stopped)"
             elif not self.gone:
                 self.state = "no object"
                 self.note = "learning the empty top face: keep it clear and the drum still for a moment"
             if self.want_lock and self.ref is None:
                 self.want_lock = False
-                self.note = "Lock on: the empty top face is not known yet; take the object off for 2 s, put it back"
+                self.note = "Lock on: the empty top face is not known yet; take the frog off for 2 s, put it back"
             return
         cands = self._candidates(fn)
         if cands is None:
@@ -868,10 +1014,10 @@ class PresenceDetector:
                 self.ref = 0.9 * self.ref + 0.1 * fn          # follow slow light changes of the empty top
             if self.want_lock:
                 self.want_lock = False
-                self.note = "Lock on: nothing new on the top face; if the object was already there, take it off " \
+                self.note = "Lock on: nothing new on the top face; if the frog was already there, take it off " \
                             "for 2 s and put it back"
             elif not self.gone:
-                self.state, self.note = "no object", "put an object on the top face (drum stopped)"
+                self.state, self.note = "no object", "put the frog on the drum (drum stopped)"
             return
         c = cands[0]
         ys0, xs0 = c[1].min(), c[2].min()
@@ -887,7 +1033,7 @@ class PresenceDetector:
             self.want_lock = False
             if not self.gone:
                 self.state = "no object"
-                self.note = "object partly out of view: move it toward the middle of the top face"
+                self.note = "frog partly out of view: move it toward the middle of the top face"
             return
         if self.want_lock or (auto and ready):
             self.want_lock = False
@@ -895,7 +1041,7 @@ class PresenceDetector:
             return
         if not self.gone:
             self.state = "no object"
-            self.note = "object seen: hold still" + (", it locks on by itself" if auto else
+            self.note = "frog seen: hold still" + (", it locks on by itself" if auto else
                                                      " (no colour: press Lock on to take it)")
 
     def _ref_keep(self, fn, t, steady_for):
@@ -906,7 +1052,7 @@ class PresenceDetector:
     def _fire(self, t, seq, score):
         self.gone, self.locked = True, False
         self.state = "gone"
-        self.note = "GONE: the object left the top face. Put it back (drum stopped) to re-arm, or press Lock on"
+        self.note = "GONE: the frog left the drum. Put it back (drum stopped) to re-arm, or press Lock on"
         self.fired = {"fire_t": t, "fire_seq": seq, "onset_t": self.last_seen_t if self.last_seen_t is not None else t,
                       "onset_seq": self.last_seen_seq, "reason": "object gone", "score": None if score is None
                       else round(score, 3), "disp_px": None, "thr_px": None, "missing_s": round(t - self.miss_since, 3)}
@@ -919,8 +1065,8 @@ class PresenceDetector:
                 "proc_ms_mean": round(sum(pm) / len(pm), 2) if pm else None,
                 "proc_ms_max": round(max(pm), 2) if pm else None, "box": self.box_norm(),
                 "box_source": "presence", "score": None if self.score is None else round(self.score, 3),
-                "cue": self.cue, "colour": self.uv is not None,
-                "gaps": len(self.gaps), "thr_px": None}
+                "cue": self.cue, "colour": self.uv is not None, "where": self.where if self.locked or self.gone else None,
+                "gaps": len(self.gaps), "thr_px": None, "errors": getattr(self, "errors", 0)}
 
     def summary(self, t_offset=0.0):
         """Everything worth keeping with the trial: settings, the box, GONE, and the per-frame trace."""

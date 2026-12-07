@@ -623,7 +623,12 @@ def test_presence_gone_manual_records_only_auto_stops_and_demo_start_needs_prese
     assert not r["ok"] and "not switched on" in r["error"]
     _post(s.base + "/api/detector/heartbeat", dict(hb, state="no object"))
     r = _post(s.base + "/api/speed", {"rpm": 120, "accel_s": 0.6, "dir": "cw", "lab": demo_lab, "demo": True})
-    assert not r["ok"] and "PRESENT" in r["error"]
+    assert not r["ok"] and "FROG ON" in r["error"]
+    # the Motor view too: while Demo is on, a plain speed run or ramp needs the object locked on as well
+    r = _post(s.base + "/api/speed", {"rpm": 120, "accel_s": 0.6, "dir": "cw"})
+    assert not r["ok"] and "FROG ON" in r["error"]
+    r = _post(s.base + "/api/ramp", {"rpm": 120, "accel_s": 0.6, "hold_s": 1, "decel_s": 0.6, "dir": "cw"})
+    assert not r["ok"] and "FROG ON" in r["error"]
     assert s.st()["trial_id"] is None and s.st()["rpm_cmd"] == 0
     # Auto (Demo): PRESENT, START, GONE stops the drum
     _post(s.base + "/api/detector/heartbeat", dict(hb, state="present"))
@@ -635,7 +640,7 @@ def test_presence_gone_manual_records_only_auto_stops_and_demo_start_needs_prese
     r = s.auto(tid, "active", time.time() - 0.1, reason="object gone", detector="presence")
     assert r["ok"] and r["auto_slip"]["acted"] is True
     st = s.st()
-    assert st["phase"] == "stopping" and st["last_stop_reason"].startswith("Demo: object gone")
+    assert st["phase"] == "stopping" and st["last_stop_reason"].startswith("Demo: frog gone")
     s.wait(lambda st: st["trial_id"] is None and st["rpm_cmd"] == 0, what="stopped")
     rec = _saved(_trials_in_tmp, tid)
     lab = rec["meta"]["lab"]
@@ -643,3 +648,35 @@ def test_presence_gone_manual_records_only_auto_stops_and_demo_start_needs_prese
     assert [e for e in rec["events"] if e["kind"] == "stop"][0]["source"] == "auto presence"
     pend = s.st()["lab_pending"]
     assert pend["demo"] is True and pend["slip_source"] == "auto"
+
+
+def test_app_survives_a_detector_exception_and_stops_the_drum_in_auto(monkeypatch):
+    """2026-12-07, seen live: a Presence detector exception took the app's video down for good. Now it is logged
+    once, shown as "detector error" for a few seconds, the detector is rebuilt from the next picture and the video
+    carries on; in Auto (Demo) during a trial with the drum turning the app asks the machine for a normal STOP."""
+    import numpy as np
+    logs, posts = [], []
+    core = app.Core(app.Settings(None), log=logs.append)
+    core.kind, core.mode, core.trial_id, core.machine = "presence", "active", "T1", "http://127.0.0.1:9"
+    core.status = {"rpm_cmd": 200.0, "cam_port": 1}
+    core.det = None
+    monkeypatch.setattr(app, "http_json", lambda url, body, timeout=2.0: posts.append(url) or (200, {"ok": True}))
+    calls = {"n": 0}
+    real = app.fp.PresenceDetector.process
+
+    def boom(self, *a, **k):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise IndexError("boolean index did not match indexed array")
+        return real(self, *a, **k)
+    monkeypatch.setattr(app.fp.PresenceDetector, "process", boom)
+    grey = np.full((480, 640), 120, np.uint8)
+    uv = (np.full((240, 320), 128, np.uint8), np.full((240, 320), 128, np.uint8))
+    for i in range(4):
+        core._on_frame(grey, 1000.0 + i / 30.0, i, None, uv)
+    assert calls["n"] == 4                                  # rebuilt and called again on every picture
+    assert core.health()["state"] == "detector error"
+    assert sum("DETECTOR ERROR (carrying" in m for m in logs) == 1                 # logged once
+    time.sleep(0.3)
+    assert posts == ["http://127.0.0.1:9/api/stop"]           # Auto, trial, drum turning: one normal STOP
+    assert core.preview is not None and core.preview[1] == 3  # the picture kept coming

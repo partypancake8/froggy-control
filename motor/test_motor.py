@@ -2447,3 +2447,20 @@ def test_auto_slip_fields_carry_the_detector_and_demo_is_marked(_trials_in_tmp):
     e = fm.lab_pending_entry(m)
     assert e["demo"] is True and e["slip_source"] == "auto" and e["slip_rpm"] == 170.0
     assert fm.lab_pending_entry({"id": "t2", "lab": {"saved": False}})["demo"] is False
+
+
+def test_trials_list_says_frog_gone_slip_or_stop_and_marks_demo():
+    """Sawyer 2026-12-07: every row said speed / stop, even the runs the detector app stopped in Demo."""
+    base = {"id": "20261207-120239", "mode": "speed", "stop_cause": "stop"}
+    e = fm.trial_list_entry(dict(base), 1)
+    assert e["stop_label"] == "stop" and e["demo"] is False
+    e = fm.trial_list_entry(dict(base, auto_slip={"acted": True, "detector": "presence"}), 1)
+    assert e["stop_label"] == "frog gone" and e["demo"] is True
+    e = fm.trial_list_entry(dict(base, auto_slip={"acted": True, "reason": "object gone"}), 1)   # older file
+    assert e["stop_label"] == "frog gone" and e["demo"] is True
+    e = fm.trial_list_entry(dict(base, auto_slip={"acted": True, "detector": "slip"}), 1)
+    assert e["stop_label"] == "slip" and e["demo"] is False
+    e = fm.trial_list_entry(dict(base, auto_slip={"acted": False, "detector": "slip"}), 1)    # Manual: recorded only
+    assert e["stop_label"] == "stop"
+    e = fm.trial_list_entry(dict(base, demo=True, stop_cause="estop"), 1)
+    assert e["stop_label"] == "estop" and e["demo"] is True

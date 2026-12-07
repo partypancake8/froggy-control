@@ -39,14 +39,14 @@ You need: the machine, its label (it lists the Wi-Fi password), a Windows 10 or 
 
 ### Demo with the blue eraser
 
-For showing the machine without a frog. The detector app watches an object on the drum's top face (made for a 2 x 2 inch blue eraser, which it finds by its colour) and stops the drum when the object flies off.
+For showing the machine without a frog. A 2 x 2 inch blue eraser stands in for the frog. The detector app watches the frog (the eraser, which it finds by its colour) on the drum and stops the drum when the frog flies off.
 
 1. Start the detector app on the laptop as in step 7. Open the control page, click "Lab".
 2. In the slip detection box, press **Demo**. The box turns green and the Off / Auto / Manual buttons go away.
-3. With the drum stopped, put the eraser on the top face, near the middle, and take your hand away. After about a second the box says **DEMO: OBJECT ON, ready** and the camera picture shows an OBJECT box around it.
-4. Set Target RPM and Ramp time as usual and press **START**. You don't need the frog fields: the trial is saved with DEMO placeholders and a `[demo]` note, so it never mixes with frog data. START stays grey until the eraser is locked on and the camera picture is live.
-5. When the eraser leaves the top face the drum stops like a slip stop, and the box says **GONE at N rpm, stopped**. That speed is saved as the trial's slip speed.
-6. Put the eraser back to go again. Press **Demo on** to go back to the frog slip detector.
+3. With the drum stopped, put the eraser on the top face, near the middle, and take your hand away. After about a second the box says **DEMO: FROG ON, ready** and the camera picture shows a FROG box around it.
+4. Set Target RPM and Ramp time as usual and press **START**. You don't need the frog fields: the trial is saved with DEMO placeholders and a `[demo]` note, so it never mixes with frog data. START stays grey until the eraser is locked on and the camera picture is live. While Demo is on, the Motor view's START is held back the same way.
+5. When the eraser leaves the top face the drum stops like a slip stop, and the box says **Frog gone at N rpm, stopped**. That speed is saved as the trial's slip speed.
+6. Put the eraser back to go again. Press **Demo** again to go back to the frog slip detector.
 
 ### If something is wrong
 
