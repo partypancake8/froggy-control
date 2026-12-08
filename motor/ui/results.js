@@ -63,11 +63,11 @@
     var rpm = rel ? rel.rpm : pk.rpm, out = {
       released: !!rel, release: rel, rpm: rpm, t_s: rel ? rel.t_s : pk.t_s, ramp_s: m.accel_s, target_rpm: m.rpm,
       stop_delay_s: rel ? rel.stop_delay_s : null, mass_g: massG, radius_mm: radiusMm,
-      accel: null, g: null, force_mN: null, force_N: null, per_gram_mN: null };
+      accel: null, g: null, force_N: null, per_gram_N: null };
     if (rpm != null && radiusMm != null) {
       var a = accel(rpm, radiusMm);
-      out.accel = a; out.g = a / G0; out.per_gram_mN = a;
-      if (massG != null) { out.force_mN = massG * a; out.force_N = massG * a / 1000; }
+      out.accel = a; out.g = a / G0; out.per_gram_N = a / 1000;
+      if (massG != null) out.force_N = massG / 1000 * a;
     }
     return out;
   }
@@ -82,6 +82,12 @@
     if (v == null || !isFinite(v)) return '--';
     var a = Math.abs(v), d = a >= 100 ? 1 : a >= 10 ? 2 : a >= 1 ? 3 : 4;
     return fmt(v, n == null ? d : n);
+  }
+  function sigN(v) {         // a force in newtons to 3 significant figures, never 0.00 for a nonzero force
+    if (v == null || !isFinite(v)) return '--';
+    if (v === 0) return '0';
+    var d = Math.max(0, Math.min(8, 2 - Math.floor(Math.log10(Math.abs(v)))));
+    return fmt(v, d);
   }
   function pad2(n) { return (n < 10 ? '0' : '') + n; }
   function idEpoch(id) {
@@ -135,9 +141,8 @@
       '</div>' +
       '<div class="rsgrid">' +
         '<div class="rstile force" id="rs_forcet"><span class="rslbl" id="rs_forcel">Holding force at release</span>' +
-          '<span class="rsval"><b id="rs_force">--</b><span class="rsunit">mN</span></span>' +
-          '<span class="rsval rsval2"><b id="rs_n">--</b><span class="rsunit">N</span></span>' +
-          '<span class="rssub" id="rs_forces"></span><span id="rs_ns" hidden></span></div>' +
+          '<span class="rsval"><b id="rs_force">--</b><span class="rsunit">N</span></span>' +
+          '<span class="rssub" id="rs_forces"></span></div>' +
         tile('rs_rpm', 'Speed at release', 'rpm') + tile('rs_bw', 'Body weights', 'x') +
         tile('rs_acc', 'Acceleration', 'm/s<sup>2</sup>') + tile('rs_trel', 'Time to release', 's') +
         tile('rs_ramp', 'Ramp time', 's') + tile('rs_delay', 'Stop delay', 's') +
@@ -348,10 +353,9 @@
     $('rs_forcet').classList.toggle('need', noMass || r == null);
     $('rs_forcel').textContent = res.released ? 'Holding force at release' : 'Force at peak speed';
     if (r == null) {
-      setT('rs_force', 'enter radius', ''); setT('rs_n', '--', ''); setT('rs_acc', '--', ''); setT('rs_bw', '--', '');
+      setT('rs_force', 'enter radius', ''); setT('rs_acc', '--', ''); setT('rs_bw', '--', '');
     } else {
-      setT('rs_force', noMass ? 'enter mass' : fmt(res.force_mN, 2), noMass ? fmt(res.per_gram_mN, 2) + ' mN per gram of mass' : 'for ' + m + ' g at ' + r + ' mm from the axis');
-      setT('rs_n', noMass ? '--' : fmt(res.force_N, 4), '');
+      setT('rs_force', noMass ? 'enter mass' : sigN(res.force_N), noMass ? sigN(res.per_gram_N) + ' N per gram of mass' : 'for ' + m + ' g at ' + r + ' mm from the axis');
       setT('rs_acc', fmt(res.accel, res.accel >= 10 ? 1 : 2), fmt(res.g, 3) + ' g');
       setT('rs_bw', fmt(res.g, 2), 'a / g');
     }
@@ -377,7 +381,7 @@
   function forceSeries(s, m, r) {
     return s.u.map(function (v) {
       if (v == null || r == null) return null;
-      var a = accel(v, r); return m == null ? a / G0 : m * a;
+      var a = accel(v, r); return m == null ? a / G0 : m / 1000 * a;
     });
   }
   function relHook(u) {
@@ -426,9 +430,9 @@
     mk(el.c1, 'speed (rpm)', [{ label: 'Commanded', stroke: cssVar('--t-cmd') || '#111', width: 3 },
                               { label: 'Measured', stroke: cssVar('--t-enc') || '#004fc0', width: 3, spanGaps: false }], [s.t, s.c, s.e], false);
     var noMass = m == null;
-    mk(el.c2, noMass ? 'accel (g)' : 'force (mN)',
+    mk(el.c2, noMass ? 'accel (g)' : 'force (N)',
        [{ label: noMass ? 'Acceleration' : 'Force', stroke: cssVar('--t-ferr') || '#a3007a', width: 3 }], [s.t, forceSeries(s, m, r)], true);
-    el.c2.setAttribute('data-y', noMass ? 'g' : 'mN');
+    el.c2.setAttribute('data-y', noMass ? 'g' : 'N');
     el.relNote.textContent = res && res.t_s != null ? (res.released ? 'Release at ' : 'No release recorded, peak at ') + fmt(res.t_s, 2) + ' s' : 'No release recorded';
   }
   function sizePlots() {
@@ -446,11 +450,11 @@
   el.csv.addEventListener('click', function () {
     var rec = st.rec; if (!rec) return;
     var s = series(rec), m = posNum(el.mass.value), r = posNum(el.radius.value);
-    var lines = ['t_s,rpm_cmd,rpm_encoder,rpm_used,accel_m_s2,accel_g,force_mN'];
+    var lines = ['t_s,rpm_cmd,rpm_encoder,rpm_used,accel_m_s2,accel_g,force_N'];
     for (var i = 0; i < s.t.length; i++) {
       var u = s.u[i], a = u == null || r == null ? null : accel(u, r);
       lines.push([s.t[i], s.c[i], s.e[i], u, a == null ? null : a.toFixed(4), a == null ? null : (a / G0).toFixed(5),
-                  a == null || m == null ? null : (m * a).toFixed(4)].map(function (v) { return v == null ? '' : String(v); }).join(','));
+                  a == null || m == null ? null : (m / 1000 * a).toFixed(7)].map(function (v) { return v == null ? '' : String(v); }).join(','));
     }
     var meta = rec.meta || {}, stem = meta.lab && meta.lab.name ? meta.lab.name : 'froggy-trial-' + meta.id;
     var a = document.createElement('a');

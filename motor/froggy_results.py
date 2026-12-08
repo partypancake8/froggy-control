@@ -164,11 +164,11 @@ def csv_rows(rec, mass_g=None, radius_mm=None):
     """Rows for the Download CSV button: a header, then one row per 100 ms sample."""
     radius_mm = DEFAULT_RADIUS_MM if radius_mm is None else float(radius_mm)
     mass_g = usable_mass(mass_g)
-    rows = [["t_s", "rpm_cmd", "rpm_encoder", "rpm_used", "accel_m_s2", "accel_g", "force_mN"]]
+    rows = [["t_s", "rpm_cmd", "rpm_encoder", "rpm_used", "accel_m_s2", "accel_g", "force_N"]]
     for t, c, e, u in zip(*series(rec)):
         if u is None:
             rows.append([t, c, e, None, None, None, None])
             continue
         a = accel(u, radius_mm)
-        rows.append([t, c, e, u, round(a, 4), round(a / G0, 5), None if mass_g is None else round(mass_g * a, 4)])
+        rows.append([t, c, e, u, round(a, 4), round(a / G0, 5), None if mass_g is None else round(mass_g / 1000.0 * a, 7)])
     return rows

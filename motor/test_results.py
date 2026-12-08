@@ -98,7 +98,7 @@ def test_zero_mass_is_unknown_and_presence_label():
     rel = fr.release(rec)
     assert rel["label"].startswith("frog gone") and rel["stop_delay_s"] == pytest.approx(0.31)
     rows = fr.csv_rows(rec, None, 76.2)
-    assert rows[0] == ["t_s", "rpm_cmd", "rpm_encoder", "rpm_used", "accel_m_s2", "accel_g", "force_mN"]
+    assert rows[0] == ["t_s", "rpm_cmd", "rpm_encoder", "rpm_used", "accel_m_s2", "accel_g", "force_N"]
     assert rows[2][3] == 60.0 and rows[2][6] is None          # commanded speed used when nothing was measured
 
 
@@ -108,7 +108,7 @@ def test_csv_rows_force_column():
     assert len(rows) == len(rec["samples"]) + 1
     for row in rows[1:]:
         if row[3] is not None:
-            assert row[6] == pytest.approx(5 * fr.accel(row[3], 76.2), abs=1e-3)
+            assert row[6] == pytest.approx(0.005 * fr.accel(row[3], 76.2), abs=1e-6)
 
 
 # ---------------------------------------------------------------------------------------------------------------

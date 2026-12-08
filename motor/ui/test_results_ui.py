@@ -165,8 +165,8 @@ def test_holding_force_numbers_match_hand_worked_values(browser, server):
     assert "from the trial" in page.locator("#rs_massfrom").inner_text()
     assert page.locator("#rs_rpml").inner_text() == "Speed at release"
     assert p.num("#rs_rpm") == pytest.approx(89.1, abs=0.05)
-    assert p.num("#rs_force") == pytest.approx(HAND_MN, abs=0.01)                  # mN
-    assert p.num("#rs_n") == pytest.approx(HAND_N, abs=1e-4)                       # N
+    assert page.locator("#rs_force").inner_text() == "0.0332"                      # N, 3 significant figures
+    assert p.num("#rs_force") == pytest.approx(HAND_N, abs=1e-4)                   # N
     assert p.num("#rs_acc") == pytest.approx(HAND_A, abs=0.005)                    # m/s^2
     assert float(page.locator("#rs_accs").inner_text().split()[0]) == pytest.approx(HAND_G, abs=1e-3)   # g
     assert p.num("#rs_bw") == pytest.approx(HAND_G, abs=0.005)                    # body weights = a / g
@@ -176,13 +176,13 @@ def test_holding_force_numbers_match_hand_worked_values(browser, server):
     assert "F = m" in page.locator("#rs_formula").inner_text()
     # the page's own sums agree with the hand numbers to full precision too
     res = page.evaluate("window.froggyResults.res")
-    assert res["force_mN"] == pytest.approx(HAND_MN, abs=0.01) and res["g"] == pytest.approx(HAND_G, abs=1e-4)
+    assert res["force_N"] == pytest.approx(HAND_N, abs=1e-6) and res["g"] == pytest.approx(HAND_G, abs=1e-4)
     # changing mass and radius recomputes at once: twice the mass, twice the force; twice the radius, twice again
     page.fill("#rs_mass", "10")
-    assert p.num("#rs_force") == pytest.approx(2 * HAND_MN, abs=0.02)
+    assert p.num("#rs_force") == pytest.approx(2 * HAND_N, abs=2e-4)
     assert "typed" in page.locator("#rs_massfrom").inner_text()
     page.fill("#rs_radius", "152.4")
-    assert p.num("#rs_force") == pytest.approx(4 * HAND_MN, abs=0.05)
+    assert p.num("#rs_force") == pytest.approx(4 * HAND_N, abs=5e-4)
     assert p.num("#rs_bw") == pytest.approx(2 * HAND_G, abs=0.01)
     p.close()
 
@@ -199,7 +199,7 @@ def test_speed_graph_with_release_marked_and_force_graph(browser, server):
         relx: u.valToPos(9.052, 'x'), w: u.bbox.width / (window.devicePixelRatio || 1)}))""")
     speed, force = info
     assert speed["ylabel"] == "speed (rpm)" and speed["series"] == ["Commanded", "Measured"]
-    assert force["ylabel"] == "force (mN)" and force["xlabel"] == "seconds into trial (s)"
+    assert force["ylabel"] == "force (N)" and force["xlabel"] == "seconds into trial (s)"
     for c in info:
         assert c["xmin"] == 0 and c["ymin"] == 0 and c["n"] == 101          # axes start at 0, whole trial
         assert c["xmax"] == pytest.approx(9.942, abs=1e-3)
@@ -212,7 +212,7 @@ def test_speed_graph_with_release_marked_and_force_graph(browser, server):
     assert "Release at 9.05 s" in page.locator("#rs_relnote").inner_text()
     # the force curve reaches the hand worked force at the release sample (encoder speed there)
     fmax = page.evaluate("Math.max.apply(null, window.froggyResults.plots[1].data[1].filter(v => v != null))")
-    assert fmax == pytest.approx(5 * (93.56 * 2 * math.pi / 60) ** 2 * 0.0762, rel=1e-3)
+    assert fmax == pytest.approx(0.005 * (93.56 * 2 * math.pi / 60) ** 2 * 0.0762, rel=1e-3)
     # canvas really has the red dashed release line: sample the column at the marker
     red = page.evaluate("""() => { const c = document.querySelector('#rs_c1 canvas'), u = window.froggyResults.plots[0];
         const x = Math.round(u.valToPos(9.052, 'x', true)), ctx = c.getContext('2d');
@@ -231,11 +231,11 @@ def test_no_mass_and_no_release_trial(browser, server):
     assert page.locator("#rs_radius").input_value() == "76.2"
     assert "default" in page.locator("#rs_radfrom").inner_text()
     assert page.locator("#rs_force").inner_text() == "enter mass"
-    assert "mN per gram" in page.locator("#rs_forces").inner_text()
+    assert "N per gram" in page.locator("#rs_forces").inner_text()
     assert page.locator("#rs_rpms").inner_text() == "no release recorded, showing peak"
     assert p.num("#rs_rpm") == pytest.approx(250.1, abs=0.05)
     per_g = float(page.locator("#rs_forces").inner_text().split()[0])
-    assert per_g == pytest.approx((250.14 * 2 * math.pi / 60) ** 2 * 0.0762, abs=0.01)   # 1 g at a m/s^2 = a mN
+    assert per_g == pytest.approx((250.14 * 2 * math.pi / 60) ** 2 * 0.0762 / 1000, rel=5e-3)   # 1 g at a m/s^2 = a/1000 N
     assert page.locator("#rs_c2").get_attribute("data-y") == "g"
     assert page.evaluate("window.froggyResults.plots[1].axes[1].label") == "accel (g)"
     assert page.locator("#rs_delay").inner_text() == "--"
@@ -259,10 +259,10 @@ def test_download_csv(browser, server):
     d = dl.value
     assert d.suggested_filename == "20261206-2035_simulated_SIM_t02_results.csv"
     rows = list(csv.reader(io.StringIO(open(d.path(), encoding="utf-8").read())))
-    assert rows[0] == ["t_s", "rpm_cmd", "rpm_encoder", "rpm_used", "accel_m_s2", "accel_g", "force_mN"]
+    assert rows[0] == ["t_s", "rpm_cmd", "rpm_encoder", "rpm_used", "accel_m_s2", "accel_g", "force_N"]
     assert len(rows) == 102
     t, rpm, f = float(rows[50][0]), float(rows[50][3]), float(rows[50][6])
-    assert t > 0 and f == pytest.approx(5 * (rpm * 2 * math.pi / 60) ** 2 * 0.0762, abs=1e-3)
+    assert t > 0 and f == pytest.approx(0.005 * (rpm * 2 * math.pi / 60) ** 2 * 0.0762, abs=1e-6)
     p.close()
 
 
