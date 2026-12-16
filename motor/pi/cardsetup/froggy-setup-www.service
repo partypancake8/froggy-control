@@ -1,0 +1,18 @@
+# Froggy card setup status page on both Pis: http://<pi>:7899/status.json (and fixup.json, status.txt, the logs).
+# Serves only /var/lib/froggy-setup/public, which never holds a secret. Installed by the card setup (froggy-fixup).
+# Undo: sudo systemctl disable --now froggy-setup-www && sudo rm /etc/systemd/system/froggy-setup-www.service
+[Unit]
+Description=Froggy card setup status page (port 7899, read only)
+After=network.target
+
+[Service]
+Type=simple
+User=nobody
+Group=nogroup
+ExecStartPre=+/bin/mkdir -p /var/lib/froggy-setup/public
+ExecStart=/usr/bin/python3 -m http.server 7899 --directory /var/lib/froggy-setup/public
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -140,6 +140,22 @@ DEFAULTS = {
                               # in the same place (it rests on the top: it stays still in the picture; the room
                               # sweeps past)
     "blue_smooth": 0.25,      # box update weight per good frame while the drum turns (stopped: twice this)
+    # dim-light tracking (2026-12-09 demo hall), all OFF in the lab defaults; the "demo-2026-12-09" preset turns them on
+    "top_hold": 0.0,          # top, turning: still there while this fraction of its locked box is blue (0 = off) ...
+    "top_hold_rel": 0.5,      # ... at least this fraction of its blueness at lock ...
+    "top_hold_floor": 3.0,    # ... and at least this blueness
+    "blue_track_cap": 0.0,    # while following: the pixel bar is at most this fraction of the blueness at lock (0 = off)
+}
+
+# Named settings sets. "lab" is the default: the values measured in the lab before demo day (the true original
+# DEFAULTS above). "demo-2026-12-09" is what ran in the dim demo hall on 2026-12-09 (darker, people over the drum):
+# lower blueness bars and the dim-light tracking. It is never the default; pick it with the app's presence_preset
+# setting (settings.json) or FroggyDetector --presence-preset demo-2026-12-09.
+DEFAULT_PRESET = "lab"
+PRESETS = {
+    "lab": {},
+    "demo-2026-12-09": {"blue_floor": 6.0, "blue_min": 6.5, "side_min": 14.0, "top_hold": 0.5, "top_hold_rel": 0.5,
+                        "top_hold_floor": 3.0, "blue_track_cap": 0.8},
 }
 
 PARAM_HELP = {
@@ -187,8 +203,13 @@ def prepare_uv(u, v, shape, rotate=180):
     return out[0], out[1]
 
 
-def merge_params(over=None):
+def merge_params(over=None, preset=None):
+    """DEFAULTS, then the named preset (PRESETS; None or "lab" = the lab defaults), then `over` key by key."""
     p = dict(DEFAULTS)
+    name = preset or DEFAULT_PRESET
+    if name not in PRESETS:
+        raise KeyError("unknown presence preset %r (known: %s)" % (name, ", ".join(sorted(PRESETS))))
+    p.update(PRESETS[name])
     for k, v in (over or {}).items():
         if k not in DEFAULTS:
             raise KeyError("unknown presence setting %r" % k)
@@ -342,7 +363,7 @@ class PresenceDetector:
         return None
 
     # ----- blue (the frame alone) -----
-    def _blue_blobs(self, region=None, tracking=False):
+    def _blue_blobs(self, region=None, tracking=False, cap=None):
         """Compact saturated blue blobs in this frame (inside region (x0, y0, x1, y1) when given), biggest first:
         [dict(area, box (x0, y0, w, h) working px, blue)]. Uses only the frame's colour planes."""
         U, V = self.uv[0], self.uv[1]
@@ -361,6 +382,10 @@ class PresenceDetector:
             return []
         peak = float(np.percentile(bl, 99.8 if region is None else 99.0))
         thr = max(p["blue_floor"], p["blue_rel"] * peak)
+        if cap is not None:
+            # following a locked frog: something much bluer passing near it (a person, a window) must not raise the
+            # bar above the frog's own blueness at lock (demo preset only: blue_track_cap 0 = off)
+            thr = max(p["blue_floor"], min(thr, cap))
         m = lens & (B >= thr)
         h, w = m.shape
         sm = m.reshape(h // 2, 2, w // 2, 2).mean(axis=(1, 3)) >= 0.5
@@ -449,7 +474,7 @@ class PresenceDetector:
         self.state = "present"
         self.note = self._blue_note(c)
 
-    def _blue_frac(self):
+    def _blue_frac(self, rel=None, floor=None):
         """Fraction of the locked box that is still blue (at least side_hold_rel of the blueness it was locked with)."""
         U, V = self.uv[0], self.uv[1]
         x0, y0, x1, y1 = [int(round(v)) for v in self.bref]
@@ -459,7 +484,8 @@ class PresenceDetector:
             return 0.0
         u, v = U[y0:y1, x0:x1], V[y0:y1, x0:x1]
         B = 0.85 * u - 0.53 * v - 0.5 * np.abs(0.53 * u + 0.85 * v)
-        thr = max(self.p["blue_floor"], self.p["side_hold_rel"] * (self.bblue or 0.0))
+        thr = max(self.p["blue_floor"] if floor is None else floor,
+                  (self.p["side_hold_rel"] if rel is None else rel) * (self.bblue or 0.0))
         return float((B >= thr).mean())
 
     def _track_blue(self):
@@ -473,7 +499,8 @@ class PresenceDetector:
         bw, bh = bx1 - bx0, by1 - by0
         g = max(int(round(p["search_px"] * self.k())), int(0.5 * max(bw, bh)))
         cs = self._blue_blobs((max(0, int(bx0) - g), max(0, int(by0) - g), min(W, int(bx1) + g),
-                               min(H, int(by1) + g)), tracking=self.where == "side")
+                               min(H, int(by1) + g)), tracking=self.where == "side",
+                              cap=p["blue_track_cap"] * self.bblue if (p["blue_track_cap"] > 0 and self.bblue) else None)
 
         def ov(c):
             a0, b0, a1, b1 = c["box"][0], c["box"][1], c["box"][0] + c["box"][2], c["box"][1] + c["box"][3]
@@ -845,6 +872,14 @@ class PresenceDetector:
         if self.locked:
             if self.cue == "blue":
                 ok, frac = self._track_blue() if self.uv is not None else (False, 0.0)
+                if not ok and p["top_hold"] > 0 and self.turning and self.where == "top" and self.uv is not None \
+                        and self.bblue:
+                    # dim light (demo preset only): the blob test can break the eraser up (half lit, blur) for a few
+                    # frames; it is still there while most of its locked box keeps half its locked blueness (measured
+                    # 2026-12-09: on 0.55 to 0.81, flown off 0.24 at once then 0.0)
+                    hf = self._blue_frac(rel=p["top_hold_rel"], floor=p["top_hold_floor"])
+                    if hf >= p["top_hold"]:
+                        ok, frac = True, max(frac, round(hf, 3))
                 if not ok and self.T is not None and not self.turning and \
                         self.T.shape == (self.box0[3], self.box0[2]):
                     # drum stopped: a blue gone grey in the light (backlit) is still the eraser if its brightness

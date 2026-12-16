@@ -1,0 +1,413 @@
+#!/bin/bash
+# froggy-link: brings up the Wi-Fi "froggy" between the two Froggy Pis and keeps it up. Installed by the card setup
+# (froggy-fixup) as /usr/local/sbin/froggy-link, run by froggy-link.service on both Pis, as root, at every boot.
+#
+# THE THREE WAYS (the only thing that ever failed is the password handshake between the motor Pi's NetworkManager
+# hotspot and the Pi Zero W: NetworkManager offered WPA-PSK-SHA256, which the Zero W's Wi-Fi chip rejects):
+#   way 1  motor: NetworkManager hotspot "froggy-hotspot" forced to plain WPA2-PSK, CCMP, PMF off; if wpa_supplicant
+#          still lists PSK-SHA256 for it, the access point's key types are narrowed to WPA-PSK with wpa_cli.
+#   way 2  motor: an access point outside NetworkManager (wpa_supplicant in AP mode with our own config: key_mgmt
+#          WPA-PSK only, RSN, CCMP, ieee80211w=0) plus dnsmasq for the laptops' addresses.
+#   way 3  motor: the same access point with NO password (open), DHCP limited to a few addresses plus the laptops the
+#          app knew (KNOWN_MACS); used only when both password ways failed.
+#   camera: scans for "froggy"; an open "froggy" is joined open; a WPA2 "froggy" is joined either through
+#          NetworkManager (method 1, key types narrowed to WPA-PSK during the join) or with its own wpa_supplicant
+#          (method 2, the same plain settings), the method picked by the shared timetable and switched after a failure.
+#          The camera Pi always takes its fixed address 10.42.0.2.
+# THE SHARED TIMETABLE (no talking first): both Pis are powered on together, so their uptimes agree. Slot k starts at
+# uptime T0_S + k * SLOT_S. The way of slot k is the k-th entry of [remembered way] + [1 2 3] x CYCLES on both Pis.
+# The motor Pi judges a way by REAL video frames reaching its camera hub (http://127.0.0.1:7885/stats) within the
+# slot; the camera Pi by the motor Pi reading its stream (tcp 8554). The way that worked is remembered
+# (/var/lib/froggy-setup/way) and tried first on every later boot. When the list runs out without video the motor
+# Pi stays on the remembered way (else way 1), so laptops still reach the page, and keeps watching for video.
+# THE SECOND DOOR (motor Pi): the Ethernet jack, profile froggy-eth (link-local address, froggy.local), always on.
+#
+# Status: /var/lib/froggy-setup/public/status.json (served on port 7899 by froggy-setup-www), the boot partition's
+# froggy-setup/link.json and link-log.txt (only on changes, to spare the card). Nothing secret is ever written there.
+#   froggy-link run      the loop (the service)
+#   froggy-link status   one line
+# Tests: FROGGY_LINK_CONF, FROGGY_LINK_STATE, FROGGY_LINK_RUN, FROGGY_BOOT, FROGGY_LINK_UPTIME_FILE, FROGGY_LINK_LOOPS
+# and the tools FROGGY_NET_NMCLI, FROGGY_NET_WPACLI, FROGGY_LINK_WPASUP, FROGGY_LINK_IP, FROGGY_LINK_DNSMASQ,
+# FROGGY_LINK_IW, FROGGY_LINK_SS, FROGGY_LINK_VIDEO_CMD, FROGGY_LINK_SLEEP replace the real ones.
+set -u
+CONF="${FROGGY_LINK_CONF:-/var/lib/froggy-setup/link.conf}"
+STATE="${FROGGY_LINK_STATE:-/var/lib/froggy-setup}"
+RUN="${FROGGY_LINK_RUN:-/run/froggy-link}"
+BOOT="${FROGGY_BOOT:-}"
+if [[ -z "$BOOT" ]]; then BOOT=/boot/firmware; [[ -d "$BOOT" ]] || BOOT=/boot; fi
+BS="$BOOT/froggy-setup"
+UPF="${FROGGY_LINK_UPTIME_FILE:-/proc/uptime}"
+NMCLI="${FROGGY_NET_NMCLI:-nmcli}"
+WPACLI="${FROGGY_NET_WPACLI:-wpa_cli}"
+WPASUP="${FROGGY_LINK_WPASUP:-wpa_supplicant}"
+IPT="${FROGGY_LINK_IP:-ip}"
+DNSMASQ="${FROGGY_LINK_DNSMASQ:-dnsmasq}"
+IW="${FROGGY_LINK_IW:-iw}"
+SS="${FROGGY_LINK_SS:-ss}"
+SLEEP="${FROGGY_LINK_SLEEP:-sleep}"
+LOOPS="${FROGGY_LINK_LOOPS:-0}"
+POLL_S="${FROGGY_LINK_POLL_S:-5}"
+DEV=wlan0
+exec 3>&1
+
+# ------------------------------------------------------------------ settings (root-only file; the password is never logged)
+ROLE=""; SSID=froggy; CHANNEL=6; COUNTRY=US; MOTOR_IP=10.42.0.1; CAMERA_IP=10.42.0.2; T0_S=60; SLOT_S=240; CYCLES=2
+KNOWN_MACS=""; SETUP_ID=""; PSK=""
+if [[ -r "$CONF" ]]; then
+  while IFS='=' read -r k v; do
+    [[ "$k" =~ ^[A-Z0-9_]+$ ]] || continue
+    v="${v%$'\r'}"; v="${v#\"}"; v="${v%\"}"
+    case "$k" in
+      ROLE|SSID|CHANNEL|COUNTRY|MOTOR_IP|CAMERA_IP|T0_S|SLOT_S|CYCLES|KNOWN_MACS|SETUP_ID|PSK) printf -v "$k" '%s' "$v" ;;
+    esac
+  done < "$CONF"
+fi
+mkdir -p "$STATE/public" "$RUN" 2>/dev/null
+chmod 700 "$RUN" 2>/dev/null
+
+LOGF="$STATE/link.log"
+log() {
+  local line; line="$(date '+%F %T') up $(up)s: $*"
+  [[ -n "$PSK" ]] && line="${line//"$PSK"/[hidden]}"
+  echo "froggy-link: $*" >&3
+  logger -t froggy-link -- "$*" 2>/dev/null || true
+  { if [[ -f "$LOGF" ]] && (( $(wc -c < "$LOGF") > 262144 )); then mv -f "$LOGF" "$LOGF.1"; fi
+    echo "$line" >> "$LOGF"; } 2>/dev/null || true
+  CHANGED=1
+}
+up() { local u; u="$(cut -d. -f1 "$UPF" 2>/dev/null)"; echo "${u:-0}"; }
+json_esc() { local s="$1"; s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/ }"; printf '%s' "$s"; }
+way_name() {
+  case "$1" in
+    1) echo "way 1: NetworkManager hotspot, plain WPA2-PSK" ;;
+    2) echo "way 2: own access point, plain WPA2-PSK" ;;
+    3) echo "way 3: open network, no password" ;;
+    *) echo "none" ;;
+  esac
+}
+
+REMEMBERED=""
+[[ -f "$STATE/way" ]] && REMEMBERED="$(head -1 "$STATE/way" | tr -dc '123')"
+REMEMBERED="${REMEMBERED:0:1}"
+SEQ=(); [[ -n "$REMEMBERED" ]] && SEQ+=("$REMEMBERED")
+for ((c = 0; c < CYCLES; c++)); do SEQ+=(1 2 3); done
+FALLBACK="${REMEMBERED:-1}"
+slot_of() { local u="$1"; (( u < T0_S )) && { echo 0; return; }; echo $(( (u - T0_S) / SLOT_S )); }
+sched_way() {   # the way of the shared timetable at uptime $1 ("" when the list has run out)
+  local k; k="$(slot_of "$1")"
+  (( k < ${#SEQ[@]} )) && echo "${SEQ[$k]}" || echo ""
+}
+
+# ------------------------------------------------------------------ status: the page on port 7899, the boot partition
+STATUS_STATE="starting"; STATUS_DETAIL=""; CUR=""; VIDEO=false; SINCE=0; TRIED=""; CHANGED=1; LAST_PUB=0
+publish() {
+  local now fix eth wip; now="$(up)"
+  (( CHANGED == 0 && now - LAST_PUB < 30 )) && return 0
+  fix="null"; [[ -f "$STATE/fixup.json" ]] && fix="$(cat "$STATE/fixup.json")"
+  eth="$("$IPT" -4 -o addr show dev eth0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)"
+  wip="$("$IPT" -4 -o addr show dev "$DEV" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)"
+  local link
+  link="$(printf '{"role": "%s", "state": "%s", "detail": "%s", "way": "%s", "way_name": "%s", "remembered": "%s", "slot": %s, "slot_s": %s, "t0_s": %s, "tried": "%s", "video": %s, "since_uptime_s": %s, "uptime_s": %s, "wlan_ip": "%s", "eth_ip": "%s", "setup_id": "%s", "time": "%s"}' \
+    "$ROLE" "$STATUS_STATE" "$(json_esc "$STATUS_DETAIL")" "$CUR" "$(way_name "$CUR")" "$REMEMBERED" "$(slot_of "$now")" "$SLOT_S" "$T0_S" \
+    "$(json_esc "$TRIED")" "$VIDEO" "$SINCE" "$now" "$wip" "$eth" "$(json_esc "$SETUP_ID")" "$(date '+%F %T %Z')")"
+  printf '{"role": "%s", "link": %s,\n "fixup": %s}\n' "$ROLE" "$link" "$fix" > "$STATE/public/status.json.new" \
+    && mv -f "$STATE/public/status.json.new" "$STATE/public/status.json"
+  [[ -f "$LOGF" ]] && tail -n 300 "$LOGF" > "$STATE/public/link-log.txt" 2>/dev/null
+  [[ -f "$STATE/fixup.json" ]] && cp -f "$STATE/fixup.json" "$STATE/public/fixup.json" 2>/dev/null
+  chmod -R a+rX "$STATE/public" 2>/dev/null
+  if (( CHANGED )) && [[ -d "$BS" ]]; then
+    printf '%s\n' "$link" > "$BS/link.json" 2>/dev/null
+    [[ -f "$LOGF" ]] && tail -n 300 "$LOGF" > "$BS/link-log.txt" 2>/dev/null
+    sync 2>/dev/null
+  fi
+  CHANGED=0; LAST_PUB=$now
+}
+set_state() {   # set_state <state> <detail>
+  if [[ "$1" != "$STATUS_STATE" || "$2" != "$STATUS_DETAIL" ]]; then
+    STATUS_STATE="$1"; STATUS_DETAIL="$2"; log "state: $1${2:+ ($2)}"
+  fi
+}
+remember() {
+  if [[ "$REMEMBERED" != "$1" ]]; then
+    echo "$1" > "$STATE/way" && log "remembered $(way_name "$1") for every later boot"
+    REMEMBERED="$1"
+  fi
+}
+
+# ------------------------------------------------------------------ the radio
+have_wlan() { "$IPT" link show "$DEV" >/dev/null 2>&1; }
+radio_on() { rfkill unblock wifi >/dev/null 2>&1; "$NMCLI" radio wifi on >/dev/null 2>&1; return 0; }
+killpid() { local f="$1" p; [[ -f "$f" ]] || return 0; p="$(head -1 "$f" | tr -dc '0-9')"; [[ -n "$p" ]] && kill "$p" 2>/dev/null; rm -f "$f"; }
+own_down() {    # our own wpa_supplicant (AP or client) and dnsmasq off, NetworkManager back in charge of wlan0
+  killpid "$RUN/dnsmasq.pid"; killpid "$RUN/wpa.pid"
+  "$IPT" addr flush dev "$DEV" >/dev/null 2>&1
+  "$NMCLI" device set "$DEV" managed yes >/dev/null 2>&1
+  return 0
+}
+own_wpa_conf() {  # own_wpa_conf <ap|sta> <wpa|open> > file
+  printf 'ctrl_interface=DIR=%s/wpa\ncountry=%s\nap_scan=1\nnetwork={\n  ssid="%s"\n' "$RUN" "$COUNTRY" "$SSID"
+  [[ "$1" == ap ]] && printf '  mode=2\n  frequency=%s\n' "$(( 2407 + 5 * CHANNEL ))"
+  [[ "$1" == sta ]] && printf '  scan_ssid=1\n'
+  if [[ "$2" == wpa ]]; then
+    printf '  key_mgmt=WPA-PSK\n  proto=RSN\n  pairwise=CCMP\n  group=CCMP\n  ieee80211w=0\n  psk="%s"\n' "$PSK"
+  else
+    printf '  key_mgmt=NONE\n'
+  fi
+  printf '}\n'
+}
+own_wpa_start() {  # own_wpa_start <ap|sta> <wpa|open>: NetworkManager lets go of wlan0, our wpa_supplicant takes it
+  "$NMCLI" device set "$DEV" managed no >/dev/null 2>&1
+  "$IPT" addr flush dev "$DEV" >/dev/null 2>&1
+  "$IPT" link set "$DEV" up >/dev/null 2>&1
+  ( umask 077; own_wpa_conf "$1" "$2" > "$RUN/wpa.conf" )
+  "$WPASUP" -B -i "$DEV" -D nl80211 -c "$RUN/wpa.conf" -P "$RUN/wpa.pid" >/dev/null 2>&1
+}
+own_wpa_state() { "$WPACLI" -p "$RUN/wpa" -i "$DEV" status 2>/dev/null | sed -n 's/^wpa_state=//p' | head -1; }
+
+narrow_akm() {   # narrow_akm [ctrl dir]: the froggy network in wpa_supplicant gets key_mgmt WPA-PSK only
+  local i id km args=(-i "$DEV")
+  [[ -n "${1:-}" ]] && args=(-p "$1" -i "$DEV")
+  for i in $(seq 1 60); do
+    id="$("$WPACLI" "${args[@]}" list_networks 2>/dev/null | awk -F'\t' -v s="$SSID" '$2==s {print $1; exit}')"
+    if [[ -n "$id" ]]; then
+      km="$("$WPACLI" "${args[@]}" get_network "$id" key_mgmt 2>/dev/null)"
+      if [[ "$km" == *SHA256* || "$km" == *FT-PSK* || "$km" == *SAE* ]]; then
+        if [[ "$("$WPACLI" "${args[@]}" set_network "$id" key_mgmt WPA-PSK 2>/dev/null)" == OK ]]; then
+          "$WPACLI" "${args[@]}" set_network "$id" ieee80211w 0 >/dev/null 2>&1
+          log "key types for froggy narrowed from '$km' to 'WPA-PSK' (the Zero W rejects PSK-SHA256)"
+          echo narrowed; return 0
+        fi
+        log "could not narrow the key types for froggy (was '$km')"
+      fi
+      return 0
+    fi
+    "$SLEEP" 0.25
+  done
+  log "wpa_supplicant never showed a froggy network to narrow"
+}
+
+# ------------------------------------------------------------------ motor Pi
+motor_way_down() {
+  "$NMCLI" connection down froggy-hotspot >/dev/null 2>&1
+  own_down
+}
+motor_way_up() {   # motor_way_up <1|2|3>: 0 when the access point is up
+  local w="$1" i st
+  motor_way_down
+  radio_on
+  case "$w" in
+    1)
+      if ! "$NMCLI" -w 30 connection up froggy-hotspot >/dev/null 2>&1; then
+        log "way 1: NetworkManager could not start the froggy-hotspot profile"; return 1
+      fi
+      if [[ "$(narrow_akm)" == narrowed ]]; then
+        # the access point takes new key types only when its network restarts
+        id="$("$WPACLI" -i "$DEV" list_networks 2>/dev/null | awk -F'\t' -v s="$SSID" '$2==s {print $1; exit}')"
+        [[ -n "$id" ]] && "$WPACLI" -i "$DEV" disable_network "$id" >/dev/null 2>&1 && "$WPACLI" -i "$DEV" enable_network "$id" >/dev/null 2>&1
+      fi
+      log "way 1 up: NetworkManager hotspot froggy at $MOTOR_IP (WPA2-PSK, CCMP, PMF off)"
+      return 0 ;;
+    2|3)
+      local sec=wpa; [[ "$w" == 3 ]] && sec=open
+      own_wpa_start ap "$sec"
+      for i in 1 2 3 4 5 6 7 8 9 10; do
+        st="$(own_wpa_state)"; [[ "$st" == COMPLETED ]] && break
+        "$SLEEP" 1
+      done
+      if [[ "$st" != COMPLETED ]]; then log "way $w: our access point did not start (wpa_state ${st:-none})"; own_down; return 1; fi
+      "$IPT" addr add "$MOTOR_IP/24" dev "$DEV" >/dev/null 2>&1
+      local net="${MOTOR_IP%.*}" args
+      args=(--conf-file=/dev/null --interface="$DEV" --bind-interfaces --except-interface=lo --listen-address="$MOTOR_IP"
+            --no-resolv --no-hosts --dhcp-leasefile="$RUN/leases" --pid-file="$RUN/dnsmasq.pid" --dhcp-authoritative
+            --address=/froggy/"$MOTOR_IP" --address=/froggy.lan/"$MOTOR_IP" --address=/froggy-cam.lan/"$CAMERA_IP")
+      [[ -f /etc/NetworkManager/dnsmasq-shared.d/froggy.conf ]] && args[0]=--conf-file=/etc/NetworkManager/dnsmasq-shared.d/froggy.conf
+      if [[ "$w" == 2 ]]; then
+        args+=(--dhcp-range="$net.10,$net.250,255.255.255.0,12h")
+      else
+        # the open way: only a handful of addresses, and the laptops the app knew get theirs first
+        args+=(--dhcp-range="$net.10,$net.14,255.255.255.0,2h")
+        local n=20 m
+        for m in $KNOWN_MACS; do [[ "$m" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] && args+=(--dhcp-host="$m,$net.$n") && n=$((n + 1)); done
+      fi
+      "$DNSMASQ" "${args[@]}" >/dev/null 2>&1 || log "way $w: dnsmasq did not start (laptops will get no address; the camera Pi has a fixed one)"
+      log "way $w up: $(way_name "$w" | cut -d: -f2-) at $MOTOR_IP"
+      return 0 ;;
+  esac
+  return 1
+}
+video_ok() {
+  if [[ -n "${FROGGY_LINK_VIDEO_CMD:-}" ]]; then bash -c "$FROGGY_LINK_VIDEO_CMD" >/dev/null 2>&1; return; fi
+  python3 -c '
+import json, sys, urllib.request
+try:
+    j = json.load(urllib.request.urlopen("http://127.0.0.1:7885/stats", timeout=2))
+except Exception:
+    sys.exit(1)
+sys.exit(0 if j.get("camera_found") and (j.get("in_fps") or 0) > 0 else 1)' >/dev/null 2>&1
+}
+motor_alive() {   # is the current way's access point still up?
+  case "$CUR" in
+    1) "$NMCLI" -t -f NAME connection show --active 2>/dev/null | grep -qx froggy-hotspot ;;
+    2|3) [[ "$(own_wpa_state)" == COMPLETED ]] ;;
+    *) return 1 ;;
+  esac
+}
+motor_main() {
+  local n=0 now want okn=0 settled="" final="" lastchk=0
+  log "== froggy-link (motor) start: remembered way ${REMEMBERED:-none}, timetable ${SEQ[*]} (slot ${SLOT_S} s from uptime ${T0_S} s)"
+  "$NMCLI" connection up froggy-eth >/dev/null 2>&1 || true      # the Ethernet door (also autoconnects)
+  motor_way_down
+  if ! have_wlan; then set_state no_wifi_device "no $DEV on this Pi: only the Ethernet door works"; fi
+  while true; do
+    now="$(up)"
+    if have_wlan; then
+      if [[ -n "$settled" ]]; then want="$settled"
+      else
+        want="$(sched_way "$now")"
+        if [[ -z "$want" ]]; then
+          want="$FALLBACK"
+          [[ -z "$final" ]] && { final=1; log "all ways tried without video: staying on $(way_name "$want") (laptops can still reach the page); still watching for video"; }
+        fi
+      fi
+      if [[ "$want" != "$CUR" ]]; then
+        if motor_way_up "$want"; then
+          CUR="$want"; SINCE="$now"; okn=0; TRIED="${TRIED:+$TRIED }$want"
+          set_state trying "$(way_name "$want"), waiting for the camera's video"
+        else
+          CUR="$want"; SINCE="$now"; TRIED="${TRIED:+$TRIED }$want(failed)"
+          set_state trying "$(way_name "$want") did not start"
+        fi
+      elif (( now - lastchk >= 30 )) && ! motor_alive; then
+        lastchk="$now"; log "$(way_name "$CUR"): the access point went down; starting it again"
+        motor_way_up "$CUR" || true
+      fi
+      if video_ok; then
+        okn=$((okn + 1)); VIDEO=true
+        if (( okn >= 3 )) && [[ -z "$settled" ]]; then
+          settled="$CUR"; remember "$CUR"
+          set_state connected "$(way_name "$CUR"): video from the camera Pi arrives"
+        elif [[ -n "$settled" ]]; then set_state connected "$(way_name "$CUR"): video from the camera Pi arrives"
+        fi
+      else
+        okn=0; VIDEO=false
+        if [[ -n "$settled" ]]; then set_state connected_no_video "$(way_name "$CUR"): no video right now (camera Pi off or restarting?)"
+        elif [[ -n "$final" ]]; then set_state no_video "all three ways tried, no video from the camera Pi; on $(way_name "$CUR")"
+        fi
+      fi
+    fi
+    publish
+    n=$((n + 1)); (( LOOPS > 0 && n >= LOOPS )) && break
+    "$SLEEP" "$POLL_S"
+  done
+}
+
+# ------------------------------------------------------------------ camera Pi
+cam_associated() { "$IW" dev "$DEV" link 2>/dev/null | grep -q "SSID: $SSID\$"; }
+cam_has_ip() { "$IPT" -4 -o addr show dev "$DEV" 2>/dev/null | grep -q "inet $CAMERA_IP/"; }
+cam_linked() { "$SS" -Htn state established "( sport = :8554 )" 2>/dev/null | grep -q "$MOTOR_IP:"; }
+cam_scan() {     # wpa | open | "" (not seen); NetworkManager scans while it manages wlan0
+  local line sec found=""
+  while IFS= read -r line; do
+    [[ "${line%%:*}" == "$SSID" ]] || continue
+    sec="${line#*:}"
+    if [[ -z "$sec" || "$sec" == "--" ]]; then found=open; else found=wpa; break; fi
+  done < <("$NMCLI" -t -f SSID,SECURITY device wifi list ifname "$DEV" --rescan yes 2>/dev/null)
+  echo "$found"
+}
+cam_leave() {
+  "$NMCLI" connection down froggy >/dev/null 2>&1; "$NMCLI" connection down froggy-open >/dev/null 2>&1
+  own_down
+}
+cam_join() {     # cam_join <method 1|2|open>
+  local i
+  cam_leave
+  radio_on
+  case "$1" in
+    1)
+      "$NMCLI" -w 30 connection up froggy >/dev/null 2>&1 &
+      local pid=$!
+      narrow_akm >/dev/null
+      wait "$pid" ;;
+    2)
+      own_wpa_start sta wpa
+      for i in $(seq 1 30); do [[ "$(own_wpa_state)" == COMPLETED ]] && break; "$SLEEP" 1; done
+      [[ "$(own_wpa_state)" == COMPLETED ]] || { own_down; return 1; }
+      "$IPT" addr add "$CAMERA_IP/24" dev "$DEV" >/dev/null 2>&1 ;;
+    open)
+      "$NMCLI" -w 30 connection up froggy-open >/dev/null 2>&1 ;;
+  esac
+}
+camera_main() {
+  local n=0 now sec method fails=0 linked_since="" joined_since="" last_method="" slotway
+  log "== froggy-link (camera) start: remembered way ${REMEMBERED:-none}, timetable ${SEQ[*]} (slot ${SLOT_S} s from uptime ${T0_S} s)"
+  cam_leave
+  if ! have_wlan; then set_state no_wifi_device "no $DEV on this Pi"; fi
+  while true; do
+    now="$(up)"
+    if have_wlan; then
+      if [[ -n "$CUR" ]] && cam_associated && cam_has_ip; then
+        if cam_linked; then
+          VIDEO=true; [[ -z "$linked_since" ]] && linked_since="$now"
+          set_state linked "$(way_name "$CUR"): the motor Pi reads the video"
+          (( now - linked_since >= 15 )) && remember "$CUR"
+          fails=0
+        else
+          VIDEO=false; linked_since=""
+          [[ -z "$joined_since" ]] && joined_since="$now"
+          set_state joined "on froggy at $CAMERA_IP ($(way_name "$CUR")), waiting for the motor Pi to read the video"
+          if (( now - joined_since > 120 )); then
+            log "joined for 2 minutes but the motor Pi never read the video: looking again"
+            cam_leave; CUR=""; joined_since=""
+          fi
+        fi
+      else
+        VIDEO=false; linked_since=""; joined_since=""
+        [[ -n "$CUR" ]] && { log "left froggy ($(way_name "$CUR"))"; cam_leave; CUR=""; }
+        sec="$(cam_scan)"
+        if [[ -z "$sec" ]]; then
+          set_state searching "the Wi-Fi froggy is not in range yet"
+        else
+          if [[ "$sec" == open ]]; then method=open
+          else
+            slotway="$(sched_way "$now")"; [[ -z "$slotway" ]] && slotway="$FALLBACK"
+            if [[ -n "$last_method" && "$last_method" != open && $fails -gt 0 ]]; then
+              method=$(( 3 - last_method ))     # the other WPA2 method after a failure
+            elif [[ "$REMEMBERED" == 2 || ( -z "$REMEMBERED" && "$slotway" == 2 ) ]]; then method=2
+            else method=1; fi
+          fi
+          set_state joining "froggy seen ($sec), joining with $( [[ "$method" == open ]] && echo 'the open way' || echo "WPA2 method $method")"
+          if cam_join "$method" && cam_associated; then
+            "$IPT" -4 -o addr show dev "$DEV" 2>/dev/null | grep -q "inet $CAMERA_IP/" || "$IPT" addr add "$CAMERA_IP/24" dev "$DEV" >/dev/null 2>&1
+            if [[ "$method" == open ]]; then CUR=3; else CUR="$method"; fi
+            TRIED="${TRIED:+$TRIED }$CUR"; SINCE="$now"; fails=0; joined_since="$now"
+            log "joined froggy ($(way_name "$CUR")) at $CAMERA_IP"
+          else
+            fails=$((fails + 1)); TRIED="${TRIED:+$TRIED }$method(failed)"
+            log "joining froggy with $method failed ($fails in a row)"
+            cam_leave
+          fi
+          last_method="$method"
+        fi
+      fi
+    fi
+    publish
+    n=$((n + 1)); (( LOOPS > 0 && n >= LOOPS )) && break
+    "$SLEEP" "$POLL_S"
+  done
+}
+
+case "${1:-status}" in
+  run)
+    [[ -n "$ROLE" ]] || { echo "froggy-link: no settings in $CONF (run the card setup)" >&2; exit 2; }
+    [[ "$PSK" =~ ^[A-Za-z0-9]{8,63}$ ]] || log "WARNING: no usable Wi-Fi password in $CONF: ways 1 and 2 cannot work"
+    trap 'exit 0' TERM INT
+    if [[ "$ROLE" == motor ]]; then motor_main; else camera_main; fi ;;
+  status)
+    if [[ -f "$STATE/public/status.json" ]]; then
+      python3 -c 'import json,sys; j=json.load(open(sys.argv[1]))["link"]; print("%s: %s (%s), remembered way %s" % (j["role"], j["state"], j["detail"], j["remembered"] or "none"))' "$STATE/public/status.json" 2>/dev/null \
+        || echo "status file unreadable: $STATE/public/status.json"
+    else echo "froggy-link has not written a status yet"; fi ;;
+  schedule)   # schedule <uptime s>: the way of the shared timetable then (both Pis compute the same)
+    w="$(sched_way "${2:-0}")"; echo "${w:-$FALLBACK} slot $(slot_of "${2:-0}")${w:+}${w:-" (list done: staying)"}" ;;
+  *) echo "usage: froggy-link run|status|schedule <uptime>" >&2; exit 2 ;;
+esac

@@ -14,18 +14,33 @@
     <div class="connfield" id="connfield" role="status" aria-live="polite" data-link="wait">
       <svg class="ic" id="connic" aria-hidden="true" focusable="false"><use href="vendor/sprite.svg#ti-plug-connected"></use></svg><span id="conntxt">Looking for the Froggy machine</span>
     </div>
+    <button type="button" class="tbbtn" id="helpbtn" title="Copies a report without passwords: paste it into ChatGPT"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/sprite.svg#ti-help-circle"></use></svg>Copy help report</button>
     <a class="tbbtn" id="motorlink" href="#" target="_blank" rel="noopener" hidden><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/sprite.svg#ti-settings"></use></svg>Motor controls</a>
     <button type="button" class="tbbtn" id="quit"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/sprite.svg#ti-power"></use></svg>Quit</button>
   </div>
 </header>
+
+<section class="strip card" id="cardstrip" hidden aria-live="polite" aria-label="Memory cards">
+  <svg class="ic s18" aria-hidden="true" focusable="false"><use href="vendor/sprite.svg#ti-settings"></use></svg>
+  <div id="cardlist"></div>
+</section>
+
+<section class="strip setup" id="setupstrip" hidden aria-live="polite" aria-label="Machine setup">
+  <svg class="ic s18" aria-hidden="true" focusable="false"><use href="vendor/sprite.svg#ti-wifi"></use></svg>
+  <div>
+    <p id="setupline">Waiting for the machine.</p>
+    <p class="hint" id="setuphint"></p>
+    <button type="button" class="pb" id="copyhelp"><svg class="ic" aria-hidden="true" focusable="false"><use href="vendor/sprite.svg#ti-help-circle"></use></svg>Copy help report</button>
+  </div>
+</section>
 
 <section class="strip warn" id="nomachine" hidden aria-live="polite">
   <svg class="ic s18" aria-hidden="true" focusable="false"><use href="vendor/sprite.svg#ti-wifi"></use></svg>
   <div>
     <p><b>Cannot find the Froggy machine.</b></p>
     <ol>
-      <li>Switch the machine on and wait about one minute.</li>
-      <li>On this laptop, join the Wi-Fi called <b>froggy</b> (or the same Wi-Fi as the machine).</li>
+      <li>Switch the machine on, keep the drum at rest, and wait about 3 minutes (15 minutes the first time after a card setup).</li>
+      <li>This app joins the Wi-Fi called <b>froggy</b> by itself. A network cable from this laptop to the motor box also works.</li>
       <li>Press Try again. Or type the address shown in the machine's Setup and help panel.</li>
     </ol>
     <form class="addrform" id="addrform" autocomplete="off">

@@ -1718,7 +1718,9 @@ def test_pin_prompt_setup_panel_and_shutdown(browser, pin_api):
         assert q.page.locator("#pindlg").is_hidden() and [x for x, _ in q.posts] == ["/api/estop"]
         q.close()
         post_c(base + "/api/stop", {})
-        # Shut down (dry run: reports the steps, turns nothing off)
+        # Shut down works only at rest (dry run: reports the steps, turns nothing off)
+        wait_for(lambda: get_json(base + "/api/status")["rpm_cmd"] == 0 and not get_json(base + "/api/status").get("trial_id"),
+                 what="drum at rest before Shut down")
         page.click("#setupbtn")
         page.click("#h_off")
         assert page.locator("#askdlg").is_visible() and "Wait for the page to say it is safe" in p.text("#asktxt")
@@ -1840,7 +1842,7 @@ def _free_port():
 def _demo_rig(tmp):
     page, cam, hub, det = (_free_port() for _ in range(4))
     out = []
-    with open(os.path.join(HERE_DIR, "motor.toml")) as f:
+    with open(os.path.join(HERE_DIR, "motor.defaults.toml")) as f:
         for line in f:
             key = line.split("=", 1)[0].strip()
             if key == "drum_camera":

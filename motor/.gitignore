@@ -1,4 +1,5 @@
 # Never in the repo: this machine's own settings and secrets, made or kept on the Pi or the owner's computer
+/motor.toml
 motor.local.toml
 control-pin.txt
 .pin-secret

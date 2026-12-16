@@ -96,16 +96,24 @@ if ! nmcli -t -f NAME connection show 2>/dev/null | grep -qx froggy; then
   if [[ -n "$PSK_FILE" && -s "$PSK_FILE" ]]; then
     PSK="$(head -1 "$PSK_FILE")"
     (( ${#PSK} >= 8 && ${#PSK} <= 63 )) || fail "the hotspot password must be 8 to 63 characters"
-    sudo -n nmcli connection add type wifi ifname wlan0 con-name froggy ssid froggy autoconnect yes \
+    sudo -n nmcli connection add type wifi ifname wlan0 con-name froggy ssid froggy autoconnect no \
       connection.autoconnect-priority 100 connection.autoconnect-retries 0 wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$PSK" \
       ipv4.method manual ipv4.addresses 10.42.0.2/24 ipv4.gateway 10.42.0.1 ipv4.dns 10.42.0.1 \
       ipv6.method disabled >/dev/null || fail "could not add the froggy profile"
     unset PSK
-    changed "NetworkManager profile froggy (priority 100, 10.42.0.2/24)" "sudo nmcli connection delete froggy"
+    changed "NetworkManager profile froggy (10.42.0.2/24, joined only by froggy-zero-net)" "sudo nmcli connection delete froggy"
   else
     problem "no froggy Wi-Fi profile: give --hotspot-psk-file (the motor Pi's froggy-motor/.hotspot-psk) or put it in pi/hotspot-psk.txt"
   fi
 else
+  ac="$(nmcli -g connection.autoconnect connection show froggy 2>/dev/null)"
+  if [[ "$ac" != no ]]; then
+    # NetworkManager's own join offers PSK-SHA256, which the Zero W firmware rejects (status_code=16) and each failed
+    # try drops the working Wi-Fi: only froggy-zero-net joins it (it narrows the key types first)
+    sudo -n nmcli connection modify froggy connection.autoconnect no \
+      && changed "profile froggy: autoconnect off (froggy-zero-net joins it; was ${ac:-?})" "sudo nmcli connection modify froggy connection.autoconnect yes" \
+      || problem "could not turn autoconnect off on the froggy profile"
+  fi
   pr="$(nmcli -g connection.autoconnect-priority connection show froggy 2>/dev/null)"
   rt="$(nmcli -g connection.autoconnect-retries connection show froggy 2>/dev/null)"
   if [[ "$pr" != 100 || "$rt" != 0 ]]; then
@@ -114,6 +122,15 @@ else
       || problem "could not raise the froggy profile priority"
   fi
 fi
+while IFS=: read -r cname ctype; do
+  [[ "$ctype" == 802-11-wireless && "$cname" != froggy ]] || continue
+  [[ "$(nmcli -g 802-11-wireless.ssid connection show "$cname" 2>/dev/null)" == froggy ]] || continue
+  [[ "$(nmcli -g 802-11-wireless.mode connection show "$cname" 2>/dev/null)" == ap ]] && continue
+  [[ "$(nmcli -g connection.autoconnect connection show "$cname" 2>/dev/null)" == no ]] && continue
+  sudo -n nmcli connection modify "$cname" connection.autoconnect no \
+    && changed "profile $cname (also SSID froggy): autoconnect off, froggy-zero-net joins froggy" "sudo nmcli connection modify '$cname' connection.autoconnect yes" \
+    || problem "could not turn autoconnect off on the profile $cname"
+done < <(nmcli -t -f NAME,TYPE connection show 2>/dev/null)
 ZN_CHANGED=""
 for pair in "froggy-zero-net:/usr/local/sbin/froggy-zero-net:755" "froggy-zero-net.service:/etc/systemd/system/froggy-zero-net.service:644"; do
   src="$HERE/${pair%%:*}"; rest="${pair#*:}"; dst="${rest%%:*}"; mode="${rest##*:}"
@@ -129,6 +146,11 @@ if [[ "$(systemctl is-enabled froggy-zero-net 2>/dev/null)" != enabled ]]; then
 fi
 # started at the next boot, not now: on a known Wi-Fi with the hotspot in range it would switch the network under
 # whoever is logged in over ssh. (sudo systemctl start froggy-zero-net is safe when that does not matter.)
+# An already running copy is restarted when its program changed, so the new join takes effect without a reboot.
+if [[ -n "$ZN_CHANGED" ]] && systemctl is-active --quiet froggy-zero-net; then
+  sudo -n systemctl restart froggy-zero-net && changed "restarted froggy-zero-net (new program)" "-" \
+    || problem "could not restart froggy-zero-net"
+fi
 
 # 3. Wi-Fi country
 if command -v raspi-config >/dev/null 2>&1; then

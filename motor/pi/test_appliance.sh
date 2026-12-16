@@ -32,7 +32,7 @@ else
 fi
 
 # ---------------------------------------------------------------- systemd units
-UNITS=("$PI"/*.service)
+UNITS=("$PI"/*.service "$PI"/cardsetup/*.service)
 for u in "${UNITS[@]}"; do
   n="$(basename "$u")"
   msg="$(awk '
@@ -155,7 +155,7 @@ grep -qE 'start "\$u"' "$I" && grep -q 'is-active --quiet "\$u"' "$I" && ok "ins
 
 # ---------------------------------------------------------------- owner independence
 OWNER_RE='/Users/|pi-fresh|tskey-|tailscale up|35\.3\.[0-9]+\.[0-9]+|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+|MWireless|eduroam|umich'
-for f in "$PI"/* "$TOP/deploy.sh"; do
+for f in "$PI"/* "$PI"/cardsetup/* "$TOP/deploy.sh"; do
   [[ -f "$f" ]] || continue
   b="$(basename "$f")"
   [[ "$b" == test_appliance.sh ]] && continue
@@ -176,6 +176,11 @@ cat > "$T/nmcli" <<'EOF'
 # fake nmcli: FAKE_STATE="connected MWireless" or "disconnected", FAKE_SCAN="froggy" (SSIDs, one per line)
 case "$*" in
   *"device status"*) st="${FAKE_STATE:-disconnected}"; echo "wlan0:${st% *}:$( [[ "$st" == *" "* ]] && echo "${st#* }")"; echo "lo:unmanaged:" ;;
+  *"NAME,TYPE,AUTOCONNECT connection show"*) printf 'froggy-hotspot:802-11-wireless:no\nLowWiFi:802-11-wireless:yes\nMWireless:802-11-wireless:yes\nwired:802-3-ethernet:yes\n' ;;
+  *"-g 802-11-wireless.mode connection show froggy-hotspot"*) echo ap ;;
+  *"-g 802-11-wireless.mode connection show"*) echo infrastructure ;;
+  *"-g connection.autoconnect-priority connection show MWireless"*) echo 5 ;;
+  *"-g connection.autoconnect-priority connection show"*) echo 0 ;;
   *"connection show"*) printf 'froggy-hotspot\nfroggy\nMWireless\n' ;;
   *"wifi list"*) printf '%s\n' "${FAKE_SCAN:-}" ;;
   *) echo "nmcli $*" >> "${FAKE_LOG:-/dev/null}" ;;
@@ -195,6 +200,125 @@ out="$("${E[@]}" FAKE_STATE="disconnected" FAKE_SCAN="other" bash "$PI/froggy-ze
 [[ "$out" != *"connection up"* ]] && ok "froggy-zero-net: does nothing while froggy is out of range" || bad "froggy-zero-net idle: $out"
 out="$("${E[@]}" FAKE_STATE="connected froggy" FAKE_SCAN="froggy" bash "$PI/froggy-zero-net" once 2>&1)"
 [[ -z "$out" ]] && ok "froggy-zero-net: stays put when already on froggy" || bad "froggy-zero-net on froggy: $out"
+out="$("${E[@]}" FAKE_STATE="connected froggy-hotspot" bash "$PI/froggy-net" revert 2>&1)"
+[[ "$out" == *"connection down froggy-hotspot"* && "$out" == *"connection up MWireless"* && "$out" != *"device connect"* && "$out" != *"connection up froggy-hotspot"* ]] \
+  && ok "froggy-net revert: hotspot down, then the best saved client Wi-Fi by name (never device connect)" || bad "froggy-net revert: $out"
+# froggy-zero-net backoff: a fake nmcli whose join always fails, run in a loop of 4 passes
+cat > "$T/nmcli-fail" <<'EOF2'
+#!/bin/bash
+case "$*" in
+  *"device status"*) echo "wlan0:connected:campus" ;;
+  *"wifi list"*) echo froggy ;;
+  *"connection up"*) echo "nmcli $*" >> "${FAKE_LOG:-/dev/null}"; exit 4 ;;
+esac
+EOF2
+chmod +x "$T/nmcli-fail"; : > "$T/join.log"
+out="$(env FROGGY_NET_NMCLI="$T/nmcli-fail" FAKE_LOG="$T/join.log" FROGGY_ZERO_NET_LOG="$T/zero-net.log" FROGGY_ZERO_NET_EVERY_S=0 \
+  FROGGY_ZERO_NET_LOOPS=6 FROGGY_ZERO_NET_SCAN_EVERY_S=0 bash "$PI/froggy-zero-net" run 2>&1)"
+n="$(grep -c 'connection up' "$T/join.log")"
+[[ "$n" == 3 && "$out" == *"failed 3 times in a row: leaving it alone for 300 s"* ]] \
+  && ok "froggy-zero-net: after 3 failed joins it leaves froggy alone for 5 minutes" || bad "froggy-zero-net backoff: $n joins, $out"
+grep -q "leaving it alone" "$T/zero-net.log" && ok "froggy-zero-net: its lines also go to a log file that survives power loss" || bad "froggy-zero-net log file not written"
+# froggy-zero-net join: the froggy network in wpa_supplicant is narrowed to WPA-PSK (the Zero W rejects PSK-SHA256)
+cat > "$T/nmcli-ok" <<'EOF2'
+#!/bin/bash
+case "$*" in
+  *"device status"*) echo "wlan0:disconnected:" ;;
+  *"wifi list"*) echo froggy ;;
+  *"connection up"*) echo "nmcli $*" >> "${FAKE_LOG:-/dev/null}"; sleep 1 ;;
+esac
+EOF2
+cat > "$T/wpa_cli" <<'EOF2'
+#!/bin/bash
+case "$*" in
+  *list_networks*) printf 'network id / ssid / bssid / flags\n0\tfroggy\tany\t[CURRENT]\n' ;;
+  *"get_network 0 key_mgmt"*) echo "WPA-PSK WPA-PSK-SHA256 FT-PSK" ;;
+  *"set_network 0 key_mgmt WPA-PSK"*) echo "wpa_cli $*" >> "${FAKE_LOG:-/dev/null}"; echo OK ;;
+  *) echo FAIL ;;
+esac
+EOF2
+chmod +x "$T/nmcli-ok" "$T/wpa_cli"; : > "$T/join2.log"
+out="$(env FROGGY_NET_NMCLI="$T/nmcli-ok" FROGGY_NET_WPACLI="$T/wpa_cli" FAKE_LOG="$T/join2.log" FROGGY_ZERO_NET_LOG="$T/zero-net.log" \
+  bash "$PI/froggy-zero-net" once 2>&1)"
+grep -q "set_network 0 key_mgmt WPA-PSK" "$T/join2.log" && grep -q "connection up froggy" "$T/join2.log" && [[ "$out" == *"narrowed"* && "$out" == *"joined froggy"* ]] \
+  && ok "froggy-zero-net: the join narrows the froggy key types to WPA-PSK (Zero W firmware rejects PSK-SHA256)" || bad "froggy-zero-net narrow: $out $(cat "$T/join2.log")"
+grep -q 'con-name froggy ssid froggy autoconnect no' "$Z" && grep -q 'connection.autoconnect no' "$Z" \
+  && ok "camera Pi froggy profile does not autoconnect (NetworkManager's own join is rejected by the Zero W)" || bad "install-zero.sh: froggy profile still autoconnects"
+# froggy-restart-if-idle: the verdict for status samples, against a tiny local status server
+cat > "$T/status.py" <<'EOF2'
+import http.server, json, sys
+body = json.dumps(json.loads(sys.argv[1])).encode()
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H); print(s.server_port, flush=True); s.handle_request(); s.handle_request()
+EOF2
+verdict() {
+  local port pid out
+  python3 "$T/status.py" "$1" > "$T/port.txt" & pid=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -s "$T/port.txt" ]] && break; sleep 0.2; done
+  port="$(head -1 "$T/port.txt")"
+  out="$(FROGGY_STATUS_URL="http://127.0.0.1:$port/api/status" FROGGY_RESTART_FORCE_SERVICE=1 bash "$PI/froggy-restart-if-idle" --check 2>&1)"
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; : > "$T/port.txt"
+  echo "$out"
+}
+v="$(verdict '{"phase":"estop","rpm_cmd":0,"step_hz":0,"enabled":false,"ena_wired":true}')"
+[[ "$v" == *"a restart is allowed"* ]] && ok "froggy-restart-if-idle: a latched e-stop at zero speed with the driver off may restart" || bad "restart-if-idle latched e-stop: $v"
+v="$(verdict '{"phase":"estop","rpm_cmd":120.5,"step_hz":4000,"enabled":true,"ena_wired":true}')"
+[[ "$v" == *REFUSED* ]] && ok "froggy-restart-if-idle: refuses during the e-stop ramp down" || bad "restart-if-idle e-stop ramp: $v"
+v="$(verdict '{"phase":"hold","rpm_cmd":300,"step_hz":9000,"enabled":true,"ena_wired":true}')"
+[[ "$v" == *REFUSED* ]] && ok "froggy-restart-if-idle: refuses while spinning" || bad "restart-if-idle spinning: $v"
+
+# ---------------------------------------------------------------- card setup (pi/cardsetup: written to a card by the app)
+C="$PI/cardsetup"
+for f in froggy-setup-run froggy-fixup froggy-link; do
+  if [[ ! -f "$C/$f" ]]; then bad "cardsetup/$f missing"; continue; fi
+  if out="$(bash -n "$C/$f" 2>&1)"; then ok "bash -n cardsetup/$f"; else bad "bash -n cardsetup/$f: $out"; fi
+  if command -v shellcheck >/dev/null 2>&1; then
+    if out="$(shellcheck -S error "$C/$f" 2>&1)"; then ok "shellcheck -S error cardsetup/$f"; else bad "shellcheck cardsetup/$f: $out"; fi
+  fi
+done
+grep -q 'systemd.run=/boot/firmware/froggy-setup/run.sh' "$C/froggy-setup-run" \
+  && grep -q 'systemd.run=/boot/firmware/froggy-setup/run.sh' "$TOP/app/froggy_card.py" \
+  && ok "the app's cmdline.txt hook and run.sh agree on the path" || bad "cmdline.txt hook path differs between the app and run.sh"
+# run.sh takes the hook out BEFORE the fix-up runs, and always exits 0 (systemd then reboots into the normal system)
+hl="$(grep -n 'strip_hook "\$BOOT/cmdline.txt"' "$C/froggy-setup-run" | head -1 | cut -d: -f1)"
+fl="$(grep -n 'fixup.sh' "$C/froggy-setup-run" | grep -v '^[0-9]*:#' | head -1 | cut -d: -f1)"
+[[ -n "$hl" && -n "$fl" && "$hl" -lt "$fl" ]] && ok "run.sh removes the hook before the fix-up runs" || bad "run.sh: hook removal is not before the fix-up"
+[[ "$(grep -vE '^\s*#' "$C/froggy-setup-run" | grep -cE '^exit 0$')" == 1 ]] && ok "run.sh always exits 0" || bad "run.sh does not end with exit 0"
+# no secret ever printed or logged: the password variable never goes to log/echo/step
+hits="$(grep -nE '^\s*(log|echo|step)\b[^#]*\$\{?PSK' "$C/froggy-fixup" "$C/froggy-link")"
+[[ -z "$hits" ]] && ok "the Wi-Fi password is never logged by the card setup" || bad "a log line prints the password: $hits"
+grep -q 'line="${line//"$PSK"/\[hidden\]}"' "$C/froggy-link" && ok "froggy-link hides the password in any log line" || bad "froggy-link log has no password filter"
+# the three ways: plain WPA2-PSK, CCMP, PMF off (the Zero W rejects PSK-SHA256), then open
+grep -q 'pmf=1' "$C/froggy-fixup" && grep -q 'key-mgmt=wpa-psk' "$C/froggy-fixup" && grep -q 'pairwise=ccmp;' "$C/froggy-fixup" \
+  && ok "way 1: hotspot profile plain WPA2-PSK, CCMP, PMF off" || bad "way 1 profile is not plain WPA2-PSK"
+grep -q 'key_mgmt=WPA-PSK\\n  proto=RSN\\n  pairwise=CCMP\\n  group=CCMP\\n  ieee80211w=0' "$C/froggy-link" \
+  && ok "way 2: own access point key_mgmt WPA-PSK only, RSN, CCMP, ieee80211w=0" || bad "way 2 settings changed"
+grep -q 'key_mgmt=NONE' "$C/froggy-link" && grep -q 'dhcp-host=' "$C/froggy-link" && ok "way 3: open network with known laptops first" || bad "way 3 missing"
+grep -q 'set_network "\$id" key_mgmt WPA-PSK' "$C/froggy-link" && ok "PSK-SHA256 narrowed with wpa_cli for way 1 joins" || bad "no key type narrowing"
+# the shared timetable: both roles compute the same way for the same uptime
+printf 'ROLE=motor\nT0_S=60\nSLOT_S=240\nCYCLES=2\n' > "$T/link-motor.conf"
+printf 'ROLE=camera\nT0_S=60\nSLOT_S=240\nCYCLES=2\n' > "$T/link-camera.conf"
+mkdir -p "$T/link-state-m" "$T/link-state-c" "$T/link-run"
+seq_m=""; seq_c=""
+for u in 0 61 300 540 780 1020 1260 1500 2000; do
+  seq_m="$seq_m $(FROGGY_LINK_CONF="$T/link-motor.conf" FROGGY_LINK_STATE="$T/link-state-m" FROGGY_LINK_RUN="$T/link-run" FROGGY_BOOT="$T/noboot" bash "$C/froggy-link" schedule "$u" | cut -d' ' -f1)"
+  seq_c="$seq_c $(FROGGY_LINK_CONF="$T/link-camera.conf" FROGGY_LINK_STATE="$T/link-state-c" FROGGY_LINK_RUN="$T/link-run" FROGGY_BOOT="$T/noboot" bash "$C/froggy-link" schedule "$u" | cut -d' ' -f1)"
+done
+[[ "$seq_m" == " 1 1 2 3 1 2 3 1 1" && "$seq_c" == "$seq_m" ]] && ok "shared timetable: both Pis walk ways 1 2 3 1 2 3 on the same slots" || bad "timetable: motor$seq_m camera$seq_c"
+# the removals are generic (no network names): every Wi-Fi profile, Tailscale, the phone-home, old keys, passwords
+grep -q "type=(wifi|802-11-wireless)" "$C/froggy-fixup" && ok "fix-up removes every Wi-Fi profile by type, not by name" || bad "Wi-Fi removal not generic"
+grep -q 'tailscaled.service' "$C/froggy-fixup" && grep -q 'var/lib/tailscale' "$C/froggy-fixup" && ok "fix-up turns Tailscale off and deletes its state" || bad "Tailscale removal missing"
+grep -q -- '-L "\$name"' "$C/froggy-fixup" && ok "fix-up locks every login password (usermod -L)" || bad "password lock missing"
+grep -q 'froggy-motor.bak-\|APP.bak-' "$C/froggy-fixup" && ok "fix-up keeps the old motor folder as a dated backup" || bad "no backup of the old motor folder"
+grep -vE '^\s*#' "$C/froggy-fixup" | grep -qE 'restart[^#]*froggy-motor' && bad "fix-up restarts froggy-motor" || ok "fix-up never restarts froggy-motor (it runs before the services start)"
+for u in froggy-link.service froggy-setup-www.service; do
+  grep -q "$u" "$C/froggy-fixup" && ok "fix-up installs $u" || bad "fix-up does not install $u"
+done
+grep -q 'directory /var/lib/froggy-setup/public' "$C/froggy-setup-www.service" && grep -q 'User=nobody' "$C/froggy-setup-www.service" \
+  && ok "status page serves only the public folder, as nobody" || bad "status page serves more than the public folder"
 
 echo
 echo "test_appliance: $PASS passed, $FAIL failed"

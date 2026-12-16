@@ -1,0 +1,511 @@
+#!/bin/bash
+# froggy-fixup: the card setup fix-up, run ONCE as root at boot by froggy-setup-run (see there for the mechanism).
+# Copied to the card as froggy-setup/fixup.sh by the Froggy Detector app, next to:
+#   setup.conf          ROLE=motor|camera and the network plan (no secrets)
+#   wifi.psk            the new "froggy" Wi-Fi password (deleted from the card by this script)
+#   authorized_key.pub  the app's new ssh public key (the only key that may log in afterwards)
+#   motor: software.tar + software.sha256 (the motor software from the repo)
+#   camera: froggy-cam-relay.py, froggy-cam.service, froggy-zero-remote (installed only when missing)
+#   link.sh, froggy-link.service, froggy-setup-www.service (the Wi-Fi ladder and the status page, both Pis)
+# It runs before NetworkManager starts and needs no network: it only writes files and systemd links.
+# Every step is logged as "STEP <name>: ok|failed|skipped - <detail>"; nothing secret is ever printed.
+# Result: froggy-setup/fixup.json + status.txt on the boot partition and /var/lib/froggy-setup/ on the Pi.
+#
+# What it does, both Pis: removes every saved Wi-Fi profile (campus logins included), turns Tailscale off and deletes
+# its state, removes the old phone-home timers, makes the app's key the only ssh key (the camera Pi also keeps the
+# motor Pi's restricted Shut down key), locks every login password, sets the Wi-Fi country, installs froggy-link
+# (joins or makes "froggy", three ways, see link.sh) and the status page on port 7899.
+# Motor Pi: the repo's motor software into ~/froggy-motor (the old folder stays beside it as a dated backup; trials and
+# videos move over), its services, the "froggy" hotspot profile (plain WPA2-PSK, CCMP, PMF off), the camera at its
+# fixed address 10.42.0.2, the Ethernet jack as a second door (link-local address, froggy.local).
+# Camera Pi: the camera service on at boot as before, the "froggy" client profiles at 10.42.0.2.
+#
+# Tests run it on a Mac against a fake root: FROGGY_ROOT (prefix for every system path), FROGGY_BOOT, and fake tools
+# FROGGY_SYSTEMCTL, FROGGY_USERMOD, FROGGY_CHOWN, FROGGY_DPKG.
+set -u
+R="${FROGGY_ROOT:-}"
+BOOT="${FROGGY_BOOT:-}"
+if [[ -z "$BOOT" ]]; then
+  BOOT="$R/boot/firmware"; [[ -d "$BOOT/froggy-setup" ]] || BOOT="$R/boot"
+fi
+S="$BOOT/froggy-setup"
+SYSTEMCTL="${FROGGY_SYSTEMCTL:-systemctl}"
+USERMOD="${FROGGY_USERMOD:-usermod}"
+CHOWN="${FROGGY_CHOWN:-chown}"
+DPKG="${FROGGY_DPKG:-dpkg}"
+STATE="$R/var/lib/froggy-setup"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+umask 022
+
+# ------------------------------------------------------------------ logging and the step record
+log() { echo "$(date '+%F %T') fixup: $*"; }
+NAMES=(); RESULTS=(); DETAILS=(); FAILED_STEP=""; FAILED_DETAIL=""
+json_esc() { local s="$1"; s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/ }"; s="${s//$'\t'/ }"; s="${s//$'\r'/ }"; printf '%s' "$s"; }
+step() {   # step <name> ok|failed|skipped <detail>
+  NAMES+=("$1"); RESULTS+=("$2"); DETAILS+=("$3")
+  log "STEP $1: $2 - $3"
+  if [[ "$2" == failed && -z "$FAILED_STEP" ]]; then FAILED_STEP="$1"; FAILED_DETAIL="$3"; fi
+  write_status running
+}
+write_status() {   # write_status running|done|failed
+  local i out="" res="$1"
+  for i in "${!NAMES[@]}"; do
+    out="$out${out:+,}
+    {\"name\": \"$(json_esc "${NAMES[$i]}")\", \"result\": \"${RESULTS[$i]}\", \"detail\": \"$(json_esc "${DETAILS[$i]}")\"}"
+  done
+  {
+    printf '{"role": "%s", "setup_id": "%s", "result": "%s", "failed_step": "%s", "failed_detail": "%s",\n' \
+      "$(json_esc "${ROLE:-unknown}")" "$(json_esc "${SETUP_ID:-}")" "$res" "$(json_esc "$FAILED_STEP")" "$(json_esc "$FAILED_DETAIL")"
+    printf ' "time": "%s", "uptime_s": %s, "steps": [%s\n ]}\n' "$(date '+%F %T %Z')" "$(cut -d. -f1 "$R/proc/uptime" 2>/dev/null || echo 0)" "$out"
+  } > "$S/fixup.json.new" 2>/dev/null && mv -f "$S/fixup.json.new" "$S/fixup.json"
+  mkdir -p "$STATE/public" 2>/dev/null && cp -f "$S/fixup.json" "$STATE/fixup.json" 2>/dev/null
+  return 0
+}
+finish() {
+  local res=done txt
+  rm -f "$S/wifi.psk" "$S/zero_key"   # whatever happened, no secret stays on the boot partition
+  [[ -n "$FAILED_STEP" ]] && res=failed
+  write_status "$res"
+  if [[ "$res" == done ]]; then
+    txt="Froggy card setup ($ROLE Pi): DONE at $(date '+%F %T'). The Pi now joins or makes the Wi-Fi \"froggy\" by itself."
+  else
+    txt="Froggy card setup ($ROLE Pi): NOT DONE. First failed step: $FAILED_STEP ($FAILED_DETAIL). See log.txt."
+  fi
+  printf '%s\n' "$txt" > "$S/status.txt"
+  cp -f "$S/status.txt" "$STATE/status.txt" 2>/dev/null
+  publish
+  log "== fix-up $res${FAILED_STEP:+ (first failed step: $FAILED_STEP)}"
+  sync 2>/dev/null
+  exit 0
+}
+publish() {   # what the status page (port 7899) shows: the step record and the log, never a secret
+  mkdir -p "$STATE/public" 2>/dev/null || return 0
+  cp -f "$S/fixup.json" "$STATE/public/fixup.json" 2>/dev/null
+  cp -f "$S/status.txt" "$STATE/public/status.txt" 2>/dev/null
+  if [[ -f "$S/log.txt" ]]; then
+    local body; body="$(tail -n 400 "$S/log.txt")"
+    [[ -n "${PSK:-}" ]] && body="${body//"$PSK"/[hidden]}"
+    printf '%s\n' "$body" > "$STATE/public/fixup-log.txt"
+  fi
+  chmod -R a+rX "$STATE/public" 2>/dev/null
+  return 0
+}
+
+# ------------------------------------------------------------------ small helpers
+SYSD="$R/etc/systemd/system"
+sysctl_() { "$SYSTEMCTL" "$@" >/dev/null 2>&1; }
+enable_unit() {   # enable <unit>: systemctl enable, else the wants link by hand (works with no running systemd)
+  local u="$1" want="${2:-multi-user.target}"
+  if [[ -z "$R" ]] && sysctl_ enable "$u"; then return 0; fi
+  if [[ -n "$R" ]]; then sysctl_ --root="$R" enable "$u" && [[ -e "$SYSD/$want.wants/$u" ]] && return 0; fi
+  local src="$SYSD/$u"; [[ -f "$src" ]] || src="/lib/systemd/system/$u"
+  mkdir -p "$SYSD/$want.wants" && ln -sf "$src" "$SYSD/$want.wants/$u"
+}
+disable_unit() {  # disable <unit>: systemctl disable plus every wants link removed by hand
+  local u="$1" d
+  if [[ -z "$R" ]]; then sysctl_ disable "$u"; else sysctl_ --root="$R" disable "$u"; fi
+  for d in "$SYSD"/*.wants; do [[ -L "$d/$u" ]] && rm -f "$d/$u"; done
+  return 0
+}
+put_file() {      # put_file <src> <dst> <mode>
+  mkdir -p "$(dirname "$2")" && cp -f "$1" "$2.froggy-new" && chmod "$3" "$2.froggy-new" && mv -f "$2.froggy-new" "$2"
+}
+write_secret() {  # write_secret <dst> <mode> < content   (root only, never echoed)
+  local old; old="$(umask)"; umask 077
+  mkdir -p "$(dirname "$1")" && cat > "$1.froggy-new" && chmod "$2" "$1.froggy-new" && mv -f "$1.froggy-new" "$1"
+  local rc=$?; umask "$old"; return $rc
+}
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" 2>/dev/null | awk '{print $1}'; return; fi
+  python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1" 2>/dev/null; }
+
+# ------------------------------------------------------------------ 0. who and where
+mkdir -p "$STATE" "$STATE/public" "$STATE/backup" 2>/dev/null
+chmod 755 "$STATE" 2>/dev/null
+log "== froggy fix-up start: user id $(id -u), $(tr -d '\0' < "$R/proc/device-tree/model" 2>/dev/null || echo 'model unknown'), host $(cat "$R/etc/hostname" 2>/dev/null)"
+ROLE=""; SETUP_ID=""
+if [[ ! -f "$S/setup.conf" ]]; then
+  step config failed "setup.conf missing from the card"; finish
+fi
+# setup.conf: KEY=VALUE lines only, values without spaces except KNOWN_MACS; read without running it
+while IFS='=' read -r k v; do
+  [[ "$k" =~ ^[A-Z0-9_]+$ ]] || continue
+  v="${v%$'\r'}"; v="${v#\"}"; v="${v%\"}"
+  case "$k" in
+    ROLE|SETUP_ID|SSID|CHANNEL|COUNTRY|MOTOR_IP|CAMERA_IP|T0_S|SLOT_S|CYCLES|KNOWN_MACS|APP_VERSION|USER_HINT) printf -v "$k" '%s' "$v" ;;
+  esac
+done < "$S/setup.conf"
+SSID="${SSID:-froggy}"; CHANNEL="${CHANNEL:-6}"; COUNTRY="${COUNTRY:-US}"
+MOTOR_IP="${MOTOR_IP:-10.42.0.1}"; CAMERA_IP="${CAMERA_IP:-10.42.0.2}"
+write_status running
+[[ "$(id -u)" == 0 || -n "$R" ]] && step identity ok "running as root (id $(id -u)) on a ${ROLE:-?} card" \
+  || step identity failed "not running as root (id $(id -u))"
+if [[ "$ROLE" != motor && "$ROLE" != camera ]]; then step config failed "ROLE is '$ROLE', expected motor or camera"; finish; fi
+if [[ ! "$SSID" =~ ^[A-Za-z0-9_-]{1,32}$ || ! "$COUNTRY" =~ ^[A-Z]{2}$ || ! "$CHANNEL" =~ ^[0-9]{1,2}$ ]]; then
+  step config failed "bad SSID, COUNTRY or CHANNEL in setup.conf"; finish
+fi
+PSK=""
+[[ -f "$S/wifi.psk" ]] && IFS= read -r PSK < "$S/wifi.psk"
+PSK="${PSK%$'\r'}"
+if [[ -z "$PSK" && -f "$STATE/link.conf" ]]; then
+  PSK="$(sed -n 's/^PSK=//p' "$STATE/link.conf" | head -1)"    # a rerun after the card copy was already removed
+fi
+if [[ ! "$PSK" =~ ^[A-Za-z0-9]{8,63}$ ]]; then step config failed "no usable Wi-Fi password in wifi.psk"; finish; fi
+PUBKEY=""
+[[ -f "$S/authorized_key.pub" ]] && IFS= read -r PUBKEY < "$S/authorized_key.pub"
+PUBKEY="${PUBKEY%$'\r'}"
+if [[ ! "$PUBKEY" =~ ^ssh-ed25519\ [A-Za-z0-9+/=]{60,}( .*)?$ ]]; then step config failed "no usable public key in authorized_key.pub"; finish; fi
+step config ok "role $ROLE, Wi-Fi $SSID on channel $CHANNEL, country $COUNTRY, setup $SETUP_ID"
+
+# the login that runs the services: the User= of the existing service, else swyr, else the first normal user
+humans() { awk -F: '$3>=1000 && $3<60000 && $7 !~ /(nologin|false)$/ {print $1":"$3":"$4":"$6}' "$R/etc/passwd" 2>/dev/null; }
+U=""
+for unit in froggy-motor.service froggy-cam.service; do
+  [[ -z "$U" && -f "$SYSD/$unit" ]] && U="$(sed -n 's/^User=//p' "$SYSD/$unit" | head -1)"
+done
+[[ "$U" == @USER@ ]] && U=""
+if [[ -n "$U" ]] && ! humans | grep -q "^$U:"; then U=""; fi
+[[ -z "$U" ]] && humans | grep -q '^swyr:' && U=swyr
+[[ -z "$U" ]] && U="$(humans | head -1 | cut -d: -f1)"
+UHOME="$(humans | awk -F: -v u="$U" '$1==u {print $4}')"
+UGID="$(humans | awk -F: -v u="$U" '$1==u {print $3}')"
+if [[ -z "$U" || -z "$UHOME" ]]; then step user failed "no normal login account on this card"; finish; fi
+step user ok "services run as $U (home $UHOME)"
+
+# ------------------------------------------------------------------ 1. every saved Wi-Fi profile goes (campus logins too)
+NMDIR="$R/etc/NetworkManager/system-connections"
+gone=()
+for f in "$NMDIR"/*; do
+  [[ -f "$f" ]] || continue
+  if grep -qiE '^type=(wifi|802-11-wireless)' "$f"; then
+    rm -f "$f" && gone+=("$(basename "$f")")
+  fi
+done
+for f in "$R"/etc/netplan/*.yaml; do   # cloud-init netplan files with Wi-Fi blocks carry passwords
+  [[ -f "$f" ]] || continue
+  if grep -qE '^[[:space:]]*(wifis|access-points):' "$f"; then rm -f "$f" && gone+=("netplan $(basename "$f")"); fi
+done
+WPAC="$R/etc/wpa_supplicant/wpa_supplicant.conf"
+if [[ -f "$WPAC" ]] && grep -q 'network=' "$WPAC"; then
+  printf 'ctrl_interface=DIR=/var/run/wpa_supplicant GROUP=netdev\nupdate_config=1\ncountry=%s\n' "$COUNTRY" > "$WPAC" && gone+=("wpa_supplicant.conf networks")
+fi
+if [[ -d "$R/etc/cloud" ]]; then   # cloud-init: never bring the old Wi-Fi back from the card's network-config
+  mkdir -p "$R/etc/cloud/cloud.cfg.d" && printf 'network:\n  config: disabled\n' > "$R/etc/cloud/cloud.cfg.d/99-froggy-setup.cfg"
+fi
+left=0
+for f in "$NMDIR"/*; do [[ -f "$f" ]] && grep -qiE '^type=(wifi|802-11-wireless)' "$f" && left=$((left + 1)); done
+if (( left == 0 )); then step wifi-profiles-removed ok "removed ${#gone[@]}: ${gone[*]:-none were saved}"
+else step wifi-profiles-removed failed "$left Wi-Fi profile(s) could not be removed"; fi
+
+# ------------------------------------------------------------------ 2. Tailscale off, its state deleted
+ts=()
+disable_unit tailscaled.service; sysctl_ ${R:+--root="$R"} mask tailscaled.service && ts+=("tailscaled masked")
+[[ -n "$R" ]] && { mkdir -p "$SYSD" && ln -sf /dev/null "$SYSD/tailscaled.service"; }
+if [[ -d "$R/var/lib/tailscale" ]]; then
+  find "$R/var/lib/tailscale" -mindepth 1 -delete 2>/dev/null
+  ts+=("state deleted")
+fi
+for u in froggy-tailscale.service froggy-tailscale.timer; do
+  if [[ -e "$SYSD/$u" ]]; then disable_unit "$u"; rm -f "$SYSD/$u"; ts+=("$u removed"); fi
+done
+[[ -d "$SYSD/froggy-tailscale.service.d" ]] && find "$SYSD/froggy-tailscale.service.d" -mindepth 1 -delete 2>/dev/null && rmdir "$SYSD/froggy-tailscale.service.d" 2>/dev/null
+rm -f "$R/usr/local/bin/froggy-tailscale" "$BOOT/froggy-tailscale-url.txt" "$BOOT/froggy-tailscale-authkey"
+if [[ -n "$(find "$R/var/lib/tailscale" -mindepth 1 2>/dev/null | head -1)" ]]; then
+  step tailscale-removed failed "Tailscale state could not be deleted"
+else
+  step tailscale-removed ok "${ts[*]:-Tailscale was not installed}"
+fi
+
+# ------------------------------------------------------------------ 3. old phone-home reports to the owner's computer
+ph=()
+for u in froggy-phonehome.timer froggy-phonehome.service; do
+  if [[ -e "$SYSD/$u" ]]; then disable_unit "$u"; rm -f "$SYSD/$u"; ph+=("$u"); fi
+done
+rm -f "$R/usr/local/bin/froggy-phonehome" "$BOOT/froggy-mac.txt"
+step phonehome-removed ok "${ph[*]:-nothing to remove}"
+
+# ------------------------------------------------------------------ 3b. cloud-init: its job is done; its stored copies held passwords and keys
+ci=()
+if [[ -d "$R/etc/cloud" ]]; then
+  : > "$R/etc/cloud/cloud-init.disabled" && ci+=("cloud-init off for later boots")
+  for f in "$R"/var/lib/cloud/instances/*/user-data.txt "$R"/var/lib/cloud/instances/*/user-data.txt.i \
+           "$R"/var/lib/cloud/instances/*/network-config.json "$R"/var/lib/cloud/instances/*/obj.pkl; do
+    [[ -f "$f" ]] && rm -f "$f" && ci+=("$(basename "$f")")
+  done
+fi
+for h in "$R/root" $(humans | cut -d: -f4 | sed "s|^|$R|"); do
+  [[ -f "$h/.bash_history" ]] && : > "$h/.bash_history" && ci+=("shell history of $(basename "$h") emptied")
+done
+step old-copies-removed ok "${ci[*]:-nothing to remove}"
+
+# ------------------------------------------------------------------ 4. ssh: the app's key only, passwords locked
+keys_ok=1; kdetail=()
+ZPUB=""
+[[ -f "$S/zero_key.pub" ]] && IFS= read -r ZPUB < "$S/zero_key.pub"
+ZPUB="${ZPUB%$'\r'}"
+[[ "$ZPUB" =~ ^ssh-ed25519\ [A-Za-z0-9+/=]{60,} ]] || ZPUB=""
+while IFS=: read -r name uid gid home; do
+  [[ -n "$home" && -d "$R$home" ]] || continue
+  ak="$R$home/.ssh/authorized_keys"
+  keep=""
+  if [[ "$ROLE" == camera && -f "$ak" ]]; then
+    # the motor Pi's restricted key (forced command froggy-zero-remote: ping, poweroff, settime): the Shut down button
+    keep="$(grep -F 'command="/usr/local/bin/froggy-zero-remote"' "$ak")"
+  fi
+  if [[ "$ROLE" == camera && -n "$ZPUB" ]]; then   # the motor Pi's new Shut down key from the same card setup
+    zl="restrict,command=\"/usr/local/bin/froggy-zero-remote\" $(echo "$ZPUB" | awk '{print $1" "$2}') froggy-motor-pi"
+    case "$keep" in *"$(echo "$ZPUB" | awk '{print $2}')"*) ;; *) keep="${keep:+$keep
+}$zl" ;; esac
+  fi
+  mkdir -p "$R$home/.ssh" || { keys_ok=0; continue; }
+  { printf '%s froggy-app\n' "$(echo "$PUBKEY" | awk '{print $1" "$2}')"; if [[ -n "$keep" ]]; then printf '%s\n' "$keep"; fi; } > "$ak.froggy-new" \
+    && chmod 600 "$ak.froggy-new" && mv -f "$ak.froggy-new" "$ak" || { keys_ok=0; continue; }
+  chmod 700 "$R$home/.ssh"
+  "$CHOWN" -R "$uid:$gid" "$R$home/.ssh" 2>/dev/null || "$CHOWN" -R "$name:" "$R$home/.ssh" 2>/dev/null
+  kdetail+=("$name${keep:+ (+ motor Pi Shut down key)}")
+done < <(humans)
+rm -f "$R/root/.ssh/authorized_keys"
+if (( keys_ok )); then step ssh-keys ok "only the app's key may log in: ${kdetail[*]}"; else step ssh-keys failed "could not write authorized_keys for every login"; fi
+locked=(); lock_ok=1
+while IFS=: read -r name uid gid home; do
+  if "$USERMOD" ${R:+-R "$R"} -L "$name" >/dev/null 2>&1; then locked+=("$name"); else lock_ok=0; fi
+done < <(humans)
+if (( lock_ok )); then step passwords-locked ok "password login locked for: ${locked[*]:-nobody}"; else step passwords-locked failed "usermod -L failed for a login"; fi
+rm -f "$BOOT/userconf.txt" "$BOOT/userconf"
+mkdir -p "$R/etc/ssh/sshd_config.d" && printf '# froggy card setup: keys only (the app keeps the key)\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\n' > "$R/etc/ssh/sshd_config.d/10-froggy.conf"
+enable_unit ssh.service
+step ssh-hardening ok "password login off in sshd, ssh enabled"
+
+# ------------------------------------------------------------------ 5. Wi-Fi country (a card without one keeps the radio blocked)
+regdom_ok=1
+line=""; IFS= read -r line < "$BOOT/cmdline.txt"; line="${line%$'\r'}"
+case " $line " in
+  *" cfg80211.ieee80211_regdom="*) ;;
+  *) printf '%s cfg80211.ieee80211_regdom=%s\n' "$line" "$COUNTRY" > "$BOOT/cmdline.txt.froggy-new" && mv -f "$BOOT/cmdline.txt.froggy-new" "$BOOT/cmdline.txt" || regdom_ok=0 ;;
+esac
+mkdir -p "$R/var/lib/systemd/rfkill"
+for f in "$R"/var/lib/systemd/rfkill/*:wlan; do [[ -e "$f" ]] && echo 0 > "$f"; done
+mkdir -p "$R/var/lib/NetworkManager"
+NMS="$R/var/lib/NetworkManager/NetworkManager.state"
+if [[ -f "$NMS" ]] && grep -q '^WirelessEnabled=' "$NMS"; then
+  awk '{ if ($0 ~ /^WirelessEnabled=/) print "WirelessEnabled=true"; else print }' "$NMS" > "$NMS.froggy-new" && mv -f "$NMS.froggy-new" "$NMS"
+else
+  printf '[main]\nNetworkingEnabled=true\nWirelessEnabled=true\nWWANEnabled=true\n' > "$NMS"
+fi
+mkdir -p "$R/etc/NetworkManager/conf.d"
+printf '# froggy card setup: Wi-Fi power save off (the Pi Wi-Fi chips drop and stall with it on)\n[connection]\nwifi.powersave=2\n' > "$R/etc/NetworkManager/conf.d/froggy-wifi.conf"
+(( regdom_ok )) && step wifi-country ok "country $COUNTRY (cmdline.txt regdom, radio unblocked, power save off)" || step wifi-country failed "could not add the regdom to cmdline.txt"
+
+# ------------------------------------------------------------------ 6. the Pi's own part
+nm_keyfile() {   # nm_keyfile <file> : content on stdin, root 600 (NetworkManager ignores keyfiles readable by others)
+  write_secret "$1" 600
+}
+
+if [[ "$ROLE" == motor ]]; then
+  APP="$UHOME/froggy-motor"
+  # 6a. the motor software from the repo; the old folder stays beside it, trials and videos move over
+  sw_ok=0; sw_detail=""
+  want="$(cat "$S/software.sha256" 2>/dev/null | awk '{print $1}')"
+  have="$(sha256_of "$S/software.tar")"
+  if [[ ! -f "$S/software.tar" ]]; then sw_detail="software.tar missing from the card"
+  elif [[ -z "$want" || "$want" != "$have" ]]; then sw_detail="software.tar checksum wrong (card copy damaged)"
+  else
+    NEW="$R$APP.froggy-new"
+    [[ -e "$NEW" ]] && mv "$NEW" "$R$APP.froggy-unused-$STAMP"      # left by an interrupted run
+    mkdir -p "$NEW"
+    if tar --no-same-owner -xf "$S/software.tar" -C "$NEW" 2>/dev/null && [[ -f "$NEW/froggy_motor.py" ]]; then
+      BK=""
+      if [[ -d "$R$APP" ]]; then
+        BK="$R$APP.bak-$STAMP"
+        mv "$R$APP" "$BK" || BK="FAILED"
+      fi
+      if [[ "$BK" != FAILED ]] && mv "$NEW" "$R$APP"; then
+        if [[ -n "$BK" && -d "$BK/trials" ]]; then mv "$BK/trials" "$R$APP/trials"; fi
+        mkdir -p "$R$APP/trials/video" "$R$APP/logs"
+        ( umask 077; printf '%s\n' "$PSK" > "$R$APP/.hotspot-psk" )
+        printf '# written by the card setup %s: the camera Pi has the fixed address %s on the "froggy" Wi-Fi\n# (no campus or VPN addresses: those went stale). No control PIN.\ndrum_camera = ["tcp://%s:8554"]\n' \
+          "$SETUP_ID" "$CAMERA_IP" "$CAMERA_IP" > "$R$APP/motor.local.toml"
+        "$CHOWN" -R "$U:$UGID" "$R$APP" 2>/dev/null || "$CHOWN" -R "$U:" "$R$APP" 2>/dev/null
+        sw_ok=1; sw_detail="$APP from the repo (sha256 ${have:0:12})${BK:+, old folder kept as $(basename "$BK")}"
+      else
+        [[ "$BK" != FAILED && -n "$BK" && ! -e "$R$APP" ]] && mv "$BK" "$R$APP"     # put the old one back
+        sw_detail="could not swap $APP (the old folder is left as it was)"
+      fi
+    else
+      sw_detail="software.tar would not unpack"
+    fi
+    [[ -d "$NEW" ]] && mv "$NEW" "$R$APP.froggy-failed-$STAMP"     # kept for a look, never deleted here
+  fi
+  (( sw_ok )) && step software ok "$sw_detail" || step software failed "$sw_detail"
+
+  # 6b. the services, filled in for this login and folder (as pi/install.sh does), never started here
+  un_ok=1
+  if [[ -f "$R$APP/pi/froggy-motor.service" ]]; then
+    for n in froggy-motor.service froggy-cam-hub.service; do
+      sed -e "s|@USER@|$U|g" -e "s|@APP@|$APP|g" "$R$APP/pi/$n" > "$SYSD/$n.froggy-new" && mv -f "$SYSD/$n.froggy-new" "$SYSD/$n" || un_ok=0
+    done
+    put_file "$R$APP/pi/froggy-restart-if-idle" "$R/usr/local/sbin/froggy-restart-if-idle" 755 || un_ok=0
+    put_file "$R$APP/pi/froggy-net" "$R/usr/local/sbin/froggy-net" 755 || un_ok=0
+    put_file "$R$APP/pi/froggy-dnsmasq.conf" "$R/etc/NetworkManager/dnsmasq-shared.d/froggy.conf" 644 || un_ok=0
+    for u in froggy-motor.service froggy-cam-hub.service pigpiod.service; do enable_unit "$u" || un_ok=0; done
+    # no PIN anywhere: a drop-in that set FROGGY_CONTROL_PIN goes (the page then asks for none)
+    for f in "$SYSD"/froggy-motor.service.d/*.conf; do
+      [[ -f "$f" ]] && grep -q 'FROGGY_CONTROL_PIN' "$f" && rm -f "$f"
+    done
+    disable_unit froggy-net-fallback.service       # froggy-link makes the Wi-Fi now
+    printf '# froggy-net boot mode (shown on the page). The card setup made froggy-link start the Wi-Fi.\nFROGGY_NET_MODE=hotspot\nFROGGY_NET_WAIT_S=45\n' > "$R/etc/default/froggy-net"
+  else
+    un_ok=0
+  fi
+  # the Shut down key for the camera Pi (its forced command allows only three harmless words there); the camera
+  # card gets its public half
+  if [[ -f "$S/zero_key" ]]; then
+    ZK="$R$UHOME/.ssh/froggy_zero_ed25519"
+    mkdir -p "$R$UHOME/.ssh"
+    [[ -f "$ZK" ]] && ! cmp -s "$S/zero_key" "$ZK" && mv -f "$ZK" "$ZK.bak-$STAMP" && { [[ -f "$ZK.pub" ]] && mv -f "$ZK.pub" "$ZK.pub.bak-$STAMP"; }
+    write_secret "$ZK" 600 < "$S/zero_key" && cp -f "$S/zero_key.pub" "$ZK.pub" 2>/dev/null
+    "$CHOWN" -R "$U:$UGID" "$R$UHOME/.ssh" 2>/dev/null || "$CHOWN" -R "$U:" "$R$UHOME/.ssh" 2>/dev/null
+    rm -f "$S/zero_key"
+    [[ -f "$ZK" ]] || un_ok=0
+  fi
+  (( un_ok )) && step units ok "froggy-motor, froggy-cam-hub and pigpiod enabled for $U; froggy-net-fallback replaced by froggy-link" \
+    || step units failed "could not install the motor services"
+
+  # 6c. pigpio (normally already there; the vendored .debs need no internet)
+  if "$DPKG" ${R:+--root="$R"} -s pigpiod >/dev/null 2>&1; then
+    step pigpio ok "pigpiod is installed"
+  elif ls "$R$APP"/debs/*.deb >/dev/null 2>&1 && "$DPKG" ${R:+--root="$R"} -i "$R$APP"/debs/*.deb >/dev/null 2>&1; then
+    step pigpio ok "pigpiod installed from the vendored packages"
+  else
+    step pigpio failed "pigpiod is not installed and the vendored packages would not install"
+  fi
+
+  # 6d. network profiles: the hotspot (way 1), the Ethernet door
+  nm_keyfile "$NMDIR/froggy-hotspot.nmconnection" <<EOF
+[connection]
+id=froggy-hotspot
+type=wifi
+interface-name=wlan0
+autoconnect=false
+
+[wifi]
+mode=ap
+ssid=$SSID
+band=bg
+channel=$CHANNEL
+ap-isolation=0
+powersave=2
+
+[wifi-security]
+key-mgmt=wpa-psk
+proto=rsn;
+pairwise=ccmp;
+group=ccmp;
+pmf=1
+psk=$PSK
+
+[ipv4]
+method=shared
+address1=$MOTOR_IP/24
+
+[ipv6]
+method=disabled
+EOF
+  r1=$?
+  nm_keyfile "$NMDIR/froggy-eth.nmconnection" <<EOF
+[connection]
+id=froggy-eth
+type=ethernet
+interface-name=eth0
+autoconnect=true
+autoconnect-priority=100
+
+[ipv4]
+method=link-local
+
+[ipv6]
+method=link-local
+EOF
+  r2=$?
+  (( r1 == 0 && r2 == 0 )) && step network-profiles ok "froggy-hotspot (WPA2-PSK, CCMP, PMF off, $MOTOR_IP), froggy-eth (direct cable, link-local)" \
+    || step network-profiles failed "could not write the NetworkManager profiles"
+
+  # 6e. froggy.local on every interface (the Ethernet door is found by this name)
+  AV="$R/etc/avahi/avahi-daemon.conf"
+  if [[ -f "$AV" ]]; then
+    if ! grep -qx 'host-name=froggy' "$AV"; then
+      if grep -qE '^#?host-name=' "$AV"; then
+        awk '{ if ($0 ~ /^#?host-name=/) print "host-name=froggy"; else print }' "$AV" > "$AV.froggy-new"
+      else
+        awk '{ print; if ($0 == "[server]") print "host-name=froggy" }' "$AV" > "$AV.froggy-new"
+      fi
+      mv -f "$AV.froggy-new" "$AV"
+    fi
+    enable_unit avahi-daemon.service
+    grep -qx 'host-name=froggy' "$AV" && step avahi ok "froggy.local on Wi-Fi and Ethernet" || step avahi failed "could not set host-name=froggy"
+  else
+    step avahi skipped "avahi-daemon not installed: the Ethernet door works by address only"
+  fi
+else
+  # 6a. camera Pi: the video service starts at boot as before (the Pi's own relay is kept when present)
+  cam_ok=1; cdetail=()
+  if [[ ! -f "$R/usr/local/bin/froggy-cam-relay.py" ]]; then
+    put_file "$S/froggy-cam-relay.py" "$R/usr/local/bin/froggy-cam-relay.py" 755 && cdetail+=("relay installed from the card") || cam_ok=0
+  fi
+  if [[ ! -f "$SYSD/froggy-cam.service" ]]; then
+    sed -e "s|@USER@|$U|g" "$S/froggy-cam.service" > "$SYSD/froggy-cam.service" && cdetail+=("unit installed for $U") || cam_ok=0
+  fi
+  if [[ ! -f "$R/etc/default/froggy-cam" ]]; then
+    printf 'CAM_W=640\nCAM_H=480\nCAM_FPS=30\nCAM_BITRATE=1800000\nCAM_INTRA=15\nCAM_PORT=8554\n' > "$R/etc/default/froggy-cam"
+  fi
+  enable_unit froggy-cam.service || cam_ok=0
+  disable_unit froggy-zero-net.service        # the old "froggy" joiner: froggy-link does this now
+  (( cam_ok )) && step camera-service ok "froggy-cam enabled at boot${cdetail:+ (${cdetail[*]})}" || step camera-service failed "could not install or enable froggy-cam"
+  if [[ ! -f "$R/usr/local/bin/froggy-zero-remote" ]]; then
+    put_file "$S/froggy-zero-remote" "$R/usr/local/bin/froggy-zero-remote" 755 \
+      && step remote-commands ok "froggy-zero-remote installed (the motor Pi's Shut down key)" \
+      || step remote-commands failed "could not install froggy-zero-remote"
+  else
+    step remote-commands ok "froggy-zero-remote kept (the motor Pi's Shut down key)"
+  fi
+  # 6b. the client profiles: way 1 and 2 use plain WPA2-PSK, way 3 the open network; fixed address, never autoconnect
+  np_ok=1
+  for prof in "froggy:wpa" "froggy-open:open"; do
+    name="${prof%%:*}"; kind="${prof#*:}"
+    {
+      printf '[connection]\nid=%s\ntype=wifi\ninterface-name=wlan0\nautoconnect=false\n\n' "$name"
+      printf '[wifi]\nmode=infrastructure\nssid=%s\npowersave=2\n\n' "$SSID"
+      if [[ "$kind" == wpa ]]; then
+        printf '[wifi-security]\nkey-mgmt=wpa-psk\nproto=rsn;\npairwise=ccmp;\ngroup=ccmp;\npmf=1\npsk=%s\n\n' "$PSK"
+      fi
+      printf '[ipv4]\nmethod=manual\naddress1=%s/24,%s\ndns=%s;\n\n[ipv6]\nmethod=disabled\n' "$CAMERA_IP" "$MOTOR_IP" "$MOTOR_IP"
+    } | nm_keyfile "$NMDIR/$name.nmconnection" || np_ok=0
+  done
+  (( np_ok )) && step network-profiles ok "froggy (WPA2-PSK, PMF off) and froggy-open, both fixed at $CAMERA_IP" \
+    || step network-profiles failed "could not write the froggy client profiles"
+fi
+
+# ------------------------------------------------------------------ 7. froggy-link (the Wi-Fi ladder) and the status page
+lk_ok=1
+put_file "$S/link.sh" "$R/usr/local/sbin/froggy-link" 755 || lk_ok=0
+{
+  printf '# froggy-link settings (card setup %s). Root only: holds the Wi-Fi password.\n' "$SETUP_ID"
+  printf 'ROLE=%s\nSSID=%s\nCHANNEL=%s\nCOUNTRY=%s\nMOTOR_IP=%s\nCAMERA_IP=%s\nT0_S=%s\nSLOT_S=%s\nCYCLES=%s\nKNOWN_MACS="%s"\nSETUP_ID=%s\n' \
+    "$ROLE" "$SSID" "$CHANNEL" "$COUNTRY" "$MOTOR_IP" "$CAMERA_IP" "${T0_S:-60}" "${SLOT_S:-240}" "${CYCLES:-2}" "${KNOWN_MACS:-}" "$SETUP_ID"
+  printf 'PSK=%s\n' "$PSK"
+} | write_secret "$STATE/link.conf" 600 || lk_ok=0
+# a new setup starts the ladder from the top: the way a previous setup remembered may not suit the new password
+[[ -f "$STATE/way" ]] && mv -f "$STATE/way" "$STATE/way.before-$STAMP"
+put_file "$S/froggy-link.service" "$SYSD/froggy-link.service" 644 || lk_ok=0
+enable_unit froggy-link.service || lk_ok=0
+(( lk_ok )) && step link-service ok "froggy-link enabled (ladder: way 1 NetworkManager hotspot, way 2 own access point, way 3 open)" \
+  || step link-service failed "could not install froggy-link"
+put_file "$S/froggy-setup-www.service" "$SYSD/froggy-setup-www.service" 644 && enable_unit froggy-setup-www.service \
+  && step status-server ok "status page on port 7899 (status.json, logs; no secrets)" || step status-server failed "could not install the status page"
+
+# ------------------------------------------------------------------ 8. nothing secret left on the boot partition
+rm -f "$S/wifi.psk" "$S/zero_key" "$BOOT/wifi.txt" "$BOOT/userconf.txt"
+for f in "$BOOT"/*.nmconnection; do [[ -f "$f" ]] && rm -f "$f"; done   # Wi-Fi keyfiles an old setup left there
+if [[ -e "$S/wifi.psk" ]]; then step secrets-off-card failed "wifi.psk is still on the boot partition"
+else step secrets-off-card ok "the Wi-Fi password is now only in root-only files on the Pi"; fi
+finish

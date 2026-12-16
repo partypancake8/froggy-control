@@ -2,7 +2,8 @@
 # froggy-restart-if-idle: restart the motor Pi's froggy services (new code, new units) ONLY while the motor is idle.
 # THE RULE: nothing ever restarts froggy-motor.service while the motor is not idle. install.sh never restarts it;
 # deploy.sh leaves .restart-needed; this script is the one place a restart happens, and it refuses unless the page's
-# own /api/status says phase "idle" with zero commanded speed and zero step rate. A stopped service counts as idle
+# own /api/status says phase "idle" with zero commanded speed and zero step rate (or phase "estop", latched after
+# the button was released, at zero speed and zero step rate with the driver disabled). A stopped service counts as idle
 # (nothing can be driving the motor) and is simply started.
 #   froggy-restart-if-idle            restart froggy-motor and froggy-cam-hub when idle, else exit 3
 #   froggy-restart-if-idle --check    only say whether a restart would be allowed now (exit 0 yes, 3 no)
@@ -23,14 +24,18 @@ try:
 except Exception as e:
     print("status unreadable: %s" % e); sys.exit(0)
 ph, rpm, hz = s.get("phase"), s.get("rpm_cmd") or 0, s.get("step_hz") or 0
-if ph == "idle" and float(rpm) == 0 and float(hz) == 0:
+still = float(rpm) == 0 and float(hz) == 0
+# a latched e-stop (button released, not yet cleared on the page) at zero speed with the driver disabled is at rest
+# too; during the e-stop ramp down the phase is also "estop", but then rpm_cmd and step_hz are not zero
+drv_off = s.get("enabled") is False or s.get("ena_wired") is False
+if still and (ph == "idle" or (ph == "estop" and drv_off)):
     print("idle")
 else:
-    print("not idle: phase=%s rpm_cmd=%s step_hz=%s" % (ph, rpm, hz))
+    print("not idle: phase=%s rpm_cmd=%s step_hz=%s enabled=%s" % (ph, rpm, hz, s.get("enabled")))
 PY
 }
 
-if systemctl is-active --quiet froggy-motor; then
+if [[ -n "${FROGGY_RESTART_FORCE_SERVICE:-}" ]] || systemctl is-active --quiet froggy-motor; then   # FORCE: tests
   v="$(idle_verdict)"
   # read twice 1 s apart: a START pressed in between must not slip through
   if [[ "$v" == idle ]]; then sleep 1; v="$(idle_verdict)"; fi

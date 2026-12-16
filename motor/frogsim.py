@@ -967,7 +967,7 @@ DISC_TOP_M = 0.20238                # s_top_disc upper face (the disc frog sits 
 WINDOW_R_M = 0.0564                 # fp_drum_top_slotted inner radius: the clear window over the camera
 
 # Which way the drum turns. Physics angle theta (FrogSim.theta) grows with positive speed; tools/frogsim_camera.py
-# gives positive speed to the page's "cw". The page's CW / CCW were set on 2026-12-02 (motor.toml dir_cw_level = 1)
+# gives positive speed to the page's "cw". The page's CW / CCW were set on 2026-12-02 (motor.defaults.toml dir_cw_level = 1)
 # to match the real drum seen from above, so "cw" = clockwise seen from above = a negative right-handed turn about
 # the CAD +z (up) axis: the drum's lab angle is psi = DRUM_SENSE * theta with DRUM_SENSE = -1. The camera is on that
 # axis, so the room seen through it is the lab scene turned by -psi about the axis. In the upright picture that is:

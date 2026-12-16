@@ -1,0 +1,66 @@
+#!/bin/bash
+# froggy-setup-run: the one-time "card setup" entry point on a Froggy Pi (motor Pi 3 B+ or camera Pi Zero W).
+# The Froggy Detector app copies this folder to the card's boot partition as froggy-setup/ and adds to cmdline.txt:
+#   systemd.run=/boot/firmware/froggy-setup/run.sh systemd.run_success_action=reboot
+#   systemd.run_failure_action=reboot systemd.unit=kernel-command-line.target
+# the mechanism Raspberry Pi Imager uses for its firstrun.sh (systemd-run-generator: the kernel command line runs
+# this script once as root in a minimal boot target, before NetworkManager starts, then the Pi reboots).
+# Order matters: the hook is taken out of cmdline.txt FIRST, so whatever happens below the next boot is a normal
+# boot. Then froggy-fixup runs with a time limit and logs every step to froggy-setup/log.txt on the boot partition
+# (readable from Windows). This script always exits 0, so systemd reboots into the normal system.
+# Tests: FROGGY_BOOT (the boot partition folder) and FROGGY_TIMEOUT (the time limit tool) replace the real ones.
+set +e
+BOOT="${FROGGY_BOOT:-}"
+if [[ -z "$BOOT" ]]; then
+  BOOT=/boot/firmware; [[ -d "$BOOT/froggy-setup" ]] || BOOT=/boot
+fi
+S="$BOOT/froggy-setup"
+LOG="$S/log.txt"
+log() { echo "$(date '+%F %T') run: $*" >> "$LOG"; }
+
+log "== card setup start (user id $(id -u), kernel $(uname -r))"
+
+# 1. the hook out of cmdline.txt (only our own words; everything else stays exactly as it was, in order)
+strip_hook() {
+  local f="$1" line tok out=""
+  [[ -f "$f" ]] || return 1
+  IFS= read -r line < "$f" || [[ -n "$line" ]] || return 1
+  line="${line%$'\r'}"
+  for tok in $line; do
+    case "$tok" in
+      systemd.run=/boot/firmware/froggy-setup/run.sh|systemd.run=/boot/froggy-setup/run.sh) continue ;;
+      systemd.run_success_action=*|systemd.run_failure_action=*|systemd.unit=kernel-command-line.target) continue ;;
+    esac
+    out="${out:+$out }$tok"
+  done
+  printf '%s\n' "$out" > "$f.froggy-new" && mv -f "$f.froggy-new" "$f"
+}
+if strip_hook "$BOOT/cmdline.txt"; then
+  log "hook removed from cmdline.txt: the next boot is a normal boot"
+else
+  log "WARNING: could not rewrite cmdline.txt"
+fi
+sync
+
+# 2. the fix-up itself, at most 25 minutes
+TO="${FROGGY_TIMEOUT:-timeout}"
+if command -v "$TO" >/dev/null 2>&1; then
+  "$TO" 1500 bash "$S/fixup.sh" >> "$LOG" 2>&1; rc=$?
+else
+  bash "$S/fixup.sh" >> "$LOG" 2>&1; rc=$?
+fi
+(( rc == 124 )) && log "ERROR: the fix-up ran out of time (25 minutes) and was stopped"
+# a fix-up that died before its end leaves "running" in its status: say so plainly for the app and the help report
+for st in "$S/fixup.json"; do
+  [[ -f "$st" ]] || continue
+  body="$(cat "$st")"
+  if [[ "$body" == *'"result": "running"'* ]]; then
+    body="${body/\"result\": \"running\"/\"result\": \"failed\"}"
+    body="${body/\"failed_step\": \"\"/\"failed_step\": \"fix-up stopped early (exit $rc)\"}"
+    printf '%s\n' "$body" > "$st"
+    printf 'Froggy card setup: NOT DONE. The fix-up stopped early (exit %s). See log.txt.\n' "$rc" > "$S/status.txt"
+  fi
+done
+log "== card setup end (fix-up exit $rc); rebooting into the normal system"
+sync
+exit 0

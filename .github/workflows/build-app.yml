@@ -54,6 +54,23 @@ jobs:
           set -o pipefail
           "$MOTOR_DIR/app/dist/${{ matrix.exe }}" --self-test | tee "selftest-${{ runner.os }}.txt"
 
+      # Card setup with the built program against fake card folders (no real card): a motor card and a camera card
+      # are prepared and checked, a drive that is not a Froggy card is refused.
+      - name: Card setup on fake card folders
+        shell: bash
+        run: |
+          set -e
+          EXE="$MOTOR_DIR/app/dist/${{ matrix.exe }}"
+          python tests/fakecard.py make fakecards/motor motor --leftovers
+          python tests/fakecard.py make fakecards/camera camera
+          "$EXE" --prepare-card fakecards/motor --role motor --data-dir fakecards/appdata
+          "$EXE" --prepare-card fakecards/camera --role camera --data-dir fakecards/appdata
+          python tests/fakecard.py check fakecards/motor motor
+          python tests/fakecard.py check fakecards/camera camera
+          mkdir -p fakecards/usb && echo photo > fakecards/usb/photo.jpg
+          if "$EXE" --prepare-card fakecards/usb --data-dir fakecards/appdata; then echo "a foreign drive was accepted"; exit 1; fi
+          test ! -e fakecards/usb/froggy-setup
+
       - name: Package (windows, the .exe itself)
         if: runner.os == 'Windows'
         shell: bash

@@ -21,6 +21,16 @@ jobs:
       - run: bash -n motor/deploy.sh bin/froggy-pi-flash bin/froggy-pi-net
       - run: zsh -n bin/froggy-motor && zsh -n bin/froggy-cam-live
       - run: cd motor/debs && sha256sum -c SHA256SUMS
+  # Card setup on Windows from source: fake card folders, the help report, the Wi-Fi profile (no real card or radio)
+  windows-card-prep:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-dev.txt -r motor/app/requirements.txt
+      - run: python -m pytest -q -rs tests/test_card_prep.py tests/test_help_report.py
   # The exact file a Windows teammate downloads: fetch the latest release assets from the public URL (no token),
   # start FroggyDetector-windows.exe the way a double-click does (normal mode, not --self-test; only the browser
   # is left closed), check that its page and API answer on 127.0.0.1:7896, that a second start hands over to the

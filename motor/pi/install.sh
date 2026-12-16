@@ -22,7 +22,7 @@
 # dnsmasq-base (hotspot DHCP), avahi-daemon + libnss-mdns (froggy.local), openssh-client.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
-APP="$(cd "$HERE/.." && pwd)"      # the code folder (froggy_motor.py, motor.toml, pi/)
+APP="$(cd "$HERE/.." && pwd)"      # the code folder (froggy_motor.py, motor.defaults.toml, pi/)
 U="$(id -un)"
 UHOME="$(getent passwd "$U" 2>/dev/null | cut -d: -f6)"; UHOME="${UHOME:-$HOME}"
 BAK=.bak-2026-12-02
@@ -242,8 +242,12 @@ for b in /usr/bin/ffmpeg /usr/bin/python3 /usr/bin/nmcli; do [[ -x "$b" ]] || pr
 systemctl is-enabled --quiet pigpiod 2>/dev/null || problem "pigpiod is not enabled at boot"
 [[ -n "$(nmcli -t -f NAME connection show 2>/dev/null | grep -x froggy-hotspot)" ]] || problem "no froggy-hotspot profile"
 if [[ -s "$KEPT" ]]; then echo "hotspot: SSID froggy, password in $KEPT, page at http://10.42.0.1/"; fi
-# the control PIN: motor.local.toml if the owner chose one, else the random one the motor program made at first start
-if [[ -s "$APP/control-pin.txt" ]]; then echo "control PIN: in $APP/control-pin.txt (also in the page's Setup panel once unlocked)"
-elif [[ ! -f "$APP/motor.local.toml" ]]; then echo "control PIN: made at the motor program's first start, then in $APP/control-pin.txt"; fi
+# no control PIN by default: the page asks for one only when control_pin is set in motor.local.toml. A systemd
+# drop-in under /etc/systemd/system/froggy-motor.service.d/ (e.g. Environment=FROGGY_CONTROL_PIN=) is never touched.
+if grep -qE '^[[:space:]]*control_pin[[:space:]]*=[[:space:]]*"[^"]+"' "$APP/motor.local.toml" 2>/dev/null; then
+  echo "control PIN: on (control_pin in $APP/motor.local.toml)"
+else
+  echo "control PIN: none (no control_pin set)"
+fi
 if [[ -n "$PROBLEMS" ]]; then echo "install: finished WITH PROBLEMS:$PROBLEMS" >&2; exit 1; fi
 echo "install: done (boot network mode: $want_mode)"

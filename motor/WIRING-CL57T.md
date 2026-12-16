@@ -137,8 +137,8 @@ S3 (p. 7, 5.3): 5V or 24V control signal level, factory 24V.
 | Switch | Set to | Why |
 |---|---|---|
 | S1 | **0** | Codes 0 to 3 are the 2.8 A peak / 2.0 A RMS group (p. 6), which is exactly the motor's 2.0 A rating (motor sheet: AMPS/PHASE 2.00). Codes 4 and up give 4 A or 5 A RMS, twice the rating or more: the motor would cook. 0 is the factory gain set the manual says to keep; try 1 (stiffer) only if the loaded drum hunts or creeps. |
-| SW1..SW4 | **OFF OFF ON ON** (3200 pulses/rev) | Matches `microstep = 16` in motor.toml, so no software change. 600 RPM is 32 kHz, 6.4 percent of the 500 kHz limit (p. 1), and each half period is 15.6 us against the 1.0 us minimum. The closed loop drive does its own fine control, so finer steps buy nothing here. |
-| SW5 | **OFF** (factory) | Direction sense only. Use `dir_cw_level` in motor.toml if cw is backwards. |
+| SW1..SW4 | **OFF OFF ON ON** (3200 pulses/rev) | Matches `microstep = 16` in motor.defaults.toml, so no software change. 600 RPM is 32 kHz, 6.4 percent of the 500 kHz limit (p. 1), and each half period is 15.6 us against the 1.0 us minimum. The closed loop drive does its own fine control, so finer steps buy nothing here. |
+| SW5 | **OFF** (factory) | Direction sense only. Use `dir_cw_level` in motor.defaults.toml if cw is backwards. |
 | SW6 | **OFF** = closed loop | The point of the new driver. ON is only for the encoder wiring check the manual describes for fault 7 (p. 11). |
 | SW7 | **OFF** = PUL/DIR | The Pi sends step and direction. |
 | SW8 | **OFF** = 1.5 ms filter | The Pi already ramps at up to 200 RPM/s in 10 ms steps (about 107 Hz per step at 1/16), so the 10 ms S-curve filter is not needed, and OFF keeps the commanded position close to what the Pi counts, which keeps the cl-test following error honest. Try ON if speed changes sound rough. |
@@ -203,7 +203,7 @@ Pi pin numbers are physical header pins, GPIO numbers are BCM. Same 40-pin heade
 | Hall index | none | there is no hall sensor on this bench and there will not be one; `index = "none"` | | no driver terminal, so no CL57T page |
 | Encoder tap (optional) | GPIO 5 (pin 29); 3.3 V (pin 17); GND (pin 25) | EA+ through 10 k into a 74LVC1G17 (or one gate of a 74LVC125) powered at 3.3 V, output to GPIO 5; EGND to Pi GND (pin 25) | EA+ (in parallel with the motor lead), EGND | p. 4 (3.2) |
 
-Logic sense: GPIO high drives current from PUL+ to PUL-, so the opto is on, the same sense as the DM320T's FET stage. `dir_cw_level` keeps its meaning; motor.toml ships for Variant A (`pul = 18`, `dir = 17`, `ena = 27`, `index = "none"`, `alm = 22`, `estop = 25`).
+Logic sense: GPIO high drives current from PUL+ to PUL-, so the opto is on, the same sense as the DM320T's FET stage. `dir_cw_level` keeps its meaning; motor.defaults.toml ships for Variant A (`pul = 18`, `dir = 17`, `ena = 27`, `index = "none"`, `alm = 22`, `estop = 25`).
 
 ### ENA on GPIO 27: polarity, sequence and boot state
 
@@ -271,6 +271,6 @@ The driver keeps the encoder to itself. To see real shaft speed on the Pi, tap E
 
 ## Pi software notes
 
-- Bench Pi since 2026-11-09: Raspberry Pi 3 B+ on Raspberry Pi OS Lite 64-bit (Debian 13 trixie), reached as `$FROGGY_PI_USER@<host>` over SSH. `froggy-motor` and `deploy.sh` try `$FROGGY_PI`, then froggy-pi.local, then `~/.config/froggy/pi-host`. No camera on this Pi: motor.toml sets `camera = false`, the UI hides the preview and starts no rpicam-vid.
+- Bench Pi since 2026-11-09: Raspberry Pi 3 B+ on Raspberry Pi OS Lite 64-bit (Debian 13 trixie), reached as `$FROGGY_PI_USER@<host>` over SSH. `froggy-motor` and `deploy.sh` try `$FROGGY_PI`, then froggy-pi.local, then `~/.config/froggy/pi-host`. No camera on this Pi: motor.defaults.toml sets `camera = false`, the UI hides the preview and starts no rpicam-vid.
 - pigpio is not installed on the new card yet. deploy.sh tries apt first; if trixie has no pigpio package it installs the vendored bookworm arm64 debs (WIRING.md lists them), which only depend on libc6 and python3. Not tried on trixie yet, so watch the first deploy's output.
 - GPIO 18 hardware PWM is the same block on the Pi 3 B+ as before.

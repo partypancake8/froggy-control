@@ -386,7 +386,7 @@ def test_demo_run_with_the_real_app_saves_the_gone_pictures(browser, tmp_path):
     and an older trial (copied in) shows the plain line."""
     page_port, cam, hub, det = (_rig_port() for _ in range(4))
     out = []
-    with open(os.path.join(MOTOR, "motor.toml")) as f:
+    with open(os.path.join(MOTOR, "motor.defaults.toml")) as f:
         for line in f:
             key = line.split("=", 1)[0].strip()
             if key == "drum_camera":

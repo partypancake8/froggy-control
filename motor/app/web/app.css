@@ -30,6 +30,11 @@ button,input{font:inherit;color:var(--fg)}
 .strip{display:flex;gap:12px;align-items:flex-start;padding:12px 16px;border-bottom:1px solid var(--line)}
 .strip p{margin:0 0 6px}.strip ol{margin:4px 0 10px;padding-left:22px}
 .strip.warn{background:var(--warnbg)}
+.strip.card{background:#0f2a3d}.strip.setup{background:#1d1d1d}.strip.setup[data-stage="failed"]{background:var(--warnbg)}
+.strip.setup[data-stage="video"]{background:#0f2e14}
+.cardrow{margin:0 0 10px}.cardrow .big{font-size:18px;font-weight:700;margin:0 0 4px}
+.cardrow .btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}
+.hint{margin:4px 0}
 .strip.slip{background:var(--alarmbg);color:var(--alarmfg)}
 .strip.slip.shadow{background:var(--warnbg)}
 .strip .big{font-size:24px;font-weight:800;letter-spacing:.02em}

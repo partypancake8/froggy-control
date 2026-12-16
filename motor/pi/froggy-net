@@ -4,7 +4,7 @@
 #   boot-fallback  at boot. Mode "hotspot": start the hotspot at once. Mode "fallback": wait up to FROGGY_NET_WAIT_S
 #                  (45) s for wlan0 to join a known network; if none, start the hotspot.
 #   test-start     hotspot for 5 minutes: the revert is scheduled FIRST (systemd timer froggy-hotspot-revert), then on
-#   revert         hotspot off; NetworkManager rejoins the known Wi-Fi by itself
+#   revert         hotspot off, then the saved client Wi-Fi profiles are tried by name (never the hotspot)
 #   status         one line: mode and network
 # Settings: /etc/default/froggy-net (written by pi/install.sh --net-mode):
 #   FROGGY_NET_MODE=fallback|hotspot   (hotspot = the appliance for a site with no known Wi-Fi, e.g. a handoff)
@@ -28,6 +28,17 @@ run() { if [[ -n "$DRY" ]]; then log "dry run: $*"; else "$@"; fi; }
 
 wifi_state() {   # "<state> <connection>" for wlan0, e.g. "connected LabWiFi"
   "$NMCLI" -t -f DEVICE,STATE,CONNECTION device status 2>/dev/null | awk -F: -v d="$DEV" '$1==d {print $2" "$3}'
+}
+
+client_profiles() {   # "<priority>:<name>" of the saved Wi-Fi client profiles that autoconnect, best first
+  local name typ ac mode prio
+  "$NMCLI" -t -f NAME,TYPE,AUTOCONNECT connection show 2>/dev/null | while IFS=: read -r name typ ac; do
+    [[ "$typ" == 802-11-wireless && "$name" != "$PROFILE" && "$ac" == yes ]] || continue
+    mode="$("$NMCLI" -g 802-11-wireless.mode connection show "$name" 2>/dev/null)"
+    [[ "$mode" == ap ]] && continue
+    prio="$("$NMCLI" -g connection.autoconnect-priority connection show "$name" 2>/dev/null)"
+    echo "${prio:-0}:$name"
+  done | sort -t: -k1,1nr
 }
 
 joined() {       # true when wlan0 is on a known network (not our own hotspot)
@@ -83,9 +94,25 @@ case "${1:-status}" in
     run "$NMCLI" connection up "$PROFILE"
     ;;
   revert)
+    # `nmcli device connect wlan0` may pick froggy-hotspot again (it is a saved Wi-Fi profile for wlan0 too), so
+    # bring up the saved client Wi-Fi profiles by name instead: highest autoconnect priority first
     log "hotspot off: back to the known Wi-Fi"
-    run "$NMCLI" connection down "$PROFILE"
-    run "$NMCLI" device connect "$DEV"
+    run "$NMCLI" connection down "$PROFILE" >/dev/null 2>&1
+    landed=""
+    while IFS=: read -r prio name; do
+      [[ -n "$name" ]] || continue
+      if run "$NMCLI" -w 45 connection up "$name" >/dev/null 2>&1; then landed="$name"; break; fi
+      log "could not join $name"
+    done < <(client_profiles)
+    if [[ -n "$landed" ]]; then
+      log "back on $landed"
+    else
+      log "no known Wi-Fi joined now; NetworkManager keeps trying the saved ones by itself (the hotspot stays off)"
+    fi
+    read -r st con <<<"$(wifi_state)"
+    if [[ "$con" == "$PROFILE" && -z "$DRY" ]]; then
+      log "the hotspot came back up: taking it down again"; "$NMCLI" connection down "$PROFILE" >/dev/null 2>&1
+    fi
     ;;
   status)
     read -r st con <<<"$(wifi_state)"

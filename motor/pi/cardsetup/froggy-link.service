@@ -1,0 +1,20 @@
+# Froggy Wi-Fi link on both Pis: joins (camera Pi) or makes (motor Pi) the Wi-Fi "froggy", trying three ways on a
+# shared timetable and remembering the one that carries video. Installed by the card setup (froggy-fixup).
+# Status: /var/lib/froggy-setup/public/status.json (port 7899) and froggy-setup/link.json on the boot partition.
+# Undo: sudo systemctl disable --now froggy-link && sudo rm /etc/systemd/system/froggy-link.service
+[Unit]
+Description=Froggy Wi-Fi link (the froggy Wi-Fi between the two Pis, three ways)
+After=NetworkManager.service
+Wants=NetworkManager.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/bin/bash /usr/local/sbin/froggy-link run
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

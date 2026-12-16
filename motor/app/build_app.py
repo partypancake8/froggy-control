@@ -22,6 +22,11 @@ def main():
     dist = os.environ.get("FROGGY_DIST_DIR") or os.path.join(HERE, "dist")
     sprite = os.path.join(MOTOR, "ui", "vendor", "tabler-icons", "sprite.svg")
     lic = os.path.join(MOTOR, "ui", "vendor", "tabler-icons", "LICENSE")
+    # the motor software and the card setup scripts the app writes to a motor card (froggy_card.software_list)
+    sys.path.insert(0, HERE)
+    import froggy_card
+    rig = froggy_card.stage_rig(os.path.join(work, "rig"), MOTOR)
+    print("staged %d motor software files in %s" % (len(froggy_card.software_list(MOTOR)), rig), flush=True)
     cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--console",
            "--name", "FroggyDetector", "--distpath", dist, "--workpath", work, "--specpath", work,
            "--paths", MOTOR,
@@ -29,10 +34,13 @@ def main():
            "--add-data", sprite + SEP + os.path.join("web", "vendor"),
            "--add-data", lic + SEP + os.path.join("web", "vendor"),
            "--add-data", os.path.join(HERE, "selftest") + SEP + "selftest",
+           "--add-data", rig + SEP + "rig",
            # the drum's own parts in the picture (froggy_slip drum_mask "auto"), next to froggy_slip in the bundle
            "--add-data", os.path.join(MOTOR, "testdata", "frog-assets", "camera", "drum_mask.npy") + SEP +
            os.path.join("testdata", "frog-assets", "camera"),
            "--hidden-import", "froggy_slip", "--hidden-import", "froggy_presence", "--hidden-import", "froggy_snaps",
+           "--hidden-import", "froggy_card", "--hidden-import", "froggy_rig", "--hidden-import", "froggy_help",
+           "--hidden-import", "froggy_sshkey",
            # not used by the detector: keeps the file small
            "--exclude-module", "tkinter", "--exclude-module", "matplotlib", "--exclude-module", "PIL",
            "--exclude-module", "playwright", "--exclude-module", "pytest",

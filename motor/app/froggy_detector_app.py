@@ -17,6 +17,15 @@ the next heartbeat confirms it); this program's own page only shows what it sees
     FroggyDetector --address 10.42.0.1   start with this machine address
     FroggyDetector --no-browser          do not open the browser (the page is still served)
     FroggyDetector --address 127.0.0.1:7897 --no-search   only that address (froggy-sim's simulated machine)
+    FroggyDetector --prepare-card E:\\ [--role motor|camera] [--yes]   card setup on that drive, no page (tests, CI)
+    FroggyDetector --undo-card E:\\        undo a card setup the Pi has not run yet
+    FroggyDetector --help-report           print the help report (no secrets) and exit
+    FroggyDetector --presence-preset demo-2026-12-09   Demo detector settings preset (default: lab)
+
+Card setup (froggy_card.py): with a Froggy Pi's micro SD card in the laptop, the page shows which Pi it belongs to and
+gets it ready in seconds (a fresh Froggy card is prepared by itself; a card done before offers Undo and Redo). After
+the cards are back and the machine is on, the app joins the "froggy" Wi-Fi by itself (Windows), shows the setup
+progress and "camera warming up" until video arrives, and "Copy help report" gives a chatbot-ready report.
 """
 from __future__ import annotations
 
@@ -40,12 +49,15 @@ BUNDLE = getattr(sys, "_MEIPASS", HERE)
 sys.path.insert(0, os.path.dirname(HERE))          # froggy_slip.py next to the motor code (source checkout)
 import froggy_slip as fs  # noqa: E402
 import froggy_presence as fp  # noqa: E402
+import froggy_card as fcard  # noqa: E402
+import froggy_rig as frig  # noqa: E402
+import froggy_help as fhelp  # noqa: E402
 try:
     import froggy_snaps as fsn  # noqa: E402  (frog gone pictures for the Results view; optional)
 except ImportError:
     fsn = None
 
-APP_VERSION = "1.3.0"   # this app (1.3.0: the Presence detector next to Slip); the detectors are fs.VERSION, fp.VERSION
+APP_VERSION = "1.4.0"   # this app (1.4.0: card setup, Wi-Fi join, help report); the detectors are fs.VERSION, fp.VERSION
 MODE_WORDS = {"off": "Off", "active": "Auto", "shadow": "Manual"}     # what a person reads; the wire keeps the values
 APP = "froggy-detector %s" % APP_VERSION
 DEFAULT_PORT = 7896
@@ -53,6 +65,8 @@ CANDIDATES = ["http://10.42.0.1", "http://froggy.local", "http://10.42.0.1:7895"
 MODES = ("off", "shadow", "active")
 KINDS = ("slip", "presence")     # slip: the frog slip detector (froggy_slip); presence: any object (froggy_presence)
 _no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # a laptop proxy must not eat local traffic
+LOG_RING = []                      # the last messages, for the help report
+os.environ.setdefault("FROGGY_APP_VERSION", APP_VERSION)
 
 
 def web_dir():
@@ -86,7 +100,8 @@ class Settings:
 
     def __init__(self, path=None):
         self.path = path
-        self.d = {"address": None, "mode": "shadow", "box": None, "detector": {}, "kind": "slip", "presence": {}}
+        self.d = {"address": None, "mode": "shadow", "box": None, "detector": {}, "kind": "slip", "presence": {},
+                  "presence_preset": fp.DEFAULT_PRESET}
         if path:
             try:
                 with open(path) as f:
@@ -99,6 +114,8 @@ class Settings:
             self.d["mode"] = "shadow"
         if self.d.get("kind") not in KINDS:
             self.d["kind"] = "slip"
+        if self.d.get("presence_preset") not in fp.PRESETS:
+            self.d["presence_preset"] = fp.DEFAULT_PRESET
         try:
             fp.merge_params(self.d.get("presence") or {})
         except (KeyError, ValueError, TypeError):
@@ -165,7 +182,7 @@ class Core:
         self.box = settings.d["box"]
         self.params = fs.merge_params(settings.d.get("detector") or {})
         self.kind = settings.d.get("kind", "slip")
-        self.pparams = fp.merge_params(settings.d.get("presence") or {})
+        self.pparams = fp.merge_params(settings.d.get("presence") or {}, preset=settings.d.get("presence_preset"))
         self.pres = None                   # the Presence detector: runs all the time in presence (not only in trials)
         self.trial_kind = None
         self.typed = None
@@ -195,10 +212,23 @@ class Core:
         self.decoder_dropped = 0
         self.remote_seq = None             # the last mode request from the machine's page this app carried out
         self.search = True                 # False (--no-search): only ever the typed address (froggy-sim, tests)
+        # card setup and the machine's setup progress
+        self.data_dir = os.path.dirname(settings.path) if settings.path else fcard.app_data_dir()
+        self.cards = {}                    # drive -> {"info", "summary", "message", "busy"}
+        self.card_auto_done = set()        # drives prepared by themselves this run (never twice in a row)
+        self.rig = {"motor": None, "camera": None, "progress": {"stage": "unknown", "line": ""},
+                    "joined": None, "last_join": 0.0}
+        self.watch_cards = False           # main() turns these on: tests and the self-test never look at the
+        self.watch_rig = False             # laptop's drives or touch its Wi-Fi
 
     # ----- lifecycle -----
     def start(self):
-        for fn in (self._find_and_follow, self._video_loop, self._heartbeat_loop):
+        fns = [self._find_and_follow, self._video_loop, self._heartbeat_loop]
+        if self.watch_cards:
+            fns += [self._card_loop]
+        if self.watch_rig and self.search:
+            fns += [self._rig_loop]
+        for fn in fns:
             threading.Thread(target=fn, daemon=True).start()
 
     def stop(self):
@@ -280,7 +310,13 @@ class Core:
         if not self.search and self.typed:
             return [self.typed]
         c = []
-        for a in [self.typed, self.s.d.get("address")] + CANDIDATES:
+        extra = []
+        try:
+            if self.watch_rig:
+                extra = frig.mdns_candidates()     # the motor Pi's Ethernet door (froggy.local answered by mDNS)
+        except Exception:
+            pass
+        for a in [self.typed, self.s.d.get("address")] + CANDIDATES + extra:
             if a and a not in c:
                 c.append(a)
         return c
@@ -653,6 +689,124 @@ class Core:
         self.log("mode set to %s from the machine's page" % MODE_WORDS.get(req["mode"], req["mode"]))
         return True
 
+    # ----- card setup: a Froggy card in the laptop -----
+    def _card_entry(self, path, message=""):
+        info = fcard.inspect_card(path)
+        e = {"path": path, "info": {k: info[k] for k in ("pi", "froggy", "role", "ok", "why", "state", "status",
+                                                          "marks", "arch", "hook")},
+             "summary": fcard.card_summary(info), "message": message,
+             "setup_id": (info.get("record") or {}).get("setup_id")}
+        return e
+
+    def _card_loop(self):
+        while not self.stop_ev.is_set():
+            try:
+                paths = fcard.find_cards()
+            except Exception as ex:
+                paths = []
+                self.log("could not list the drives: %s" % ex)
+            for p in paths:
+                cur = self.cards.get(p)
+                if cur and cur.get("busy"):
+                    continue
+                e = self._card_entry(p, (cur or {}).get("message", ""))
+                inf = e["info"]
+                if inf["ok"] and inf["froggy"] and inf["state"] == "fresh" and p not in self.card_auto_done:
+                    self.card_auto_done.add(p)
+                    self.cards[p] = dict(e, busy=True, message="Getting the card ready...")
+                    e = self.card_action("prepare", p)
+                else:
+                    self.cards[p] = e
+            for p in list(self.cards):
+                if p not in paths:
+                    self.cards.pop(p, None)
+                    self.card_auto_done.discard(p)
+            self.stop_ev.wait(2.0)
+
+    def card_action(self, what, path, confirm=False):
+        """prepare | undo | redo on the card at path. Returns the card's new page entry (message in plain words)."""
+        try:
+            if what == "undo":
+                fcard.undo_card(path, log=self.log)
+                msg = "Undone: the card is back as it was. You can take it out."
+            else:
+                known = []
+                try:
+                    known = frig.laptop_macs()
+                except Exception:
+                    pass
+                rec = fcard.prepare_card(path, confirm=confirm, data_dir=self.data_dir, known_macs=known, log=self.log)
+                who = "motor box" if rec["role"] == "motor" else "camera on the drum"
+                msg = "Card ready: take it out and put it back into the %s." % who
+        except fcard.CardError as ex:
+            msg = "Not changed: %s." % str(ex).rstrip(".")
+        except OSError as ex:
+            msg = "Could not write to the card (%s). Take it out, put it in again and try once more." % ex.strerror
+            self.log("card %s on %s failed: %s" % (what, path, ex))
+        e = self._card_entry(path, msg)
+        self.cards[path] = e
+        return e
+
+    # ----- the machine's own setup progress, and joining its Wi-Fi -----
+    def _rig_loop(self):
+        lost_since = time.monotonic()
+        while not self.stop_ev.is_set():
+            if self.machine is not None:
+                lost_since = time.monotonic()
+                host = urllib.parse.urlparse(self.machine).hostname or frig.MOTOR_IP
+            else:
+                host = frig.MOTOR_IP
+                secrets_there = os.path.isfile(os.path.join(self.data_dir, "rig", "wifi-password.txt"))
+                if secrets_there and time.monotonic() - lost_since > 8 and \
+                        time.monotonic() - self.rig["last_join"] > 60 and sys.platform.startswith("win"):
+                    self.rig["last_join"] = time.monotonic()
+                    try:
+                        psk = fcard.rig_secrets(self.data_dir)["psk"]
+                        self.rig["joined"] = frig.join_froggy(psk, log=self.log)
+                    except Exception as ex:
+                        self.log("could not join the froggy Wi-Fi: %s" % ex)
+            m = frig.setup_status(host)
+            c = frig.setup_status(frig.CAMERA_IP) if m is not None or self.machine else None
+            self.rig["motor"], self.rig["camera"] = m, c
+            prog = frig.describe(m, c)
+            if self.video.get("state") == "live":
+                prog = {"stage": "video", "line": "Camera video arrives."}
+            elif self.machine is not None and prog["stage"] == "waiting":
+                prog = {"stage": "warming", "line": "Camera warming up."}
+            self.rig["progress"] = prog
+            self.stop_ev.wait(5.0)
+
+    def help_report(self):
+        """The help report text (no secrets)."""
+        secrets_ = []
+        try:
+            if os.path.isfile(os.path.join(self.data_dir, "rig", "wifi-password.txt")):
+                secrets_.append(fcard.rig_secrets(self.data_dir)["psk"])
+        except Exception:
+            pass
+        hosts = {"motor": frig.MOTOR_IP, "camera": frig.CAMERA_IP}
+        if self.machine:
+            hosts["motor"] = urllib.parse.urlparse(self.machine).hostname or frig.MOTOR_IP
+        logs = {}
+        for who, h in hosts.items():
+            if self.rig.get(who) is not None:
+                for name in ("fixup-log.txt", "link-log.txt"):
+                    logs["%s Pi %s" % (who, name)] = frig.text_file(h, name)
+        logs["this app"] = "\n".join(LOG_RING[-200:])
+        cards = []
+        for e in list(self.cards.values()):
+            cards.append({"setup_id": e.get("setup_id"), "role": e["info"].get("role"), "time": "",
+                          "removed_secrets": None, "scrubbed": None, "undone": e["info"].get("state") == "undone"})
+        st = self.status or {}
+        ctx = {"app": APP, "progress": self.rig.get("progress"), "motor": self.rig.get("motor"),
+               "camera": self.rig.get("camera"), "logs": logs, "cards": cards,
+               "machine": {"state": self.machine_state, "url": self.machine, "tried": self.tried,
+                           "phase": st.get("phase"), "software": st.get("software"),
+                           "video": self.video.get("state"), "video_error": self.video.get("error")},
+               "laptop": {"wifi": [{k: i.get(k) for k in ("state", "ssid")} for i in frig.wlan_interfaces()],
+                          "joined_by_app": self.rig.get("joined")}}
+        return fhelp.build_report(ctx, secrets_)
+
     # ----- what the page shows -----
     def health(self):
         with self.lock:
@@ -709,7 +863,12 @@ class Core:
                               age_s=None if self.last_frame_mono is None else round(time.monotonic() - self.last_frame_mono, 2)),
                 "detector": h, "fired": None if det is None or det.fired is None else dict(det.fired),
                 "score": None if det is None or det.last.get("score") is None else round(det.last["score"], 3),
-                "hist": hist, "slip": slip, "uploads": self.uploads[-3:], "heartbeats_ok": self.heartbeats_ok}
+                "hist": hist, "slip": slip, "uploads": self.uploads[-3:], "heartbeats_ok": self.heartbeats_ok,
+                "presence_preset": self.s.d.get("presence_preset"),
+                "cards": [{k: e.get(k) for k in ("path", "info", "summary", "message", "busy")}
+                          for e in list(self.cards.values())],
+                "setup": {"progress": self.rig.get("progress"), "joined": self.rig.get("joined"),
+                          "motor_way": ((self.rig.get("motor") or {}).get("link") or {}).get("way_name")}}
 
 
 # ------------------------------------------------------------------------------------------------------------------
@@ -787,6 +946,8 @@ def make_page_server(core, port, host="127.0.0.1"):
                 return self._json(core.state())
             if path == "/api/ping":
                 return self._json({"app": APP, "ok": True})
+            if path == "/api/help/report":
+                return self._json({"ok": True, "report": core.help_report()})
             if path == "/live.mjpg":
                 return self._mjpeg()
             if path == "/vendor/sprite.svg" and sprite:
@@ -852,6 +1013,17 @@ def make_page_server(core, port, host="127.0.0.1"):
                     core.set_address(body.get("address"))
                 elif path == "/api/retry":
                     core.set_address(core.typed or core.s.d.get("address") or CANDIDATES[0])
+                elif path in ("/api/card/prepare", "/api/card/redo", "/api/card/undo"):
+                    drive = body.get("path")
+                    if drive not in core.cards:
+                        raise ValueError("that card is not in the laptop any more")
+                    e = core.card_action(path.rsplit("/", 1)[1], drive, confirm=bool(body.get("confirm")))
+                    return self._json({"ok": True, "card": e, "state": core.state()})
+                elif path == "/api/help/copy":
+                    text = core.help_report()
+                    ok = copy_to_clipboard(text)
+                    return self._json({"ok": ok, "chars": len(text),
+                                       "error": "" if ok else "could not reach the clipboard"})
                 elif path == "/api/quit":
                     self._json({"ok": True})
                     threading.Timer(0.3, core.stop).start()
@@ -865,6 +1037,43 @@ def make_page_server(core, port, host="127.0.0.1"):
     srv = ThreadingHTTPServer((host, port), H)
     srv.daemon_threads = True
     return srv
+
+
+def copy_to_clipboard(text):
+    """Put text on this computer's clipboard (Windows clip, macOS pbcopy). True when it worked."""
+    import subprocess
+    try:
+        if sys.platform.startswith("win"):
+            r = subprocess.run(["clip"], input=text.encode("utf-16"), timeout=10,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        elif sys.platform == "darwin":
+            r = subprocess.run(["pbcopy"], input=text.encode(), timeout=10)
+        else:
+            r = subprocess.run(["xclip", "-selection", "clipboard"], input=text.encode(), timeout=10)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def card_cli(a, log):
+    """--prepare-card / --undo-card: the card setup without the page (the Windows build check, a helper)."""
+    path = a.prepare_card or a.undo_card
+    data_dir = a.data_dir or os.path.dirname(a.settings or settings_path())
+    try:
+        if a.undo_card:
+            rec = fcard.undo_card(path, log=log)
+        else:
+            rec = fcard.prepare_card(path, role=a.role, confirm=a.yes, data_dir=data_dir,
+                                     known_macs=frig.laptop_macs(), log=log)
+    except fcard.CardError as e:
+        log("NOT CHANGED: %s" % e)
+        return 2
+    info = fcard.inspect_card(path)
+    log("card: %s" % fcard.card_summary(info))
+    log("setup %s, role %s, state %s, files written %d, old secret files removed %s" % (
+        rec["setup_id"], rec["role"], info["state"], len(rec.get("written") or []),
+        ", ".join(rec.get("removed_secrets") or []) or "none"))
+    return 0
 
 
 def already_running(port):
@@ -1073,6 +1282,17 @@ def main(argv=None):
                     help="only ever use --address, never look for the machine elsewhere (froggy-sim's simulation)")
     ap.add_argument("--log", default=None, help="also write messages to this file")
     ap.add_argument("--settings", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--prepare-card", default=None, metavar="DRIVE",
+                    help="card setup on this drive (a Froggy Pi's boot partition), then exit")
+    ap.add_argument("--undo-card", default=None, metavar="DRIVE", help="undo a card setup the Pi has not run yet")
+    ap.add_argument("--role", choices=("motor", "camera"), default=None,
+                    help="with --prepare-card: refuse unless the card is this Pi's")
+    ap.add_argument("--yes", action="store_true",
+                    help="with --prepare-card: the card came out of the Froggy machine (needed without a Froggy mark)")
+    ap.add_argument("--data-dir", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--help-report", action="store_true", help="print the help report (no secrets) and exit")
+    ap.add_argument("--presence-preset", default=None, choices=sorted(fp.PRESETS),
+                    help="Demo detector settings: lab (default) or demo-2026-12-09 (remembered)")
     a = ap.parse_args(argv)
     logf = None
     if a.log:
@@ -1080,6 +1300,8 @@ def main(argv=None):
 
     def log(m):
         line = "%s %s" % (time.strftime("%H:%M:%S"), m)
+        LOG_RING.append(line)
+        del LOG_RING[:-400]
         if sys.stdout is not None:
             try:
                 print(line, flush=True)
@@ -1094,12 +1316,27 @@ def main(argv=None):
         if logf:
             logf.close()
         return rc
+    if a.prepare_card or a.undo_card:
+        rc = card_cli(a, log)
+        if logf:
+            logf.close()
+        return rc
+    if a.help_report:
+        core = Core(Settings(a.settings or settings_path()), log)
+        core.watch_cards = False
+        core._candidates()
+        print(core.help_report())
+        return 0
     if already_running(a.port):            # double-clicked again: show the page of the one already running
         if not a.no_browser:
             webbrowser.open("http://127.0.0.1:%d/" % a.port)
         return 0
     s = Settings(a.settings or settings_path())
+    if a.presence_preset:
+        s.d["presence_preset"] = a.presence_preset
+        s.save()
     core = Core(s, log)
+    core.watch_cards = core.watch_rig = True
     if a.address:
         core.set_address(a.address)
         core.search = not a.no_search

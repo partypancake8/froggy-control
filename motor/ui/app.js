@@ -595,7 +595,7 @@
     });
   });
   el.hOff.addEventListener('click', function () {
-    ask('Shut down', 'This stops the motor, turns off the camera on the drum, then turns off the motor box. Saved trials and videos are kept. ' +
+    ask('Shut down', 'Works only while the drum is at rest. This turns off the camera on the drum, then the motor box. Saved trials and videos are kept. ' +
         'Wait for the page to say it is safe before unplugging.', 'Shut down', shutDown);
   });
   async function shutDown() {

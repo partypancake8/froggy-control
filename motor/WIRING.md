@@ -71,7 +71,7 @@ step_hz = rpm / 60 x 200 x microstep. At 1/8 the 400 RPM case is 10.7 kHz. We wa
 | 17HS08-1004S | 1.0 A/phase | 3.7 ohm, 4.5 mH | 0.16 Nm | 22 g cm^2 | 1.3 A peak / 0.92 A RMS | ON | ON | OFF |
 | 17HS19-2004S1 | 2.0 A/phase | 1.4 ohm, 3.0 mH | 0.59 Nm | 82 g cm^2 | 2.2 A peak / 1.56 A RMS | OFF | OFF | OFF |
 
-For the 1.0 A motor, 1.3 A peak is the closest setting whose RMS (0.92 A) stays under the rating. For the 2.0 A motor the driver tops out at 2.2 A peak, so it runs a little under its rating, which is fine. Set `motor = ` in motor.toml to match; the code only uses it for the status line.
+For the 1.0 A motor, 1.3 A peak is the closest setting whose RMS (0.92 A) stays under the rating. For the 2.0 A motor the driver tops out at 2.2 A peak, so it runs a little under its rating, which is fine. Set `motor = ` in motor.defaults.toml to match; the code only uses it for the status line.
 
 ## The 3.3 V question
 
@@ -86,7 +86,7 @@ A 74AHCT125 buffer powered from 5 V would also work (non-inverting), but three N
 The NPN stage inverts each signal. GPIO high means transistor on, terminal low, opto on.
 
 - PUL: does not matter, it is a 50 percent square wave.
-- DIR: just picks the sense. `dir_cw_level` in motor.toml flips it if "cw" turns the drum the wrong way.
+- DIR: just picks the sense. `dir_cw_level` in motor.defaults.toml flips it if "cw" turns the drum the wrong way.
 - ENA: GPIO high pulls ENA low, which DISABLES the driver. GPIO low (and the Pi's boot default, GPIO 24 pulled down) leaves ENA high, which ENABLES it. So `ena_enable_level = 0`. The driver will hold the rotor at 50 percent current whenever 24 V is on and nothing drives GPIO 24 high. The software disables it at the end of every run, on Stop, on e-stop and on Ctrl-C.
 
 The code waits 200 ms after enabling before the first pulse and only changes DIR at rest, far more than the 5 us setup times.
@@ -95,7 +95,7 @@ The code waits 200 ms after enabling before the first pulse and only changes DIR
 
 Schematic of this wiring: schematic.png in this folder, live page https://claude.ai/artifact/1qiwGVE5m61tSuMWfVLkjb
 
-This is what is on the bench and what motor.toml ships with. It is the same low-side idea as the NPN version below: each 2N7000 drain pulls a DM320T input low, which turns that opto on. So GPIO high = opto on, the same sense as the NPN stage, and `dir_cw_level` keeps its meaning.
+This is what is on the bench and what motor.defaults.toml ships with. It is the same low-side idea as the NPN version below: each 2N7000 drain pulls a DM320T input low, which turns that opto on. So GPIO high = opto on, the same sense as the NPN stage, and `dir_cw_level` keeps its meaning.
 
 | Signal | Pi | Through | To | Notes |
 |---|---|---|---|---|
@@ -152,7 +152,7 @@ E-stop behavior: the contact is normally closed to ground, so pressing the butto
 
 ## Two notes for when the drum is on
 
-- Torque budget: with the full rotor at about 0.0038 kg m^2 and the 17HS08 giving about 0.1 Nm at speed, the safe angular acceleration is about 0.08 / 0.0038 = 21 rad/s^2, which is 200 RPM/s. That is the default `max_accel_rpm_per_s`. The 0.5 s e-stop decel from 400 RPM needs 0.32 Nm, so with the drum on the motor would lose sync and the drum would coast down instead. That is safe but slower, so set `emergency_decel_s = 2.0` (400 RPM) or `3.0` (600 RPM) in motor.toml before loaded runs. 0.5 s is right for the bare motor bench test.
+- Torque budget: with the full rotor at about 0.0038 kg m^2 and the 17HS08 giving about 0.1 Nm at speed, the safe angular acceleration is about 0.08 / 0.0038 = 21 rad/s^2, which is 200 RPM/s. That is the default `max_accel_rpm_per_s`. The 0.5 s e-stop decel from 400 RPM needs 0.32 Nm, so with the drum on the motor would lose sync and the drum would coast down instead. That is safe but slower, so set `emergency_decel_s = 2.0` (400 RPM) or `3.0` (600 RPM) in motor.defaults.toml before loaded runs. 0.5 s is right for the bare motor bench test.
 - Regen: hard decels push energy back into the 24 V rail. The driver trips at 34 V. If the red LED blinks twice after an e-stop, lengthen `emergency_decel_s`.
 
 ## Pi software notes

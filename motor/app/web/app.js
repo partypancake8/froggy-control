@@ -76,6 +76,68 @@
     post('/api/box', { box: null }).then(function (j) { if (j.ok) msg('Automatic box: the frog is found once the drum turns.'); });
   });
 
+  // ---------- memory cards (card setup) and the machine's setup progress ----------
+  function cardButtons(c) {
+    var i = c.info || {}, b = [];
+    if (c.busy) return b;
+    if (i.pi && i.ok && !i.froggy && i.state === 'fresh') b.push(['prepare', 'Yes, this card came out of the Froggy machine: set it up', true]);
+    else if (i.ok && i.state === 'pending') { b.push(['undo', 'Undo (put the card back as it was)']); b.push(['redo', 'Redo (get it ready again)']); }
+    else if (i.ok && (i.state === 'done' || i.state === 'failed' || i.state === 'undone' || i.state === 'fresh')) b.push(['redo', i.state === 'fresh' ? 'Set it up' : 'Set it up again']);
+    return b;
+  }
+  var cardKey = '';
+  function renderCards(s) {
+    var cards = s.cards || [], box = $('cardlist');
+    $('cardstrip').hidden = !cards.length;
+    var key = JSON.stringify(cards);
+    if (key === cardKey) return;
+    cardKey = key;
+    box.textContent = '';
+    cards.forEach(function (c) {
+      var row = document.createElement('div'); row.className = 'cardrow';
+      var t = document.createElement('p'); t.className = 'big'; t.textContent = c.message || c.summary; row.appendChild(t);
+      if (c.message) { var u = document.createElement('p'); u.textContent = c.summary; row.appendChild(u); }
+      var i = c.info || {};
+      if (i.status) { var st = document.createElement('p'); st.className = 'hint'; st.textContent = i.status; row.appendChild(st); }
+      var bs = document.createElement('div'); bs.className = 'btns';
+      cardButtons(c).forEach(function (b) {
+        var btn = document.createElement('button'); btn.type = 'button'; btn.className = 'pb'; btn.textContent = b[1];
+        btn.addEventListener('click', function () {
+          btn.disabled = true; msg('Working on the card...');
+          post('/api/card/' + b[0], { path: c.path, confirm: !!b[2] }).then(function (j) {
+            if (j.ok && j.card) msg(j.card.message || '');
+          });
+        });
+        bs.appendChild(btn);
+      });
+      row.appendChild(bs);
+      box.appendChild(row);
+    });
+  }
+  function renderSetup(s) {
+    var su = s.setup || {}, p = su.progress || {}, strip = $('setupstrip');
+    var show = p.stage && p.stage !== 'unknown' && !(p.stage === 'video' && s.video && s.video.state === 'live' && !su.motor_way);
+    strip.hidden = !show;
+    strip.setAttribute('data-stage', p.stage || '');
+    $('setupline').textContent = p.line || '';
+    $('setuphint').textContent = p.stage === 'failed' ? 'Press Copy help report and paste it into ChatGPT for the next steps.' :
+      p.stage === 'warming' ? 'The two computers try up to three Wi-Fi ways, about 4 minutes each. Keep the drum at rest.' : '';
+    $('copyhelp').hidden = p.stage === 'video';
+  }
+  async function copyHelp() {
+    msg('Making the help report...');
+    var text = null;
+    try { var r = await fetch('/api/help/report', { cache: 'no-store' }); text = (await r.json()).report; } catch (e) { text = null; }
+    var done = false;
+    if (text && navigator.clipboard && navigator.clipboard.writeText) {
+      try { await navigator.clipboard.writeText(text); done = true; } catch (e) { done = false; }
+    }
+    if (!done) { var j = await post('/api/help/copy', {}); done = !!j.ok; }
+    msg(done ? 'Help report copied (no passwords in it). Paste it into ChatGPT.' : 'Could not copy the help report.');
+  }
+  $('helpbtn').addEventListener('click', copyHelp);
+  $('copyhelp').addEventListener('click', copyHelp);
+
   // ---------- machine address ----------
   $('addrform').addEventListener('submit', function (e) { e.preventDefault(); post('/api/address', { address: $('addr').value }); });
   $('retry').addEventListener('click', function () { post('/api/retry', {}); });
@@ -99,7 +161,7 @@
     if (live && !camOn) { camOn = true; img.src = '/live.mjpg?t=' + Date.now(); }
     if (!live) {
       $('camlbltxt').textContent = s.machine.state !== 'found' ? 'No camera picture: the machine is not connected'
-        : (s.video.error ? 'No camera picture: ' + s.video.error : 'Connecting to the camera');
+        : 'Camera warming up' + (s.video.error ? ' (' + s.video.error + ')' : '');
       if (s.video.state === 'lost' && camOn) { camOn = false; img.removeAttribute('src'); img.hidden = true; $('camwrap').setAttribute('data-cam', 'none'); }
     }
   }
@@ -147,6 +209,8 @@
     $('modestate').setAttribute('data-obj', s.mode === 'off' ? 'none' : 'present');
     $('modehint').textContent = HINT[pres ? 'demo' : s.mode] || '';
     renderCamera(s);
+    renderCards(s);
+    renderSetup(s);
     $('presbox').hidden = !pres;
     if (pres) {
       var dst = (s.detector || {}).state, obj = dst === 'present' ? 'present' : dst === 'gone' ? 'gone' : 'none';

@@ -2,7 +2,7 @@
 """froggy_motor: stepper test software for the Froggy Turntable (ROB 450 Team 03).
 
 Driver: STEPPERONLINE CL57T-V41 closed loop (default since 2026-11-09) or the older open-loop
-DM320T. Pick it with [driver] model in motor.toml. See WIRING-CL57T.md and TEST-PLAN-CL57T.md.
+DM320T. Pick it with [driver] model in motor.defaults.toml. See WIRING-CL57T.md and TEST-PLAN-CL57T.md.
 
 Runs on the bench Pi 3 B+ (froggy-pi3bplus, Raspberry Pi OS Lite 64-bit) with pigpio, and on the Mac
 with a fake pigpio (--dry-run, or automatically when `import pigpio` fails off the Pi).
@@ -93,7 +93,7 @@ def take_motor_lock():
     return f, None
 
 # ---------------------------------------------------------------------------
-# Config. Values here are the defaults; motor.toml next to this file overrides them.
+# Config. Values here are the defaults; motor.defaults.toml next to this file overrides them.
 # ---------------------------------------------------------------------------
 CONFIG = {
     "motor": "17HS19-2004D-E1K",   # sets the current note in `status` only
@@ -129,12 +129,12 @@ CONFIG = {
     },
     # bench wiring from 2026-11-09 (WIRING-CL57T.md, Variant A): PUL, DIR and ENA straight from the
     # GPIOs to PUL+, DIR+, ENA+, the minus terminals to Pi GND. No hall sensor on this bench.
-    # None (or "none" / -1 in motor.toml) means not wired: the code never touches that pin.
+    # None (or "none" / -1 in motor.defaults.toml) means not wired: the code never touches that pin.
     # alm: CL57T ALM output. pend: in-position output (the CL57T-V41 has none). brk: CL57T BRK
     # output, logged raw. enc_a: optional passive tap on the motor encoder EA+ line.
     "pins": {"pul": 18, "dir": 17, "ena": 27, "estop": 25, "index": None,
              "alm": 22, "pend": None, "brk": None, "enc_a": None},
-    # the bench Pi 3 B+ has no camera: motor.toml sets camera = false, and then the ui starts no
+    # the bench Pi 3 B+ has no camera: motor.defaults.toml sets camera = false, and then the ui starts no
     # rpicam-vid, serves no :8889 stream and hides the preview panel. Nothing else uses the camera.
     "camera": True,
     # trial store (trials/<id>.json.gz, one per actuation): oldest deleted first past either limit
@@ -152,7 +152,7 @@ CONFIG = {
     "drum_camera_rotate": 180,
     "drum_camera_fps": 30,         # the Zero's encoder rate (froggy-cam.service CAM_FPS)
     "cam_port": 7885,              # camera hub: /stream.mjpg, /stats on this port of the same host as the page
-    "drum_camera_hub": False,      # true where the hub runs (motor.toml on the machine): the page shows its picture
+    "drum_camera_hub": False,      # true where the hub runs (motor.defaults.toml on the machine): the page shows its picture
     # per-trial video (raw H.264 from the Zero, remuxed to MP4 with a 180 degree display flag; no re-encode)
     "video": True,
     "video_preroll_s": 2.0,        # seconds kept from before START
@@ -176,12 +176,13 @@ CONFIG = {
 }
 
 # Files kept on the Pi next to the code, never shipped (all listed in .gitignore):
-#   motor.local.toml  this machine's own settings over motor.toml (lab camera addresses, an optional PIN)
+#   motor.local.toml  this machine's own settings over motor.defaults.toml (lab camera addresses, an optional PIN)
 #   control-pin.txt   a random control PIN made by older versions (no longer made or read)
 #   .hotspot-psk      the "froggy" Wi-Fi password (pi/install.sh makes or keeps it)
 LOCAL_CONFIG_NAME = "motor.local.toml"
 HOTSPOT_PSK_PATH = os.path.join(HERE, ".hotspot-psk")
 NET_MODE_PATH = "/etc/default/froggy-net"
+SETUP_STATUS_PATH = "/var/lib/froggy-setup/public/status.json"     # written by pi/cardsetup/froggy-link
 
 MOTORS = {
     # rated phase current; DM320T peak current is set on SW1..SW3 (see WIRING.md),
@@ -236,11 +237,14 @@ def local_config_path():
 
 
 def load_config(path=None):
-    """CONFIG, then motor.toml (or path), then, for the default file only, motor.local.toml: the owner's own
+    """CONFIG, then motor.defaults.toml (or path), then, for the default file only, a machine's own motor.toml (older
+    deploys kept their settings under that name; it is never in the repo) and motor.local.toml: the owner's own
     settings (lab camera addresses, a chosen control PIN) that are never shipped. Later files win key by key."""
     cfg = json.loads(json.dumps(CONFIG))
-    files = [path or os.path.join(HERE, "motor.toml")]
+    files = [path or os.path.join(HERE, "motor.defaults.toml")]
     if path is None and local_config_path():
+        if os.environ.get("FROGGY_LOCAL_CONFIG") is None:
+            files.append(os.path.join(HERE, "motor.toml"))
         files.append(local_config_path())
     for fpath in files:
         if not os.path.exists(fpath):
@@ -2000,7 +2004,7 @@ class Controller:
         if self.alm_active() and self.cfg.get("alm_blocks_start", True):
             self.alarm_latched = True
             raise RuntimeError("driver ALM is active: count the red LED blinks, fix the cause and power-cycle "
-                               "the driver. If the red LED is off, alm_active_level in motor.toml is inverted.")
+                               "the driver. If the red LED is off, alm_active_level in motor.defaults.toml is inverted.")
         moving = self.rpm_cmd > 0.01
         if moving and direction != self.direction:
             raise RuntimeError("direction change while moving: stop first")
@@ -2017,7 +2021,7 @@ class Controller:
             if not self.enabled:
                 self._ena(True)
                 self.sleep(self.cfg["ena_settle_s"])
-            cw = self.cfg["dir_cw_level"]          # GPIO level on DIR for "cw" (motor.toml)
+            cw = self.cfg["dir_cw_level"]          # GPIO level on DIR for "cw" (motor.defaults.toml)
             self.pi.write(self.p["dir"], cw if direction == "cw" else 1 - cw)
             self.peak_rpm = 0.0
             self.total_steps = 0.0
@@ -3515,7 +3519,7 @@ class PinGate:
 
 
 def control_pin(cfg):
-    """The PIN from FROGGY_CONTROL_PIN (if set, even empty) or control_pin in motor.toml."""
+    """The PIN from FROGGY_CONTROL_PIN (if set, even empty) or control_pin in motor.defaults.toml."""
     env = os.environ.get("FROGGY_CONTROL_PIN")
     return (env if env is not None else str(cfg.get("control_pin") or "")).strip()
 
@@ -3557,6 +3561,12 @@ def system_health(cfg, dry_run, force=False):
                 else:
                     h["wifi_mode"] = "client"
                     h["wifi_name"] = _run(["nmcli", "-t", "-g", "802-11-wireless.ssid", "connection", "show", name]) or name
+        link = (setup_status() or {}).get("link") or {}
+        if h["wifi_mode"] in ("unknown", "none") and str(link.get("way")) in ("2", "3"):
+            # froggy-link's own access point (way 2 plain WPA2, way 3 open): NetworkManager does not list it
+            h["wifi_mode"], h["wifi_name"] = "hotspot", "froggy"
+        h["wifi_way"] = link.get("way") or ""
+        h["wifi_way_name"] = link.get("way_name") or ""
         if h["wifi_mode"] == "unknown":
             h["wifi_mode"] = "none"
         h["hotspot_test"] = _run(["systemctl", "is-active", "froggy-hotspot-revert.timer"]) == "active"
@@ -3588,6 +3598,17 @@ def system_health(cfg, dry_run, force=False):
     h["camera_key"] = zero_key_state(cfg)
     _health_cache.update(t=now, v=h)
     return h
+
+
+def setup_status(path=None):
+    """The card setup's status (froggy-link and the one-time fix-up) from /var/lib/froggy-setup/public/status.json,
+    or None when this machine was never set up from a card. Holds no secret (froggy-link writes it for anyone)."""
+    try:
+        with open(path or SETUP_STATUS_PATH) as f:
+            j = json.load(f)
+        return j if isinstance(j, dict) else None
+    except (OSError, ValueError):
+        return None
 
 
 def hotspot_password():
@@ -3894,6 +3915,9 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
                 st["cam_port"] = int(cfg.get("cam_port", 7885)) if hub else None
                 st["software"] = software_version()
                 self._json(st)
+            elif path == "/api/setup":
+                # card setup progress for the laptop app: which Wi-Fi way works, whether video arrives, failed step
+                self._json({"ok": True, "setup": setup_status()})
             elif path == "/api/pin":
                 self._json({"required": gate.required, "ok": self._pin_ok(), "locked_s": round(gate.locked_s())})
             elif path == "/api/health":
@@ -4075,7 +4099,7 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
             if path == "/api/detector/frames":
                 return self._detector_frames(body, len(raw), refuse)
             if path == "/api/shutdown":
-                return self._shutdown()
+                return self._shutdown(refuse)
             if path == "/api/hotspot/test":
                 if dry_run or power is None:
                     log("  -> hotspot test (dry run: nothing switched)")
@@ -4268,25 +4292,16 @@ def make_server(ctl, host, port, dry_run, camera=None, label="", require_token=N
             threading.Thread(target=zero_command, args=(cfg, "settime %d" % int(time.time())), daemon=True).start()
             return self._json({"ok": ok, "set": ok, "delta_s": round(delta, 1)})
 
-        def _shutdown(self):
-            """Stop the motor, power off the camera Pi, then this Pi. Replies before this Pi goes down."""
+        def _shutdown(self, refuse):
+            """Power off the camera Pi, then this Pi, ONLY while the motor is idle (at rest, no trial running): a
+            Shut down never stops a spinning drum by itself; the person presses STOP and waits for rest first.
+            Replies before this Pi goes down."""
             if shutdown_state["busy"]:
                 return self._json({"ok": True, "message": "already shutting down"})
-            shutdown_state["busy"] = True
-            steps = []
             if ctl.rpm_cmd > 0.01 or ctl.trial is not None:
-                ctl.request("stop")
-                t_end = time.monotonic() + 15.0
-                while (ctl.rpm_cmd > 0.01 or ctl.trial is not None) and time.monotonic() < t_end:
-                    time.sleep(0.1)
-                if ctl.rpm_cmd > 0.01:
-                    ctl.request("estop", why="shut down")
-                    t_end = time.monotonic() + 3.0
-                    while ctl.rpm_cmd > 0.01 and time.monotonic() < t_end:
-                        time.sleep(0.1)
-                steps.append("motor stopped")
-            else:
-                steps.append("motor was at rest")
+                return refuse(409, "The drum is still running. Press STOP, wait until the drum is at rest, then Shut down.")
+            shutdown_state["busy"] = True
+            steps = ["motor was at rest"]
             ctl.request("enable", on=False)
             if dry_run:
                 cam = (True, "", "dry run")
@@ -4579,8 +4594,8 @@ def build_parser():
     ap.add_argument("--sim-stall-rpm", type=float, default=None, metavar="R",
                     help="dry run only: the fake rotor loses sync above R rpm (open loop: silent stall, closed loop: ALM)")
     ap.add_argument("--sim-alarm-at", type=float, default=None, metavar="S", help="dry run only: the fake driver raises ALM S seconds in")
-    ap.add_argument("--driver", choices=sorted(DRIVERS), default=None, help="override [driver] model from motor.toml")
-    ap.add_argument("--config", default=None, help="motor.toml path (default: next to this file)")
+    ap.add_argument("--driver", choices=sorted(DRIVERS), default=None, help="override [driver] model from motor.defaults.toml")
+    ap.add_argument("--config", default=None, help="motor.defaults.toml path (default: next to this file)")
     ap.add_argument("--motor", choices=sorted(MOTORS), default=None, help="which NEMA 17 is fitted")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("ramp", help="ramp up, hold, ramp down to rest")
@@ -4633,14 +4648,14 @@ def build_parser():
     cr = sub.add_parser("cam-relay", help="Mac only: drum camera H.264 (froggy-zero) to MJPEG on 127.0.0.1, rotated")
     cr.add_argument("--port", type=int, default=7885)
     cr.add_argument("--src", action="append", default=None,
-                    help="tcp://host:port of the raw H.264 stream; repeat for fallbacks (default: drum_camera in motor.toml)")
+                    help="tcp://host:port of the raw H.264 stream; repeat for fallbacks (default: drum_camera in motor.defaults.toml)")
     cr.add_argument("--rotate", type=int, choices=sorted(ROTATE_VF), default=None,
-                    help="degrees (default: drum_camera_rotate in motor.toml)")
+                    help="degrees (default: drum_camera_rotate in motor.defaults.toml)")
     cr.add_argument("--parent", type=int, default=0,
                     help="exit when this pid is gone (froggy-motor ui passes its own, so the relay never outlives it)")
     ch = sub.add_parser("cam-hub", help="motor Pi: drum camera hub (page picture + per-trial video), froggy-cam-hub.service")
     ch.add_argument("--host", default="0.0.0.0", help="bind address (default all interfaces: the page loads it from the same host)")
-    ch.add_argument("--port", type=int, default=None, help="default: cam_port in motor.toml (7885)")
+    ch.add_argument("--port", type=int, default=None, help="default: cam_port in motor.defaults.toml (7885)")
     ch.add_argument("--src", action="append", default=None, help="tcp://host:port, repeat for fallbacks (default: drum_camera)")
     ch.add_argument("--status-url", default="http://127.0.0.1:7895/api/status",
                     help="motor program status: a trial id starts a recording, its end stops it ('' = never record)")

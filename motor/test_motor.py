@@ -29,7 +29,7 @@ def make(estop_at=None, log=None, ena=24, index=4, enc=None, **over):
 
 
 def alm_toml(tmp_path, blocks=True):
-    """shipped motor.toml with the ALM wired on GPIO 22 (the shipped bench file has it unconnected)."""
+    """shipped motor.defaults.toml with the ALM wired on GPIO 22 (the shipped bench file has it unconnected)."""
     return toml_with(tmp_path, {"alm": 22, "alm_blocks_start": "true" if blocks else "false"})
 
 
@@ -149,12 +149,12 @@ def test_cli_rejects_overspeed(capsys):
 
 
 def toml_with(tmp_path, pins):
-    """motor.toml copy with some [pins] changed (for a hall or an encoder tap)."""
-    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "motor.toml")).read()
+    """motor.defaults.toml copy with some [pins] changed (for a hall or an encoder tap)."""
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "motor.defaults.toml")).read()
     for k, v in pins.items():
         lines = src.splitlines()
         src = "\n".join(("%s = %s" % (k, v)) if ln.split("=")[0].strip() == k else ln for ln in lines) + "\n"
-    path = tmp_path / "motor.toml"
+    path = tmp_path / "motor.defaults.toml"
     path.write_text(src)
     return str(path)
 
@@ -773,7 +773,7 @@ def test_load_config_driver_section(tmp_path):
     assert cfg["driver"]["alm_active_level"] == 1 and cfg["driver"]["enc_ppr"] == 1000   # defaults kept
     assert cfg["pins"]["alm"] is None and cfg["pins"]["enc_a"] is None and cfg["pins"]["pend"] == 24
     assert not fm.closed_loop(cfg)
-    shipped = fm.load_config()                         # the motor.toml next to the code
+    shipped = fm.load_config()                         # the motor.defaults.toml next to the code
     assert shipped["driver"]["model"] == "CL57T-V41" and fm.closed_loop(shipped)
     assert shipped["pins"] == {"pul": 18, "dir": 17, "ena": 27, "estop": 25, "index": None,
                                "alm": 22, "pend": None, "brk": None, "enc_a": 5}
@@ -1043,7 +1043,7 @@ def test_no_camera_ui_page_and_stream(tmp_path):
 
 def test_ena_sequence_and_idle_disable(tmp_path):
     """Variant A ENA on GPIO 27: disabled (high) at start and idle, enabled 200 ms before DIR, off at the end."""
-    cfg = fm.load_config()                              # shipped motor.toml
+    cfg = fm.load_config()                              # shipped motor.defaults.toml
     clk = fm.FakeClock()
     pi = fm.FakePi(cfg, clock=clk)
     ctl = fm.Controller(cfg, pi, clock=clk, sleep=clk.sleep, out=lambda *a: None)
@@ -1075,8 +1075,8 @@ def test_ena_sequence_and_idle_disable(tmp_path):
 
 def test_shipped_dir_mapping_matches_real_drum():
     """2026-12-02 bring-up: with DIR low for "cw" the page's CW turned the real drum counterclockwise, so the
-    shipped motor.toml drives DIR (GPIO 17) high for "cw" and low for "ccw". Status keeps the commanded name."""
-    cfg = fm.load_config()                              # shipped motor.toml
+    shipped motor.defaults.toml drives DIR (GPIO 17) high for "cw" and low for "ccw". Status keeps the commanded name."""
+    cfg = fm.load_config()                              # shipped motor.defaults.toml
     assert cfg["dir_cw_level"] == 1 and cfg["pins"]["dir"] == 17
     for direction, level in (("cw", 1), ("ccw", 0)):
         clk = fm.FakeClock()
@@ -1090,7 +1090,7 @@ def test_shipped_dir_mapping_matches_real_drum():
         st = ctl.status()
         assert st["dir"] == direction
         ctl.shutdown()
-    assert fm.CONFIG["dir_cw_level"] == 0               # code default unchanged: the flip lives in motor.toml
+    assert fm.CONFIG["dir_cw_level"] == 0               # code default unchanged: the flip lives in motor.defaults.toml
 
 
 def test_status_with_alm_unconnected_says_not_wired_and_reads_no_gpio22(capsys, tmp_path):
@@ -1399,7 +1399,7 @@ def test_trials_refuse_unsafe_ids(_trials_in_tmp, capsys):
     base = "http://127.0.0.1:%d" % srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        for bad in ("..%2F..%2Fmotor.toml.json", "abc.csv", "20261109T171512.345Z-a3f9c2", "x.json.gz",
+        for bad in ("..%2F..%2Fmotor.defaults.toml.json", "abc.csv", "20261109T171512.345Z-a3f9c2", "x.json.gz",
                     "20261109T171512.345Z-A3F9C2.csv", "20261109T171512.345Z-a3f9c2-x.json", "%2Fetc%2Fpasswd.csv"):
             code, _, b = _get(base + "/api/trials/" + bad)
             assert code == 400, bad
@@ -1860,6 +1860,29 @@ def test_pin_cookie_changes_with_the_pin_and_shutdown_needs_it(_trials_in_tmp):
         s.close()
 
 
+def test_shutdown_only_while_the_motor_is_idle_and_setup_status(_trials_in_tmp, tmp_path, monkeypatch):
+    s = _PinSrv(pin="")
+    try:
+        s.stop.set()                                   # hold the control loop so the "spinning" state stays put
+        s.th.join(2.0)
+        s.ctl.rpm_cmd = 60.0
+        code, j, _ = _post_c(s.base + "/api/shutdown", {})
+        assert code == 409 and not j["ok"] and "STOP" in j["error"] and "at rest" in j["error"]
+        assert s.power_calls == [] and s.ctl.rpm_cmd == 60.0          # Shut down never stops the drum itself
+        s.ctl.rpm_cmd = 0.0
+        code, j, _ = _post_c(s.base + "/api/shutdown", {})
+        assert code == 200 and j["ok"] and j["steps"][0] == "motor was at rest"
+        with urllib.request.urlopen(s.base + "/api/setup", timeout=5) as r:
+            assert json.load(r) == {"ok": True, "setup": None}           # never set up from a card
+        f = tmp_path / "status.json"
+        f.write_text(json.dumps({"role": "motor", "link": {"state": "connected", "way": "2"}}))
+        monkeypatch.setattr(fm, "SETUP_STATUS_PATH", str(f))
+        with urllib.request.urlopen(s.base + "/api/setup", timeout=5) as r:
+            assert json.load(r)["setup"]["link"]["way"] == "2"
+    finally:
+        s.close()
+
+
 def test_control_pin_env_overrides_config(monkeypatch):
     cfg = fm.load_config("/nonexistent.toml")
     cfg["control_pin"] = "2468"
@@ -2158,7 +2181,9 @@ def test_froggy_net_hotspot_only_when_no_known_wifi_and_test_reverts_first(tmp_p
     assert sched and ups and sched[0] < ups[0], calls
     (tmp_path / "calls").unlink()
     r, calls = _froggy_net(tmp_path, ["revert"], "wlan0:connected:froggy-hotspot")
-    assert [c for c in calls if "connection down froggy-hotspot" in c] and [c for c in calls if "device connect wlan0" in c]
+    # revert: hotspot down, then the saved client profiles by name (never "device connect", which may pick the hotspot)
+    assert [c for c in calls if "connection down froggy-hotspot" in c]
+    assert not [c for c in calls if "device connect" in c or "connection up froggy-hotspot" in c]
 
 
 def test_pi_unit_files_bind_all_interfaces_and_port_80():
@@ -2264,7 +2289,7 @@ def test_shipped_config_puts_the_hotspot_camera_first_and_has_no_fixed_pin():
     assert cfg["drum_camera"][0] == "tcp://10.42.0.2:8554"
     assert cfg["drum_camera"] == fm.CONFIG["drum_camera"] == ["tcp://10.42.0.2:8554", "tcp://froggy-zero.local:8554"]
     assert cfg["control_pin"] == "" and fm.CONFIG["control_pin"] == ""
-    shipped = open(os.path.join(HERE_DIR, "motor.toml")).read() + open(os.path.join(HERE_DIR, "froggy_motor.py")).read()
+    shipped = open(os.path.join(HERE_DIR, "motor.defaults.toml")).read() + open(os.path.join(HERE_DIR, "froggy_motor.py")).read()
     assert not re.search(r"35\.3\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+", shipped)
     assert not re.search(r'(?m)^control_pin\s*=\s*"\d', shipped)
 
@@ -2276,8 +2301,8 @@ def test_local_override_file_wins_key_by_key_and_is_never_shipped(tmp_path, monk
     monkeypatch.setenv("FROGGY_LOCAL_CONFIG", str(local))
     cfg = fm.load_config()
     assert cfg["control_pin"] == "2468" and cfg["drum_camera"][1] == "tcp://192.0.2.7:8554"
-    assert cfg["max_rpm"] == 600 and cfg["pins"]["pul"] == 18          # everything else from motor.toml
-    assert fm.load_config(os.path.join(HERE_DIR, "motor.toml"))["control_pin"] == ""   # an explicit file: no local
+    assert cfg["max_rpm"] == 600 and cfg["pins"]["pul"] == 18          # everything else from motor.defaults.toml
+    assert fm.load_config(os.path.join(HERE_DIR, "motor.defaults.toml"))["control_pin"] == ""   # an explicit file: no local
     monkeypatch.setenv("FROGGY_LOCAL_CONFIG", "")
     assert fm.load_config()["control_pin"] == ""
     monkeypatch.delenv("FROGGY_LOCAL_CONFIG")
@@ -2296,7 +2321,7 @@ def test_no_pin_unless_one_is_set(tmp_path, monkeypatch):
     false and pin_ok true (old pages and apps keep working); a PIN is asked for only when one is set."""
     assert not hasattr(fm, "_install_pin")
     monkeypatch.delenv("FROGGY_CONTROL_PIN", raising=False)
-    cfg = fm.load_config(os.path.join(HERE_DIR, "motor.toml"))
+    cfg = fm.load_config(os.path.join(HERE_DIR, "motor.defaults.toml"))
     assert fm.control_pin(cfg) == ""
     g = fm.PinGate(fm.control_pin(cfg), None)
     assert not g.required

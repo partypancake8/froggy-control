@@ -38,7 +38,7 @@ Ramp to 60 RPM, accel 3 s, hold 5 s, decel 3 s (the page defaults, or the comman
 - the measured RPM tile reads about 60 once the magnet has passed twice
 - the driver and motor are only warm, and the red LED never blinks
 
-If it turns the wrong way, set `dir_cw_level = 1` in motor.toml.
+If it turns the wrong way, set `dir_cw_level = 1` in motor.defaults.toml.
 
 ## 4. E-stop during a run
 
@@ -72,4 +72,4 @@ Every run writes a CSV on the Pi with t_s, rpm_cmd, step_hz, rpm_measured, estop
 
 ## Before the drum goes on
 
-Set `emergency_decel_s = 2.0` in motor.toml (3.0 if you plan to go to 600 RPM). The 0.5 s default is only for the bare motor; with the drum on, a 0.5 s stop from 400 RPM needs about three times the torque the 17HS08 has (see WIRING.md).
+Set `emergency_decel_s = 2.0` in motor.defaults.toml (3.0 if you plan to go to 600 RPM). The 0.5 s default is only for the bare motor; with the drum on, a 0.5 s stop from 400 RPM needs about three times the torque the 17HS08 has (see WIRING.md).

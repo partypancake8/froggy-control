@@ -4,12 +4,18 @@
 # scans off to about 2 minutes once nothing known is in range, and it never leaves a joined network for a
 # better one. This loop rescans every 10 s while unconnected and switches to "froggy" as soon as it is seen, so the
 # camera is on 10.42.0.2 within about 10 to 20 s of the hotspot appearing.
+# It is also the ONLY thing that joins "froggy" (the profile has autoconnect off), because of a Pi Zero W limit:
+# NetworkManager offers the key types "WPA-PSK WPA-PSK-SHA256" on both Pis whatever wifi-sec.pmf says, wpa_supplicant
+# then prefers PSK-SHA256 (AKM 00-0F-AC:6), and the Zero W's Wi-Fi firmware (BCM43430, no management frame protection)
+# rejects that connect itself within about 10 ms ("CTRL-EVENT-ASSOC-REJECT ... status_code=16"), forever. Laptops
+# are not affected. So the join here starts "nmcli connection up froggy" and, as soon as NetworkManager has handed
+# the network to wpa_supplicant, narrows that network to plain WPA-PSK (AKM 2) with wpa_cli; the next try succeeds.
 #   run      the loop (froggy-zero-net.service)
 #   once     one pass, then exit (tests)
 #   status   one line: what wlan0 is on
 # /etc/default/froggy-zero-net: FROGGY_ZERO_PREFER_HOTSPOT=1 (default) also leaves another joined Wi-Fi for
 # "froggy" when "froggy" is in range; 0 joins "froggy" only while wlan0 is on nothing.
-# FROGGY_NET_DRY=1 logs instead of switching; FROGGY_NET_NMCLI replaces nmcli (tests on the Mac).
+# FROGGY_NET_DRY=1 logs instead of switching; FROGGY_NET_NMCLI / FROGGY_NET_WPACLI replace nmcli / wpa_cli (tests).
 # Installed to /usr/local/sbin/froggy-zero-net by pi/install-zero.sh. Undo: sudo rm /usr/local/sbin/froggy-zero-net
 set -u
 PROFILE=froggy
@@ -18,9 +24,19 @@ DEV=wlan0
 PREFER="${FROGGY_ZERO_PREFER_HOTSPOT:-1}"
 DRY="${FROGGY_NET_DRY:-}"
 NMCLI="${FROGGY_NET_NMCLI:-nmcli}"
+WPACLI="${FROGGY_NET_WPACLI:-wpa_cli}"
 EVERY_S="${FROGGY_ZERO_NET_EVERY_S:-10}"
+SCAN_EVERY_S="${FROGGY_ZERO_NET_SCAN_EVERY_S:-60}"  # fresh scans while joined elsewhere
+MAX_FAILS="${FROGGY_ZERO_NET_MAX_FAILS:-3}"     # this many failed joins in a row ...
+BACKOFF_S="${FROGGY_ZERO_NET_BACKOFF_S:-300}"   # ... and "froggy" is left alone this long (each try drops the Wi-Fi)
 exec 3>&1   # log lines always reach the caller, even from commands whose output is discarded
-log() { echo "froggy-zero-net: $*" >&3; logger -t froggy-zero-net -- "$*" 2>/dev/null || true; }
+# the camera Pi keeps no journal across power loss, so the lines also go to a small file (capped at about 2 x 256 KB)
+LOGFILE="${FROGGY_ZERO_NET_LOG:-/var/log/froggy-zero-net.log}"
+log() {
+  echo "froggy-zero-net: $*" >&3; logger -t froggy-zero-net -- "$*" 2>/dev/null || true
+  { if [[ -f "$LOGFILE" ]] && (( $(stat -c %s "$LOGFILE" 2>/dev/null || echo 0) > 262144 )); then mv -f "$LOGFILE" "$LOGFILE.1"; fi
+    echo "$(date '+%F %T') $*" >> "$LOGFILE"; } 2>/dev/null || true
+}
 run() { if [[ -n "$DRY" ]]; then log "dry run: $*"; else "$@"; fi; }
 
 wifi_state() {   # "<state> <connection>" for wlan0
@@ -31,23 +47,65 @@ seen() {         # seen <yes|no|auto>: is the SSID froggy in the scan list
   "$NMCLI" -t -f SSID device wifi list ifname "$DEV" --rescan "$1" 2>/dev/null | grep -qx "$SSID"
 }
 
-LAST_SCAN=0
+narrow_akm() {   # while a join runs: the froggy network in wpa_supplicant gets key_mgmt WPA-PSK only (see the top)
+  local i id km
+  for i in $(seq 1 60); do   # NetworkManager adds the network within about a second; look for up to 15 s
+    id="$("$WPACLI" -i "$DEV" list_networks 2>/dev/null | awk -F'\t' -v s="$SSID" '$2==s {print $1; exit}')"
+    if [[ -n "$id" ]]; then
+      km="$("$WPACLI" -i "$DEV" get_network "$id" key_mgmt 2>/dev/null)"
+      if [[ "$km" != "WPA-PSK" ]]; then
+        if [[ "$("$WPACLI" -i "$DEV" set_network "$id" key_mgmt WPA-PSK 2>/dev/null)" == OK ]]; then
+          log "key types for froggy narrowed from '$km' to 'WPA-PSK' (the Zero W firmware rejects PSK-SHA256)"
+        else
+          log "could not narrow the key types for froggy (was '$km')"
+        fi
+      fi
+      return 0
+    fi
+    sleep 0.25
+  done
+  log "wpa_supplicant never showed a froggy network to narrow"
+}
+
+join() {         # nmcli connection up froggy, with the key types narrowed while it runs
+  if [[ -n "$DRY" ]]; then run "$NMCLI" -w 30 connection up "$PROFILE"; return 0; fi
+  "$NMCLI" -w 30 connection up "$PROFILE" >/dev/null 2>&1 &
+  local pid=$!
+  narrow_akm
+  wait "$pid"
+}
+
+LAST_SCAN=-1000000
+FAILS=0
+QUIET_UNTIL=0
 pass() {
   local st con now
   read -r st con <<<"$(wifi_state)"
-  [[ "$con" == "$PROFILE" && "$st" == "connected" ]] && return 0
+  if [[ "$con" == "$PROFILE" && "$st" == "connected" ]]; then FAILS=0; return 0; fi
   now=$(date +%s)
+  (( now < QUIET_UNTIL )) && return 0
   if [[ "$st" != "connected" ]]; then
     seen yes || return 0
   elif [[ "$PREFER" == "1" ]]; then
-    # joined elsewhere: look at the cached list, and ask for a fresh scan at most once a minute (scans cost the
-    # one-core Zero a short hiccup in the video)
-    if (( now - LAST_SCAN >= 60 )); then LAST_SCAN=$now; seen auto || return 0; else seen no || return 0; fi
+    # joined elsewhere: only a FRESH scan counts (a cached list still showed "froggy" after it was gone), and at most
+    # one a minute (scans cost the one-core Zero a short hiccup in the video)
+    (( now - LAST_SCAN >= SCAN_EVERY_S )) || return 0
+    LAST_SCAN=$now
+    seen yes || return 0
   else
     return 0
   fi
   log "the froggy Wi-Fi is in range (wlan0 was: ${st:-?} ${con:-none}): joining it"
-  run "$NMCLI" -w 20 connection up "$PROFILE" >/dev/null 2>&1 || log "joining froggy failed; trying again in ${EVERY_S} s"
+  if join; then
+    log "joined froggy"; FAILS=0; return 0
+  fi
+  FAILS=$((FAILS + 1))
+  if (( FAILS >= MAX_FAILS )); then
+    log "joining froggy failed $FAILS times in a row: leaving it alone for $BACKOFF_S s"
+    QUIET_UNTIL=$(( $(date +%s) + BACKOFF_S )); FAILS=0
+  else
+    log "joining froggy failed ($FAILS of $MAX_FAILS); trying again in ${EVERY_S} s"
+  fi
 }
 
 case "${1:-status}" in
@@ -55,7 +113,8 @@ case "${1:-status}" in
     # a fresh card with no Wi-Fi country leaves the radio blocked: unblock it (the country is set by install-zero.sh)
     run rfkill unblock wifi >/dev/null 2>&1 || true
     run "$NMCLI" radio wifi on >/dev/null 2>&1 || true
-    while true; do pass; sleep "$EVERY_S"; done
+    n=0; loops="${FROGGY_ZERO_NET_LOOPS:-0}"   # LOOPS: stop after that many passes (tests); 0 = forever
+    while true; do pass; n=$((n + 1)); (( loops > 0 && n >= loops )) && break; sleep "$EVERY_S"; done
     ;;
   once) pass ;;
   status)

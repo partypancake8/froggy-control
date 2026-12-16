@@ -20,7 +20,11 @@ THE NETWORK
   Boot mode of the motor Pi (/etc/default/froggy-net, set with install.sh --net-mode):
     hotspot   always make "froggy" at boot (use this for any site without a known Wi-Fi, i.e. the handoff)
     fallback  wait 45 s for a known Wi-Fi first, make "froggy" only if none joins (owner's lab use)
-  The camera Pi always prefers "froggy" when it is in range (froggy-zero-net rescans every 10 s).
+  The camera Pi always prefers "froggy" when it is in range (froggy-zero-net rescans every 10 s). Only
+  froggy-zero-net joins "froggy": the Pi Zero W's Wi-Fi firmware rejects the key type NetworkManager picks by
+  itself for this hotspot (PSK-SHA256: "ASSOC-REJECT ... status_code=16" in the log, laptops are not affected), so
+  froggy-zero-net narrows it to plain WPA2-PSK during each join. After 3 failed joins in a row it leaves "froggy"
+  alone for 5 minutes. Its lines survive power loss in /var/log/froggy-zero-net.log.
 
 FILES IN THIS FOLDER
   install.sh                motor Pi installer (packages, units, hotspot profile, froggy.local, Wi-Fi country)
@@ -55,24 +59,25 @@ BUILD A FRESH PAIR OF SD CARDS (from this motor/ folder plus stock Raspberry Pi 
   2. Boot it on that network, find it (ssh froggy@froggy-pi3bplus.local, or its address from your router), then from
      this motor/ folder on your computer:
        FROGGY_HOST=froggy-pi3bplus.local FROGGY_PI_USER=froggy FROGGY_NET_MODE=hotspot bash deploy.sh
-     (deploy.sh copies froggy_motor.py, motor.toml, ui/ and pi/ to ~/froggy-motor and runs pi/install.sh.
-      Without deploy.sh, the same by hand: scp -r froggy_motor.py motor.toml ui pi debs froggy@HOST:froggy-motor/
+     (deploy.sh copies froggy_motor.py, motor.defaults.toml, ui/ and pi/ to ~/froggy-motor and runs pi/install.sh.
+      Without deploy.sh, the same by hand: scp -r froggy_motor.py motor.defaults.toml ui pi debs froggy@HOST:froggy-motor/
       then on the Pi: cd ~/froggy-motor && bash pi/install.sh --hotspot-psk-file pi/hotspot-psk.txt --net-mode hotspot)
      install.sh must end with "install: done". It prints every change and the hotspot password it used.
-     The control PIN is made at the motor program's first start (4 random digits in ~/froggy-motor/control-pin.txt);
-     after the first START on the page asks for it, the Setup panel shows it and the Wi-Fi password: label both.
+     No control PIN by default (set control_pin in motor.local.toml to require one). Label the Wi-Fi password.
   3. Camera Pi card. Imager: device Raspberry Pi Zero, OS "Raspberry Pi OS Lite (32-bit)" (the Zero W is ARMv6),
-     hostname froggy-zero, username froggy + password, Wi-Fi SSID "froggy" with the hotspot password,
-     Wi-Fi country (US), SSH enabled. Ribbon camera connected before power-on.
-  4. Reboot the motor Pi (sudo reboot). In hotspot mode it makes "froggy" about 30 s after boot. Power the camera Pi;
-     it joins "froggy" by itself (Imager's profile, address from the hotspot's DHCP).
-  5. Join "froggy" with your computer, then:
-       scp -r pi froggy@froggy-zero.local:            (or use the camera Pi's 10.42.0.x address)
+     hostname froggy-zero, username froggy + password, Wi-Fi country (US), SSH enabled. Wi-Fi SSID: NOT "froggy"
+     (a plain NetworkManager profile for "froggy" is rejected by the Zero W, see THE NETWORK); give it a WPA2 Wi-Fi
+     your computer can also join for setup, e.g. a phone hotspot. Ribbon camera connected before power-on.
+  4. Power the camera Pi; it joins that setup Wi-Fi. Keep the motor Pi's "froggy" off for now (or out of range).
+  5. With your computer on the same setup Wi-Fi:
+       scp -r pi froggy@froggy-zero.local:
        ssh froggy@froggy-zero.local 'bash pi/install-zero.sh --hotspot-psk-file pi/hotspot-psk.txt'
      It installs the camera relay, sets the fixed address 10.42.0.2 (used from the next time it joins), and
      prints a line "froggy-zero ssh-ed25519 ...". Put that one line into pi/zero-hostkey.txt on your computer
      (replace the old line: every later deploy.sh installs this file on the motor Pi, so a stale line there
-     breaks the Shut down button's reach to the camera Pi again). Then ssh froggy@froggy-zero.local 'sudo reboot'.
+     breaks the Shut down button's reach to the camera Pi again). Then ssh froggy@froggy-zero.local 'sudo reboot'
+     and reboot the motor Pi (sudo reboot): in hotspot mode it makes "froggy" about 30 s after boot, and the camera
+     Pi's froggy-zero-net moves it onto "froggy" at 10.42.0.2 within about 20 s of that.
   6. Optional (Shut down button reaches the camera Pi): run bash deploy.sh again from this motor/ folder (it installs
      the new pi/zero-hostkey.txt), or on the motor Pi:
        bash ~/froggy-motor/pi/install.sh --zero-hostkey-scan 10.42.0.2
@@ -100,7 +105,7 @@ CAMERA RELAY: COMPARE BEFORE REPLACING
 
 OPTIONAL OWNER EXTRAS (never required)
   An owner may add his own Wi-Fi profiles, his ssh public key (~/.ssh/authorized_keys) and Tailscale on either Pi;
-  nothing in the appliance path uses them. Lab-only settings go in motor.local.toml next to motor.toml (never
+  nothing in the appliance path uses them. Lab-only settings go in motor.local.toml next to motor.defaults.toml (never
   shipped; deploy.sh copies it when present): e.g. drum_camera with campus or VPN addresses after 10.42.0.2 (the
   hub tries them in order and retries forever), a chosen control_pin, and pi_user (the login deploy.sh uses).
   Before handing the machine over, delete personal Wi-Fi profiles that carry your own login (eduroam!) with
@@ -113,3 +118,5 @@ TROUBLESHOOTING (needs a keyboard + screen on the Pi, or ssh over "froggy")
   systemctl status froggy-motor froggy-cam-hub pigpiod
   camera Pi: systemctl status froggy-cam froggy-zero-net ; froggy-zero-net status
   No "froggy" Wi-Fi at all: Wi-Fi country unset (rfkill), or no froggy-hotspot profile: re-run install.sh.
+  Camera Pi never on "froggy": cat /var/log/froggy-zero-net.log on it ("narrowed" then "joined froggy" is a good
+  join; "status_code=16" in journalctl -u wpa_supplicant means the key types were not narrowed).

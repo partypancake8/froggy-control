@@ -48,6 +48,7 @@ motor/*.pdf
 *.avi
 *.mkv
 # the owner's own settings and secrets made or kept on a Pi (see motor/.gitignore)
+motor/motor.toml
 motor.local.toml
 control-pin.txt
 .pin-secret

@@ -12,7 +12,7 @@
 # Optional: FROGGY_NET_MODE=hotspot|fallback is passed to install.sh --net-mode (hotspot = the appliance for a site
 # with no known Wi-Fi). Hotspot password file: $FROGGY_HOTSPOT_PSK_FILE, else ~/.config/froggy/hotspot-psk, else
 # pi/hotspot-psk.txt; with none, install.sh keeps the Pi's own (or makes and prints a new one).
-# Copies the code, motor.toml (and motor.local.toml when present), ui/ and pi/ only, into ~/froggy-motor on the Pi. The vendor PDFs and docs stay on the Mac.
+# Copies the code, motor.defaults.toml (and motor.local.toml when present), ui/ and pi/ only, into ~/froggy-motor on the Pi. The vendor PDFs and docs stay on the Mac.
 # It runs pi/install.sh on the Pi (packages, boot services, froggy.local, hotspot profile, camera Pi key; idempotent;
 # it NEVER restarts a running motor service) and, when the code changed, leaves .restart-needed. The running service
 # picks the new code up only through `froggy-restart-if-idle` on the Pi, which refuses unless the motor is idle.
@@ -48,7 +48,7 @@ SCP=(scp -q -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o "Control
 "${SSH[@]}" true 2>/dev/null || { echo "deploy: ssh to $PIUSER@$HOST failed (ConnectTimeout 10)" >&2; exit 1; }
 "${SSH[@]}" 'mkdir -p ~/froggy-motor/debs ~/froggy-motor/logs' || exit 1
 # code, settings, ui/ (minus screenshots, tests, logs, caches) and pi/ in one tar stream; no temp folders
-PARTS=(froggy_motor.py motor.toml)
+PARTS=(froggy_motor.py motor.defaults.toml)
 [[ -f "$HERE/froggy_snaps.py" ]] && PARTS+=(froggy_snaps.py)     # frog gone pictures (Results view)
 [[ -f "$HERE/motor.local.toml" ]] && PARTS+=(motor.local.toml)   # the owner's own settings, never in the repo
 [[ -d "$HERE/ui" ]] && PARTS+=(ui)

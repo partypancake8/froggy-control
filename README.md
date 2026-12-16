@@ -5,6 +5,28 @@ Software for the Froggy Turntable, a motor-driven drum that spins a tree frog un
 **Download the slip detector app (Windows):** https://github.com/partypancake8/froggy-control/releases/latest/download/FroggyDetector-windows.exe
 (Mac with Apple silicon: https://github.com/partypancake8/froggy-control/releases/latest/download/FroggyDetector-macos.zip . All files: https://github.com/partypancake8/froggy-control/releases/latest .)
 
+## Quick start: take over the machine with one app (card setup)
+
+Do this once, the first time the machine is yours. You need the machine, a Windows laptop with a micro SD card slot (or a USB card reader), and the app above. No internet, no password to type, no terminal. Allow 30 minutes the first time.
+
+1. **Download the app** (link above) while the laptop still has internet. Double-click it once to check it opens (Windows: "More info", then "Run anyway"), then close its black window.
+2. **Switch the machine off** at the power switch and switch the camera battery on the drum off. Wait 10 seconds.
+3. **Take out the motor box card.** It is the small card in the motor box computer.
+
+   > PHOTO HERE: the motor box computer (Raspberry Pi 3 B+), with an arrow at its micro SD card slot.
+
+4. **Put it into the laptop and open the app.** The app says "This is the card of the motor Pi" and, a few seconds later, **"Card ready: take it out and put it back into the motor box."** Take it out and put it back into the motor box (contacts facing the board, push until it clicks or sits flush).
+5. **Take out the camera card** on the drum, and do the same: the app says **"Card ready ... camera on the drum"**. Put it back.
+
+   > PHOTO HERE: the camera computer on the drum (Raspberry Pi Zero W), with an arrow at its micro SD card slot.
+
+6. **Switch everything on**, drum at rest, and leave the drum alone. The two computers set themselves up (about 5 minutes) and then find each other over their own Wi-Fi called `froggy` (up to 15 minutes the first time: they try up to three ways and remember the one that works).
+7. **Open the app again.** It joins the `froggy` Wi-Fi by itself, says "Camera warming up" until the video arrives, then shows the control page button and the live picture as usual. Carry on with "Using the machine" below from step 6.
+
+If the app says the setup did not finish, press **Copy help report** and paste it into ChatGPT: it explains the machine, the step that failed and what to try, and contains no passwords. Putting a card into the laptop again shows what happened on it and offers **Undo** (before the machine was switched on) or **Set it up again**. A network cable from the laptop to the motor box's network jack also works if the Wi-Fi does not.
+
+Never erase or re-flash a card (the lab's trials are on it), and never let the drum spin with nobody watching. Details for helpers and AI agents: [AGENTS.md](AGENTS.md).
+
 ## Using the machine (first time, on a Windows laptop)
 
 You need: the machine, its label (it lists the Wi-Fi password), a Windows 10 or 11 laptop with a browser, and about 15 minutes. Nothing gets installed on the machine and you never need a terminal. Do steps 1 and 2 while the laptop still has normal internet, because the machine's own Wi-Fi has none.
@@ -72,7 +94,7 @@ Control and bench-test software for the ROB450 Froggy Turntable: the motor progr
 | Location | Contents |
 | --- | --- |
 | `motor/froggy_motor.py` | PWM step generation, ramps, direction, stop/e-stop handling, CL57T ALM and encoder tap, closed-loop test, per-trial store, CSV logging and the HTTP API for the control page |
-| `motor/motor.toml` | November 9 CL57T-V41 bench configuration (pin map, 1/16 microstep, encoder 1000 PPR, ALM, trial limits) |
+| `motor/motor.defaults.toml` | November 9 CL57T-V41 bench configuration (pin map, 1/16 microstep, encoder 1000 PPR, ALM, trial limits) |
 | `motor/ui/` | Control (HMI) page served by `froggy-motor ui`: start/stop, live RPM chart, closed-loop tile, trial list with CSV and PDF export; vendored uPlot, jsPDF and Tabler icons |
 | `motor/WIRING-CL57T.md` | CL57T-V41 wiring, switch settings, ALM divider, encoder tap and manual page references |
 | `motor/TEST-PLAN-CL57T.md` | Closed-loop bench procedure and dated observations |
@@ -84,6 +106,8 @@ Control and bench-test software for the ROB450 Froggy Turntable: the motor progr
 | `motor/tools/` | `make_slip_clips.py` (synthetic slip test clips), `slip_replay.py` (offline replay with a pass table), and the simulator tools `frogsim_camera.py` (simulated drum camera), `frogsim_score.py` (detector scorer), `frogsim_blender.py` and `frogsim_cadview.py` (headless Blender renders) |
 | `motor/testdata/` | A short real camera capture, the synthetic slip clips (`slip/`), simulator example clips with their truth files (`slip2/`), and the simulator's frog model, skin and camera assets (`frog-assets/`, every source and licence in its `SOURCES.txt` files) |
 | `motor/pi/` | Appliance setup: `install.sh` (motor Pi), `install-zero.sh` (camera Pi), systemd units, the camera relay, Wi-Fi helpers and `test_appliance.sh`; fresh-card steps in `pi/README.txt` |
+| `motor/pi/cardsetup/` | Card setup run once at boot from the card (`froggy-setup-run`, `froggy-fixup`), the three-way Wi-Fi link (`froggy-link`) and the status page unit; see [AGENTS.md](AGENTS.md) |
+| `motor/app/froggy_card.py`, `froggy_rig.py`, `froggy_help.py`, `froggy_sshkey.py` | The app's card preparation, Wi-Fi join and machine finding, help report, and key making |
 | `motor/deploy.sh` | Copies the code to the motor Pi and runs `pi/install.sh` (never restarts a running motor) |
 | `.github/workflows/build-app.yml` | On a `v*` tag: builds the Windows and macOS apps, runs their self-tests and attaches them to the release |
 | `motor/WIRING.md`, `motor/TEST-PLAN.md`, `motor/schematic.png` | October DM320T open-loop setup, kept as history |
@@ -149,7 +173,7 @@ The frog model is "Frog" by Quaternius (CC0), from poly.pizza. Its skin is cropp
 
 ### Settings that stay on one machine
 
-`motor/motor.toml` is the shipped configuration: the camera Pi at its hotspot address `10.42.0.2` first, and no control PIN (since December 7 nothing asks for one; older versions made a random PIN in `control-pin.txt`, which is no longer read). A lab's own settings go in `motor/motor.local.toml`, read after `motor.toml`, copied to the Pi by `deploy.sh`, and ignored by Git. For example:
+`motor/motor.defaults.toml` is the shipped configuration: the camera Pi at its hotspot address `10.42.0.2` first, and no control PIN (since December 7 nothing asks for one; older versions made a random PIN in `control-pin.txt`, which is no longer read). A lab's own settings go in `motor/motor.local.toml`, read after `motor.defaults.toml`, copied to the Pi by `deploy.sh`, and ignored by Git. For example:
 
 ```toml
 pi_user = "your_pi_login"                     # deploy.sh logs in as this account
@@ -174,7 +198,7 @@ froggy-motor --dry-run status
 
 `FROGGY_PI` selects the main Pi. Without it, the motor wrapper tries `froggy-pi.local`, the address saved by `froggy-pi-net --listen`. Live `froggy-motor` commands deploy the checkout's `motor/` directory before running, unless `FROGGY_SKIP_DEPLOY` is set. They can change the Pi and drive hardware. Read [WIRING-CL57T.md](motor/WIRING-CL57T.md) and [TEST-PLAN-CL57T.md](motor/TEST-PLAN-CL57T.md) before bench use.
 
-The committed `motor.toml` is the November 9 **CL57T-V41 bare-motor** configuration: 24 V supply, GPIO 18 PUL, GPIO 17 DIR, GPIO 27 ENA (low enables the driver), GPIO 25 e-stop, ALM on GPIO 22 through a 10 k / 15 k divider, encoder EA+ tap on GPIO 5, 1/16 microstep, `enc_ppr = 1000`, no Hall sensor and no camera on the bench Pi. An active ALM refuses starts and stops a run (`alm_blocks_start`). For the old open-loop bench set `[driver] model = "DM320T"`, see [WIRING.md](motor/WIRING.md). It is not yet a commissioned configuration for the loaded belt-driven assembly. The bench still uses an e-stop jumper; a passed simulation does not establish a functioning physical stop circuit.
+The committed `motor.defaults.toml` is the November 9 **CL57T-V41 bare-motor** configuration: 24 V supply, GPIO 18 PUL, GPIO 17 DIR, GPIO 27 ENA (low enables the driver), GPIO 25 e-stop, ALM on GPIO 22 through a 10 k / 15 k divider, encoder EA+ tap on GPIO 5, 1/16 microstep, `enc_ppr = 1000`, no Hall sensor and no camera on the bench Pi. An active ALM refuses starts and stops a run (`alm_blocks_start`). For the old open-loop bench set `[driver] model = "DM320T"`, see [WIRING.md](motor/WIRING.md). It is not yet a commissioned configuration for the loaded belt-driven assembly. The bench still uses an e-stop jumper; a passed simulation does not establish a functioning physical stop circuit.
 
 `froggy-motor ui` starts the control page on the Pi and tunnels it to the laptop. `froggy-motor cl-test --rpm R` ramps, holds and stops while logging ALM and encoder RPM every 100 ms, and prints a verdict. Every actuation, rest to rest, is saved on the Pi as one `trials/<id>.json.gz` record; `froggy-motor trials list`, `trials export <id> --csv PATH` and the page's CSV and PDF buttons get it back out. `trials_keep` and `trials_max_mb` cap the store.
 

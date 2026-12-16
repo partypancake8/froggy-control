@@ -14,7 +14,7 @@ The bench moved from the open-loop DM320T to a STEPPERONLINE CL57T-V41 closed-lo
 
 Software added with it: `froggy-motor cl-test` (ramp, hold, stop, 100 ms log of ALM and encoder RPM, one verdict line), a per-trial store on the Pi (one gzip record per actuation, rest to rest, capped by `trials_keep` and `trials_max_mb`) with `froggy-motor trials list/export/prune`, and a new HMI page in `motor/ui/` served by `froggy-motor ui` with live RPM chart, closed-loop tile and CSV and PDF export of any trial. The page and API are covered by headless browser tests.
 
-Still open: the ALM active level has only been seen in its normal state, since no real fault has happened yet; motor.toml records the encoder tap as a 10 k series resistor into GPIO 5, while WIRING-CL57T.md recommends adding a 74LVC1G17 buffer; no loaded drum run, stopping test or real e-stop circuit has been done on the CL57T. The old DM320T notes (`motor/WIRING.md`, `motor/TEST-PLAN.md`, `motor/schematic.png`) are kept as history.
+Still open: the ALM active level has only been seen in its normal state, since no real fault has happened yet; motor.defaults.toml records the encoder tap as a 10 k series resistor into GPIO 5, while WIRING-CL57T.md recommends adding a 74LVC1G17 buffer; no loaded drum run, stopping test or real e-stop circuit has been done on the CL57T. The old DM320T notes (`motor/WIRING.md`, `motor/TEST-PLAN.md`, `motor/schematic.png`) are kept as history.
 
 ## Due Monday, November 2, 2026
 

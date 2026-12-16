@@ -165,7 +165,7 @@ class Drum:
             try:
                 with urllib.request.urlopen(self.url, timeout=1.0) as r:
                     st = json.load(r)
-                # positive speed = the page's "cw" = clockwise seen from above (motor.toml dir_cw_level, set
+                # positive speed = the page's "cw" = clockwise seen from above (motor.defaults.toml dir_cw_level, set
                 # 2026-12-02 on the real drum); frogsim.DRUM_SENSE turns that into the lab rotation (negative about
                 # the up axis), so the room moves left across the lower picture for CW and right for CCW
                 sgn = -1.0 if st.get("dir") == "ccw" else 1.0

@@ -96,7 +96,7 @@ The basic model is a point mass on a spinning disc:
 
 Worked example, disc frog: 35 g at r 42.95 mm with 95 mm2 of pad. At 1 kPa the pads hold 0.095 N, so it slips at omega^2 = 0.095 / (0.035 x 0.04295) = 63 rad2/s2, about 76 rpm. At 8 kPa it holds 0.76 N and slips at about 215 rpm. Both are well under the 400 rpm target, which is why the literature range matters for any test plan.
 
-For the stop after a slip: the decel the motor can give is T(rpm) / J, with T from the torque curve and J = `rotor.reflected_inertia_kg_m2.total_at_spindle`. `targets.ramp_profiles_used` has the CAD's own estimate (from 400 rpm: 0.2625 N m usable, 39.4 rad/s2, 1.06 s and 3.5 revolutions to stop), the bench ramp profiles and the controller limits from `motor/motor.toml`. In 60 ms of detection latency at 400 rpm the drum turns 0.4 revolutions (144 deg).
+For the stop after a slip: the decel the motor can give is T(rpm) / J, with T from the torque curve and J = `rotor.reflected_inertia_kg_m2.total_at_spindle`. `targets.ramp_profiles_used` has the CAD's own estimate (from 400 rpm: 0.2625 N m usable, 39.4 rad/s2, 1.06 s and 3.5 revolutions to stop), the bench ramp profiles and the controller limits from `motor/motor.defaults.toml`. In 60 ms of detection latency at 400 rpm the drum turns 0.4 revolutions (144 deg).
 
 The drive in the exports is 20T:20T with a 100 mm belt. A change to 30T:30T with a 120 mm belt is decided but not in the CAD yet (`drive.decided_not_in_cad`); it keeps the 1:1 ratio, so the speed and torque numbers do not change.
 
