@@ -51,8 +51,8 @@ else
 fi
 (( rc == 124 )) && log "ERROR: the fix-up ran out of time (25 minutes) and was stopped"
 # a fix-up that died before its end leaves "running" in its status: say so plainly for the app and the help report
-for st in "$S/fixup.json"; do
-  [[ -f "$st" ]] || continue
+st="$S/fixup.json"
+if [[ -f "$st" ]]; then
   body="$(cat "$st")"
   if [[ "$body" == *'"result": "running"'* ]]; then
     body="${body/\"result\": \"running\"/\"result\": \"failed\"}"
@@ -60,7 +60,7 @@ for st in "$S/fixup.json"; do
     printf '%s\n' "$body" > "$st"
     printf 'Froggy card setup: NOT DONE. The fix-up stopped early (exit %s). See log.txt.\n' "$rc" > "$S/status.txt"
   fi
-done
+fi
 log "== card setup end (fix-up exit $rc); rebooting into the normal system"
 sync
 exit 0
