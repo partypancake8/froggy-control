@@ -1,67 +1,67 @@
 # Froggy Turntable
 
-Software for the Froggy Turntable, a motor-driven drum that spins a tree frog until it slips, to measure how well its toe pads stick. The machine has two small computers inside (a motor box and a camera on the drum) and its own Wi-Fi. You control it from a web page on any laptop or phone. A free laptop app watches the camera and marks the moment the frog slips.
+Software for the Froggy Turntable, a motor-driven drum that spins a tree frog until it slips, to measure how well its toe pads stick. The machine has two small computers inside (the motor Pi in the electronics box and a camera Pi inside the drum) and its own Wi-Fi. You control it from a web page on any laptop or phone. A free laptop app watches the camera and marks the moment the frog slips.
 
-**Download the slip detector app (Windows):** https://github.com/partypancake8/froggy-control/releases/latest/download/FroggyDetector-windows.exe
-(Mac with Apple silicon: https://github.com/partypancake8/froggy-control/releases/latest/download/FroggyDetector-macos.zip . All files: https://github.com/partypancake8/froggy-control/releases/latest .)
+**Download the slip detector app (Windows):** https://github.com/partypancake8/froggy-setup/releases/latest/download/FroggyDetector-windows.exe
+(The simple start page for the machine's owner is https://github.com/partypancake8/froggy-setup . Mac with Apple silicon, for developers: https://github.com/partypancake8/froggy-control/releases/latest/download/FroggyDetector-macos.zip .)
+
+## Where things are
+
+- **Motor Pi** (Raspberry Pi 3 B+): in the **electronics box**. Its micro SD card is at the board's edge, opposite the USB ports.
+- **Camera Pi** (Raspberry Pi Zero W) and its **battery switch**: inside the drum, under the clear acrylic top. To reach them, undo the two screws that hold the top to the internal standoffs, then lift the acrylic top off. Put it back the same way before the drum turns.
 
 ## Quick start: take over the machine with one app (card setup)
 
-Do this once, the first time the machine is yours. You need the machine, a Windows laptop with a micro SD card slot (or a USB card reader), and the app above. No internet, no password to type, no terminal. Allow 30 minutes the first time.
+Do this once, the first time the machine is yours. You need the machine, a Windows laptop with a micro SD card slot (or a USB card reader), and the app above. No internet, no password to type, no web address to type, no terminal. Allow 30 minutes the first time. Charge the camera battery the day before.
 
-1. **Download the app** (link above) while the laptop still has internet. Double-click it once to check it opens (Windows: "More info", then "Run anyway"), then close its black window.
-2. **Switch the machine off** at the power switch and switch the camera battery on the drum off. Wait 10 seconds.
-3. **Take out the motor box card.** It is the small card in the motor box computer.
+1. **Download the app** (link above) while the laptop still has internet. Double-click it once to check it opens (if Windows says "Windows protected your PC": "More info", then "Run anyway"), then close its black window.
+2. **Switch the machine off and unplug it.** Open the drum (two screws, lift the clear top) and switch the camera battery off. Wait 10 seconds.
+3. **Take out the motor Pi's card** in the electronics box.
 
-   > PHOTO HERE: the motor box computer (Raspberry Pi 3 B+), with an arrow at its micro SD card slot.
+   > PHOTO HERE: the motor Pi (Raspberry Pi 3 B+) in the electronics box, with an arrow at its micro SD card slot.
 
-4. **Put it into the laptop and open the app.** The app says "This is the card of the motor Pi" and, a few seconds later, **"Card ready: take it out and put it back into the motor box."** Take it out and put it back into the motor box (contacts facing the board, push until it clicks or sits flush).
-5. **Take out the camera card** on the drum, and do the same: the app says **"Card ready ... camera on the drum"**. Put it back.
+4. **Put it into the laptop and open the app.** If Windows offers to format the card, choose Cancel. The app says "This is the card of the motor Pi (in the electronics box)" and, a few seconds later, **"Card ready: take it out and put it back into the electronics box."** Put it back (contacts facing the board, push until it sits flush).
+5. **Take out the camera Pi's card** inside the drum and do the same: the app says **"Card ready: take it out and put it back into the camera Pi inside the drum."** Put it back.
 
-   > PHOTO HERE: the camera computer on the drum (Raspberry Pi Zero W), with an arrow at its micro SD card slot.
+   > PHOTO HERE: the camera Pi (Raspberry Pi Zero W) inside the drum, with an arrow at its micro SD card slot.
 
-6. **Switch everything on**, drum at rest, and leave the drum alone. The two computers set themselves up (about 5 minutes) and then find each other over their own Wi-Fi called `froggy` (up to 15 minutes the first time: they try up to three ways and remember the one that works).
-7. **Open the app again.** It joins the `froggy` Wi-Fi by itself, says "Camera warming up" until the video arrives, then shows the control page button and the live picture as usual. Carry on with "Using the machine" below from step 6.
+6. **Switch everything on.** Camera battery on, clear top back on with its two screws, then plug the machine in. Keep the drum at rest and leave it alone. The two computers set themselves up (about 5 minutes) and then find each other over their own Wi-Fi called `froggy` (up to 15 minutes the first time: they try up to three ways and remember the one that works).
+7. **Open the app again.** It joins the `froggy` Wi-Fi by itself, says "Camera warming up" until the video arrives, then shows the live picture and the **Motor controls** button. Carry on with "Using the machine" below.
 
-If the app says the setup did not finish, press **Copy help report** and paste it into ChatGPT: it explains the machine, the step that failed and what to try, and contains no passwords. Putting a card into the laptop again shows what happened on it and offers **Undo** (before the machine was switched on) or **Set it up again**. A network cable from the laptop to the motor box's network jack also works if the Wi-Fi does not.
+If the app says the setup did not finish, press **Copy help report** and paste it into ChatGPT: it explains the machine, the step that failed and what to try, and contains no passwords. Putting a card into the laptop again shows what happened on it and offers **Undo** (before the machine was switched on) or **Set it up again**. A network cable from the laptop to the motor Pi's network jack in the electronics box also works if the Wi-Fi does not.
 
 Never erase or re-flash a card (the lab's trials are on it), and never let the drum spin with nobody watching. Details for helpers and AI agents: [AGENTS.md](AGENTS.md).
 
-## Using the machine (first time, on a Windows laptop)
+## Using the machine (every time, on a Windows laptop)
 
-You need: the machine, its label (it lists the Wi-Fi password), a Windows 10 or 11 laptop with a browser, and about 15 minutes. Nothing gets installed on the machine and you never need a terminal. Do steps 1 and 2 while the laptop still has normal internet, because the machine's own Wi-Fi has none.
+You need the machine, the Windows laptop that did the card setup above (the app on that laptop holds the machine's Wi-Fi password and joins by itself; you never type it), and a few minutes. Nothing gets installed on the machine and you never need a terminal.
 
-1. **Download the slip detector app.** Click the Windows link above. Edge may say the file "isn't commonly downloaded": click the three dots next to it, then Keep, then "Show more", then "Keep anyway". Chrome may ask the same; choose Keep. The file is `FroggyDetector-windows.exe` in your Downloads folder (about 50 MB).
-2. **Read the label.** Find the Wi-Fi password on the machine's label. If there is no label, ask whoever set up the machine. There is no control PIN by default.
-3. **Power on.** Plug in the motor box. Switch on the camera battery on the drum (it must be charged). Wait two minutes: the machine's Wi-Fi appears about a minute after power-on, and the camera joins it shortly after.
-4. **Join the Wi-Fi `froggy`.** Click the Wi-Fi icon at the bottom right of the screen, pick `froggy`, click Connect and type the password from the label. If Windows asks whether this PC should be discoverable, click No (either answer works). Windows may say "Connected" or "No internet, secured": both are fine, stay connected. While you are on `froggy`, normal websites will not load.
-   - If the laptop keeps jumping back to another Wi-Fi (campus, home), open the Wi-Fi list, click that other network, click Disconnect, then click `froggy` again. If Windows offers to "connect automatically" to the other one, untick that for today.
-5. **Open the control page.** In Edge or Chrome, type `http://10.42.0.1/` into the address bar (type the `http://` part) and press Enter. The browser may call the page "Not secure": that is normal for a local machine. The top right first says "CONNECTING to the motor server", then changes to a green link.
-   - If it does not load: check the Wi-Fi icon still says `froggy`, wait one more minute, then try `http://froggy/`, then `http://10.42.0.1:7895/`.
-6. **Check "Setup and help".** Click "Setup and help" at the top. Every line should be green: Motor box running, Motor alarm clear, Emergency stop ready, Camera Pi found, Camera speed, Network "own Wi-Fi froggy". A red or amber line says what to do. Close the panel with the X.
-7. **Start the slip detector.** Double-click `FroggyDetector-windows.exe` in Downloads.
-   - The first time, Windows shows a blue box "Windows protected your PC". Click "More info", then "Run anyway". This happens because the app is not signed by a company.
+1. **Power on.** Switch the camera battery on (inside the drum, under the clear top) and close the drum. Plug in the machine. Keep the drum at rest.
+2. **Open the app** (`FroggyDetector-windows.exe`, in Downloads unless you moved it).
+   - The first time on a laptop, Windows may show "Windows protected your PC". Click "More info", then "Run anyway". This happens because the app is not signed by a company.
    - A black window opens and stays open. That window is the app: leave it open (minimise it if you like). Closing it quits the detector.
-   - Its own page opens in your browser at `http://127.0.0.1:7896/`. You should not get a Windows Firewall question, because the app only talks to the machine and to your own browser; if one appears anyway, either answer is fine.
-   - When it has found the machine, the top right says "Machine: 10.42.0.1", the camera picture is live, and the Camera reading shows a frame rate. If it says "Cannot find the Froggy machine", check you are still on `froggy`, then press Try again (or type `10.42.0.1` in the Address box and press Connect).
-8. **Pick the detector mode** (on the control page). For now the control page has two buttons, in the detector box right above START in both the Lab and the Motor view (Auto and Manual are off the page for now):
+   - Its own page opens in your browser. The app joins the machine's Wi-Fi `froggy` by itself; while the laptop is on `froggy`, normal websites will not load. Windows may say "No internet, secured": that is fine.
+   - When it has found the machine, the top right says "Machine: 10.42.0.1", the camera picture is live, and the Camera reading shows a frame rate. Until the video arrives it says "Camera warming up". If it says "Cannot find the Froggy machine", wait a minute (the machine needs about 3 minutes after power-on), then press Try again.
+3. **Open the control page.** On the app's page, press **Motor controls** at the top right. The control page opens in a new browser tab. The browser may call the page "Not secure": that is normal for a local machine. The top right first says "CONNECTING to the motor server", then changes to a green link.
+4. **Check "Setup and help".** Click "Setup and help" at the top of the control page. Every line should be green: Motor box running, Motor alarm clear, Emergency stop ready, Camera Pi found, Camera speed, Network "own Wi-Fi froggy". A red or amber line says what to do. Close the panel with the X.
+5. **Pick the detector mode** (on the control page). The control page has two buttons, in the detector box right above START in both the Lab and the Motor view:
    - **Off**: nothing watches the drum; you mark the slip by hand with MARK SLIP.
    - **Demo**: see "Demo with the blue eraser" below.
    - The app picks the change up within about a second, and the box only shows the new choice once the app confirms it (until then it says "waiting for the detector app"). If no detector app is running, the buttons are greyed out and the box says how to start it. The detector page only shows what the app sees.
-9. **Run one trial** (on the control page). Click "Lab" at the top.
+6. **Run one trial** (on the control page). Click "Lab" at the top.
    1. Fill in **1 Subject** (Species, Frog ID, Mass, Operator) and **2 Conditions** (Surface, Temperature, Humidity, Radius from axis, which starts at 76.2 mm). Fields with a star are required; the line under START says what is still missing.
    2. In **3 Trial**, check Target RPM (300 to start) and Ramp time (30 s), and that the band right above START says **DETECTOR: OFF** (mark slips by hand). The line under it says whether the app is running at all. It drops back to OFF by itself if the detector app stops reporting for 3 seconds.
    3. Press **START**. The first time, confirm "Yes, spin the motor".
    4. The drum ramps up to the target speed and holds it. While the detector follows the frog, the Camera picture on the control page shows its box around the frog in green ("FROG, tracking"); the box turns red and says SLIP when the detector fires. When the frog slips, the detector shows "SLIP DETECTED" on both pages; press **MARK SLIP** on the control page too if you saw it yourself (it always works, in every mode, and starts the normal slow-down). If the frog never slips, press **STOP**. STOP and the red EMERGENCY STOP button always work.
    5. When the drum is at rest, **4 Outcome** appears: pick slipped, held to max, aborted or invalid, then press **SAVE TRIAL**. The next START waits until this is saved.
    6. In the **Trial log**, use **Trial CSV**, **Trial PDF** and **Video** to download the newest trial (click a row first to pick another one). The **Download video** button on the Camera picture gets the latest trial's video straight away. Files land in your Downloads folder. "All trials CSV" gets everything.
-10. **Shut down.** When the motor is at rest and the trial is saved, open "Setup and help" and press **Shut down**, then confirm. Wait until the page says "Safe to unplug now". Then unplug the motor box and switch off the camera battery. On the detector page press Quit (or close its black window). Rejoin your normal Wi-Fi.
+7. **Shut down.** When the drum is at rest and the trial is saved, open "Setup and help" and press **Shut down**, then confirm. Wait until the page says "Safe to unplug now." Then unplug the machine and switch off the camera battery inside the drum. On the detector page press Quit (or close its black window). The laptop goes back to your normal Wi-Fi by itself, or pick it from the Wi-Fi list.
 
 ### Demo with the blue eraser
 
 For showing the machine without a frog. A 2 x 2 inch blue eraser stands in for the frog. The detector app watches the frog (the eraser, which it finds by its colour) on the drum and stops the drum when the frog flies off.
 
-1. Start the detector app on the laptop as in step 7 and open the control page.
+1. Start the detector app on the laptop as in step 2 and open the control page (step 3).
 2. In the detector box (Lab or Motor view), press **Demo**. The box turns green and Demo is checked.
 3. With the drum stopped, put the eraser on the top face, near the middle, and take your hand away. After about a second the box says **DEMO: FROG ON, ready** and the camera picture shows a FROG box around it.
 4. Set Target RPM and Ramp time as usual and press **START**. You don't need the frog fields: the trial is saved with DEMO placeholders and a `[demo]` note, so it never mixes with frog data. START stays grey until the eraser is locked on and the camera picture is live. While Demo is on, the Motor view's START is held back the same way.
@@ -72,15 +72,15 @@ For showing the machine without a frog. A 2 x 2 inch blue eraser stands in for t
 
 | What you see | What to do |
 | --- | --- |
-| No `froggy` in the Wi-Fi list | Wait two minutes after plugging in. Still nothing: unplug the motor box for 10 s and plug it back in. |
-| "Can't reach this page" at 10.42.0.1 | The laptop left `froggy` (step 4). Rejoin it, then try `http://froggy/` or `http://10.42.0.1:7895/`. |
+| App says "Cannot find the Froggy machine" right after power-on | Wait 3 minutes (15 the first time after a card setup) and press Try again. Still nothing: unplug the machine for 10 s and plug it back in. |
+| "Can't reach this page" after Motor controls | The laptop left `froggy`. Close the tab, wait until the app shows the machine again, then press Motor controls again. |
 | Page stuck on "CONNECTING to the motor server" | Wait 30 s and reload the page. The motor program restarts by itself after a crash. |
-| Setup and help: "Camera Pi not found" | Check the drum battery is charged and switched on, then wait a minute. |
+| Setup and help: "Camera Pi not found" | Check the camera battery (inside the drum, under the clear top) is charged and switched on, then wait a minute. |
 | Setup and help: "Motor alarm ALARM" or "Emergency stop PRESSED" | Do what the line says (twist the red button to release it, then press STOP). |
 | START stays grey | Read the line under START: it lists the missing fields, or asks you to save the last trial's outcome first. |
 | Asked for a PIN | Only happens if someone set `control_pin` in `motor.local.toml`. By default there is no PIN. |
-| Blue "Windows protected your PC" box | Click "More info", then "Run anyway" (step 7). |
-| Detector page: "Cannot find the Froggy machine" | Rejoin `froggy`, press Try again, or type `10.42.0.1` and press Connect. |
+| Blue "Windows protected your PC" box | Click "More info", then "Run anyway" (step 2). |
+| Detector page: "Cannot find the Froggy machine" later on | Press Try again. Still nothing: press Copy help report and paste it into ChatGPT. |
 | Detector page: "No camera picture" | Check "Camera Pi" in Setup and help on the control page. The motor still runs; use MARK SLIP by hand. |
 | Control page "Slip detector: not connected" | The detector app is closed or lost the Wi-Fi. Double-click it again; meanwhile MARK SLIP works by hand. |
 | Detector page says "The detector program is not running" | Its black window was closed. Double-click the app again. |
@@ -89,7 +89,7 @@ If the detector app or the Wi-Fi stops during a trial, the motor simply keeps it
 
 ## For developers
 
-Control and bench-test software for the ROB450 Froggy Turntable: the motor program and control page for the Raspberry Pi 3 B+ motor box, the Pi Zero W camera relay, the Pi setup that makes the pair a plug-in appliance with its own Wi-Fi, the slip detector and its laptop app, and the October and November bench tools. The motor runs closed loop on a STEPPERONLINE CL57T-V41 driver with a 17HS19-2004D-E1K motor on a 24 V supply; the Pi reads the driver's ALM output on GPIO 22 and taps the encoder's EA+ line on GPIO 5. **Loaded runs, the camera latency and the slip detector on real frogs are still to be validated on the machine.**
+Control and bench-test software for the ROB450 Froggy Turntable: the motor program and control page for the Raspberry Pi 3 B+ in the electronics box, the Pi Zero W camera relay, the Pi setup that makes the pair a plug-in appliance with its own Wi-Fi, the slip detector and its laptop app, and the October and November bench tools. The motor runs closed loop on a STEPPERONLINE CL57T-V41 driver with a 17HS19-2004D-E1K motor on a 24 V supply; the Pi reads the driver's ALM output on GPIO 22 and taps the encoder's EA+ line on GPIO 5. **Loaded runs, the camera latency and the slip detector on real frogs are still to be validated on the machine.**
 
 | Location | Contents |
 | --- | --- |

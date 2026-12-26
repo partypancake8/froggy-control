@@ -9,8 +9,13 @@ A drum that spins a tree frog until it slips, filmed from the drum. Two Raspberr
 
 | Pi | Hardware | Host name | Address on `froggy` | Runs |
 | --- | --- | --- | --- | --- |
-| Motor Pi | Raspberry Pi 3 B+ in the motor box, 64-bit Raspberry Pi OS Lite (Bookworm) | froggy-pi3bplus (also `froggy.local`) | 10.42.0.1 | `froggy-motor` (control page, ports 80 and 7895), `froggy-cam-hub` (reads the camera, port 7885), `pigpiod`, `froggy-link`, `froggy-setup-www` (port 7899) |
-| Camera Pi | Raspberry Pi Zero W on the drum, 32-bit Raspberry Pi OS Lite | froggy-zero | 10.42.0.2 (fixed) | `froggy-cam` (H.264 on tcp 8554), `froggy-link`, `froggy-setup-www` (port 7899) |
+| Motor Pi | Raspberry Pi 3 B+ in the electronics box, 64-bit Raspberry Pi OS Lite (Bookworm) | froggy-pi3bplus (also `froggy.local`) | 10.42.0.1 | `froggy-motor` (control page, ports 80 and 7895), `froggy-cam-hub` (reads the camera, port 7885), `pigpiod`, `froggy-link`, `froggy-setup-www` (port 7899) |
+| Camera Pi | Raspberry Pi Zero W inside the drum (own battery), 32-bit Raspberry Pi OS Lite | froggy-zero | 10.42.0.2 (fixed) | `froggy-cam` (H.264 on tcp 8554), `froggy-link`, `froggy-setup-www` (port 7899) |
+
+Reaching the cards and the battery: the motor Pi's micro SD card is in the **electronics box**. The camera Pi, its
+card and its **battery switch** are inside the drum, under the clear acrylic top: undo the two screws that hold the
+top to the internal standoffs, then lift the acrylic off. Put it back with both screws before the drum turns. The
+camera battery must be charged (charge it the day before a first setup).
 
 The motor software lives in `~/froggy-motor` on the motor Pi (code from `motor/` here). The laptop app
 (`motor/app`, released as `FroggyDetector-windows.exe`) shows the control page, watches the video and detects the frog.
@@ -21,7 +26,7 @@ The control page has only Off and Demo for the detector, calls the thing on the 
 The cards came from a developer's setup with his campus Wi-Fi, remote access and keys on them. The card setup removes
 all of that and gives the new owner's laptop the only key. Order:
 
-1. Machine off. Motor box card into the laptop, open the app: it says "motor Pi" and prepares the card in seconds
+1. Machine off and unplugged, camera battery off. Motor Pi card (electronics box) into the laptop, open the app: it says "motor Pi" and prepares the card in seconds
    (`motor/app/froggy_card.py`). Card back. Same for the camera card.
 2. What the app writes on the card's boot partition (the small FAT drive): folder `froggy-setup/` (scripts from
    `motor/pi/cardsetup/`, `setup.conf`, the Wi-Fi password `wifi.psk`, the app's public key, on the motor card the

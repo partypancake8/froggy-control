@@ -15,8 +15,8 @@ INTRO = """\
 FROGGY MACHINE HELP REPORT (paste all of this into ChatGPT and ask: "What should I do next? Simple steps please.")
 
 What the machine is: the Froggy Turntable, a lab machine that spins a frog on a drum and films it. It has two small
-Raspberry Pi computers. The MOTOR PI (a Raspberry Pi 3 B+ in the box with the motor) runs the control page. The
-CAMERA PI (a Raspberry Pi Zero W on the drum) films the drum and sends the video to the motor Pi over a small private
+Raspberry Pi computers. The MOTOR PI (a Raspberry Pi 3 B+ in the electronics box) runs the control page. The
+CAMERA PI (a Raspberry Pi Zero W inside the drum, on its own battery) films the drum and sends the video to the motor Pi over a small private
 Wi-Fi called "froggy" that the motor Pi makes. The laptop app "Froggy Detector" joins that Wi-Fi, shows the control
 page and detects the frog. Nothing needs the internet or a campus network.
 
@@ -38,10 +38,11 @@ SAFE_STEPS = {
     "default": [
         "Close the app. Switch the machine off at the power switch, wait 10 seconds, switch it on, wait 5 minutes "
         "with the drum at rest, then open the app again.",
-        "Make sure the camera Pi on the drum has power (its small green light blinks at start).",
+        "Make sure the camera Pi has power: its battery switch is under the clear top of the drum (undo the two "
+        "screws on the standoffs, lift the top off). Its small green light blinks at start.",
         "Put the laptop within 3 metres of the machine.",
-        "If the app still cannot reach the machine: connect a network cable from the laptop to the motor box's network "
-        "jack and open the app again (it looks there too).",
+        "If the app still cannot reach the machine: connect a network cable from the laptop to the motor Pi's network "
+        "jack in the electronics box and open the app again (it looks there too).",
         "Still failing: in the app, press Copy help report again after the next try and paste it into a new chat.",
     ],
     "camera-video": [
@@ -49,13 +50,13 @@ SAFE_STEPS = {
         "Switch the whole machine off, wait 10 seconds, on again, and wait 15 minutes with the drum at rest: the two "
         "Pis try all three Wi-Fi ways (4 minutes each) and keep the first one that works.",
         "Move the laptop and any phone hotspots away from the machine during that time.",
-        "If it still has no video: take the camera Pi's card out (power off first), put it in the laptop, open the "
-        "app, and choose Redo. Put it back and start again.",
+        "If it still has no video: power off, take the camera Pi's card out (it is inside the drum, under the clear "
+        "top), put it in the laptop, open the app, and choose Set it up again. Put it back and start again.",
     ],
     "card": [
         "Power the machine off before taking a card out or putting it in.",
-        "Open the app with the card in the laptop: it says which Pi the card belongs to. Choose Redo, then put the "
-        "card back into that Pi.",
+        "Open the app with the card in the laptop: it says which Pi the card belongs to. Choose Set it up again "
+        "(or Redo), then put the card back into that Pi.",
         "If the app says the card is not a Froggy card: do not force it. It may be another card.",
     ],
 }

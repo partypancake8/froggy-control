@@ -500,7 +500,7 @@ def redo_card(root, **kw):
 
 def card_summary(info):
     """One plain sentence for the page."""
-    who = {"motor": "the motor Pi (the box with the motor)", "camera": "the camera Pi (on the drum)"}.get(info["role"])
+    who = {"motor": "the motor Pi (in the electronics box)", "camera": "the camera Pi (inside the drum)"}.get(info["role"])
     if not info["pi"]:
         return info["why"]
     if not info["ok"]:

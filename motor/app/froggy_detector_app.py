@@ -736,7 +736,7 @@ class Core:
                 except Exception:
                     pass
                 rec = fcard.prepare_card(path, confirm=confirm, data_dir=self.data_dir, known_macs=known, log=self.log)
-                who = "motor box" if rec["role"] == "motor" else "camera on the drum"
+                who = "electronics box" if rec["role"] == "motor" else "camera Pi inside the drum"
                 msg = "Card ready: take it out and put it back into the %s." % who
         except fcard.CardError as ex:
             msg = "Not changed: %s." % str(ex).rstrip(".")

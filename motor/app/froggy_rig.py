@@ -262,7 +262,7 @@ def describe(motor, camera):
         return {"stage": "waiting", "line": "Waiting for the machine (it needs about 3 minutes after power on)."}
     fx = (motor or {}).get("fixup") or {}
     if fx.get("result") == "failed":
-        return {"stage": "failed", "line": "The motor box setup did not finish: %s." % (fx.get("failed_step") or "?"),
+        return {"stage": "failed", "line": "The motor Pi setup did not finish: %s." % (fx.get("failed_step") or "?"),
                 "step": fx.get("failed_step"), "detail": fx.get("failed_detail")}
     cfx = (camera or {}).get("fixup") or {}
     if cfx.get("result") == "failed":
