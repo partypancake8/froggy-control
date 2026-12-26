@@ -20,8 +20,8 @@ Do this once, the first time the machine is yours. You need the machine, a Windo
 
    > PHOTO HERE: the motor Pi (Raspberry Pi 3 B+) in the electronics box, with an arrow at its micro SD card slot.
 
-4. **Put it into the laptop and open the app.** If Windows offers to format the card, choose Cancel. The app says "This is the card of the motor Pi (in the electronics box)" and, a few seconds later, **"Card ready: take it out and put it back into the electronics box."** Put it back (contacts facing the board, push until it sits flush).
-5. **Take out the camera Pi's card** inside the drum and do the same: the app says **"Card ready: take it out and put it back into the camera Pi inside the drum."** Put it back.
+4. **Put it into the laptop and open the app.** If Windows offers to format the card, choose Cancel. The app says "This is the card of the motor Pi (the box with the motor)." and, a few seconds later, **"Card ready: take it out and put it back into the motor box."** (the motor box is the electronics box). Put it back (contacts facing the board, push until it sits flush).
+5. **Take out the camera Pi's card** inside the drum and do the same: the app says **"Card ready: take it out and put it back into the camera on the drum."** Put it back.
 
    > PHOTO HERE: the camera Pi (Raspberry Pi Zero W) inside the drum, with an arrow at its micro SD card slot.
 
