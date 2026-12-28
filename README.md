@@ -12,7 +12,7 @@ Software for the Froggy Turntable, a motor-driven drum that spins a tree frog un
 
 ## Quick start: take over the machine with one app (card setup)
 
-Do this once, the first time the machine is yours. You need the machine, a Windows laptop with a micro SD card slot (or a USB card reader), and the app above. No internet, no password to type, no web address to type, no terminal. Allow 30 minutes the first time. Charge the camera battery the day before.
+Do this once, the first time the machine is yours. You need the machine, a Windows laptop with a micro SD card slot (or a USB card reader), and the app above. No internet, no password to type, no web address to type, no terminal. Allow 30 minutes the first time. Charge the camera battery the day before: the charger is a separate 12.6 V lithium-ion charger (not part of the machine), and its plug only reaches the battery with the clear top and the clear tube off (see the picture guide).
 
 1. **Download the app** (link above) while the laptop still has internet. Double-click it once to check it opens (if Windows says "Windows protected your PC": "More info", then "Run anyway"), then close its black window.
 2. **Switch the machine off and unplug it.** Open the drum (two screws, lift the clear top) and switch the camera battery off. Wait 10 seconds.
@@ -75,7 +75,7 @@ For showing the machine without a frog. A 2 x 2 inch blue eraser stands in for t
 | App says "Cannot find the Froggy machine" right after power-on | Wait 3 minutes (15 the first time after a card setup) and press Try again. Still nothing: unplug the machine for 10 s and plug it back in. |
 | "Can't reach this page" after Motor controls | The laptop left `froggy`. Close the tab, wait until the app shows the machine again, then press Motor controls again. |
 | Page stuck on "CONNECTING to the motor server" | Wait 30 s and reload the page. The motor program restarts by itself after a crash. |
-| Setup and help: "Camera Pi not found" | Check the camera battery (inside the drum, under the clear top) is charged and switched on, then wait a minute. |
+| Setup and help: "Camera Pi not found" | Check the camera battery (inside the drum, under the clear top) is charged and switched on, then wait a minute. To charge it, take off the clear top and the clear tube and use a separate 12.6 V lithium-ion charger. |
 | Setup and help: "Motor alarm ALARM" or "Emergency stop PRESSED" | Do what the line says (twist the red button to release it, then press STOP). |
 | START stays grey | Read the line under START: it lists the missing fields, or asks you to save the last trial's outcome first. |
 | Asked for a PIN | Only happens if someone set `control_pin` in `motor.local.toml`. By default there is no PIN. |

@@ -15,7 +15,10 @@ A drum that spins a tree frog until it slips, filmed from the drum. Two Raspberr
 Reaching the cards and the battery: the motor Pi's micro SD card is in the **electronics box**. The camera Pi, its
 card and its **battery switch** are inside the drum, under the clear acrylic top: undo the two screws that hold the
 top to the internal standoffs, then lift the acrylic off. Put it back with both screws before the drum turns. The
-camera battery must be charged (charge it the day before a first setup).
+camera battery must be charged (charge it the day before a first setup). Its charging socket can only be reached
+with the clear acrylic tube off as well: top off, lift the tube out of its groove in the base, plug in the charger
+with the battery switch on I, then tube and top back. The charger is a separate 12.6 V lithium-ion charger (round
+5.5 x 2.1 mm plug, centre positive) and does not come with the rig.
 
 The motor software lives in `~/froggy-motor` on the motor Pi (code from `motor/` here). The laptop app
 (`motor/app`, released as `FroggyDetector-windows.exe`) shows the control page, watches the video and detects the frog.
